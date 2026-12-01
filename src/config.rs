@@ -1,0 +1,354 @@
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+fn proj() -> Option<ProjectDirs> {
+    ProjectDirs::from("pl", "tuitone", "tuitone")
+}
+
+pub fn data_dir() -> PathBuf {
+    proj()
+        .map(|p| p.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+pub fn config_dir() -> PathBuf {
+    proj()
+        .map(|p| p.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+pub fn cache_dir() -> PathBuf {
+    proj()
+        .map(|p| p.cache_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/tmp/tuitone"))
+}
+pub fn modules_dir() -> PathBuf {
+    data_dir().join("modules")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default = "d_provider")]
+    pub default_provider: String,
+    #[serde(default)]
+    pub ytmusic: YtMusicConfig,
+    #[serde(default)]
+    pub player: PlayerConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
+    pub discord: DiscordConfig,
+    #[serde(default)]
+    pub lyrics: LyricsConfig,
+    #[serde(default)]
+    pub spectrum: SpectrumConfig,
+}
+
+fn d_provider() -> String {
+    "ytmusic".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YtMusicConfig {
+    /// Optional custom visitorData (raises YTM limits; saved by `tuitone login`).
+    #[serde(default)]
+    pub visitor_data: String,
+    /// YouTube Music login cookie (`LOGIN_INFO` + `SAPISID`). This is what
+    /// `tuitone login` stores — same model as ArchiveTune (SAPISIDHASH).
+    /// Sensitive: never share it, it is a full account session.
+    #[serde(default)]
+    pub cookie: String,
+    /// Google OAuth access token (Bearer), alternative to the cookie.
+    /// Short-lived (~1 h) — prefer the cookie for everyday use.
+    #[serde(default)]
+    pub auth_token: String,
+    /// Brand-account page id (`X-Goog-PageId`), saved by `tuitone login`.
+    #[serde(default)]
+    pub data_sync_id: String,
+    /// Google account slot (`X-Goog-AuthUser`), default 0.
+    #[serde(default)]
+    pub account_index: u32,
+    /// Account name/email from the last successful login (display only).
+    #[serde(default)]
+    pub account_name: String,
+    #[serde(default)]
+    pub account_email: String,
+    /// Write listens into YouTube Music history (requires login).
+    #[serde(default = "d_true")]
+    pub save_history: bool,
+    /// Seconds of playback before a listen is registered (ArchiveTune: 30).
+    #[serde(default = "d_history_threshold")]
+    pub history_threshold_secs: u64,
+    /// Language/region, e.g. "en", "pl".
+    #[serde(default = "d_hl")]
+    pub hl: String,
+    #[serde(default = "d_gl")]
+    pub gl: String,
+    /// Preferred YouTube audio quality: "high" | "medium" | "low".
+    #[serde(default = "d_quality")]
+    pub quality: String,
+}
+fn d_history_threshold() -> u64 {
+    30
+}
+fn d_hl() -> String {
+    "en".into()
+}
+fn d_gl() -> String {
+    "US".into()
+}
+fn d_quality() -> String {
+    "high".into()
+}
+impl Default for YtMusicConfig {
+    fn default() -> Self {
+        Self {
+            visitor_data: String::new(),
+            cookie: String::new(),
+            auth_token: String::new(),
+            data_sync_id: String::new(),
+            account_index: 0,
+            account_name: String::new(),
+            account_email: String::new(),
+            save_history: true,
+            history_threshold_secs: d_history_threshold(),
+            hl: d_hl(),
+            gl: d_gl(),
+            quality: d_quality(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerConfig {
+    /// "mpv" (default, multi-platform) or "none" (demo).
+    #[serde(default = "d_backend")]
+    pub backend: String,
+    #[serde(default = "d_mpv_bin")]
+    pub mpv_binary: String,
+    #[serde(default = "d_volume")]
+    pub volume: u8,
+    #[serde(default)]
+    pub ytdlp_binary: String,
+    /// Start the next track when one ends (Settings → Autoplay next).
+    #[serde(default = "d_true")]
+    pub autoplay_next: bool,
+    /// When the queue ends, append a few "For you" picks and keep playing
+    /// (Settings → Autoplay similar).
+    #[serde(default)]
+    pub autoplay_similar: bool,
+    /// Seconds skipped by ←/→ (Settings → Seek step).
+    #[serde(default = "d_seek_step")]
+    pub seek_step_secs: u64,
+    /// Volume delta for +/− (Settings → Volume step).
+    #[serde(default = "d_volume_step")]
+    pub volume_step: u8,
+}
+fn d_seek_step() -> u64 {
+    10
+}
+fn d_volume_step() -> u8 {
+    5
+}
+fn d_backend() -> String {
+    "mpv".into()
+}
+fn d_mpv_bin() -> String {
+    "mpv".into()
+}
+fn d_volume() -> u8 {
+    80
+}
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            backend: d_backend(),
+            mpv_binary: d_mpv_bin(),
+            volume: d_volume(),
+            ytdlp_binary: "yt-dlp".into(),
+            autoplay_next: true,
+            autoplay_similar: false,
+            seek_step_secs: d_seek_step(),
+            volume_step: d_volume_step(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    #[serde(default = "d_true")]
+    pub show_lyrics_pane: bool,
+    #[serde(default = "d_true")]
+    pub show_queue: bool,
+}
+fn d_true() -> bool {
+    true
+}
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            show_lyrics_pane: true,
+            show_queue: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    #[serde(default = "d_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub proxy: String,
+}
+fn d_timeout() -> u64 {
+    20
+}
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: d_timeout(),
+            proxy: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscordConfig {
+    /// Show the current track on your Discord profile (needs the Discord
+    /// desktop client running).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Application Client ID from https://discord.com/developers → Applications.
+    /// Empty = presence stays off.
+    #[serde(default)]
+    pub client_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LyricsConfig {
+    /// Provider priority, first hit wins. Known names (case/punctuation
+    /// insensitive): "unison" (Better Lyrics, word-timed TTML), "lrcred"
+    /// (lrc.red, word-timed TTML), "lrclib" (line-timed LRC).
+    /// Unknown names are skipped; empty falls back to the default order.
+    #[serde(default = "d_lyrics_providers")]
+    pub providers: Vec<String>,
+    /// Shared time budget (seconds) for all built-in providers combined.
+    #[serde(default = "d_lyrics_timeout")]
+    pub timeout_secs: u64,
+}
+fn d_lyrics_providers() -> Vec<String> {
+    vec!["unison".into(), "lrcred".into(), "lrclib".into()]
+}
+fn d_lyrics_timeout() -> u64 {
+    12
+}
+impl Default for LyricsConfig {
+    fn default() -> Self {
+        Self {
+            providers: d_lyrics_providers(),
+            timeout_secs: d_lyrics_timeout(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectrumConfig {
+    /// Real-time spectrum analyzer (own decode of the played stream).
+    /// Disable on metered connections — analysis downloads the audio
+    /// a second time, in the background.
+    #[serde(default = "d_spectrum_enabled")]
+    pub enabled: bool,
+}
+fn d_spectrum_enabled() -> bool {
+    true
+}
+impl Default for SpectrumConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            default_provider: d_provider(),
+            ytmusic: YtMusicConfig::default(),
+            player: PlayerConfig::default(),
+            ui: UiConfig::default(),
+            network: NetworkConfig::default(),
+            discord: DiscordConfig::default(),
+            lyrics: LyricsConfig::default(),
+            spectrum: SpectrumConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: Option<&str>) -> Result<Self> {
+        let mut cfg = Config::default();
+        let p = match path {
+            Some(s) => PathBuf::from(s),
+            None => config_dir().join("config.toml"),
+        };
+        if p.exists() {
+            let txt = std::fs::read_to_string(&p)
+                .with_context(|| format!("cannot read {}", p.display()))?;
+            cfg = toml::from_str(&txt).context("invalid config.toml")?;
+        } else if path.is_none() {
+            // Write a default config on first launch.
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let _ = std::fs::write(&p, toml::to_string_pretty(&cfg).unwrap_or_default());
+        }
+        Ok(cfg)
+    }
+
+    /// Save, preserving anything we don't understand (typos, future keys):
+    /// our values overwrite, unknown keys survive.
+    pub fn save(&self) -> Result<()> {
+        let p = config_dir().join("config.toml");
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        let mut table: toml::Table = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_default();
+        let mine: toml::Table = toml::from_str(&toml::to_string(self)?).unwrap_or_default();
+        merge_toml(&mut table, mine);
+        std::fs::write(&p, toml::to_string_pretty(&table)?)?;
+        Ok(())
+    }
+}
+
+fn merge_toml(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge_toml(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_keeps_unknown_keys() {
+        let mut base: toml::Table =
+            toml::from_str("[Discord]\nenabled = true\n[other]\nx = 1\n").unwrap();
+        let over: toml::Table = toml::from_str("[discord]\nenabled = true\n").unwrap();
+        merge_toml(&mut base, over);
+        // Typo'd / future sections survive a save.
+        assert!(base.contains_key("Discord"));
+        assert!(base.contains_key("discord"));
+        assert!(base.contains_key("other"));
+        // Our values win on conflict.
+        let mut base2: toml::Table = toml::from_str("[a]\nx = 1\ny = 2\n").unwrap();
+        let over2: toml::Table = toml::from_str("[a]\nx = 9\n").unwrap();
+        merge_toml(&mut base2, over2);
+        assert_eq!(base2["a"]["x"].as_integer(), Some(9));
+        assert_eq!(base2["a"]["y"].as_integer(), Some(2));
+    }
+}

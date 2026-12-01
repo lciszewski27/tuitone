@@ -1,0 +1,39 @@
+{
+  "format": "archivetune.module",
+  "formatVersion": 1,
+  "apiVersion": 1,
+  "entry": "provider.js",
+  "module": {
+    "id": "pl.tuitone.example",
+    "name": "Example Provider",
+    "displayName": "Example (demo)",
+    "version": "0.1.0",
+    "author": "tuitone",
+    "description": "Demo module showing the searchTracks/getTrackStreamUrl/getLyrics API with no real service. Good for testing the QuickJS runtime.",
+    "license": "MIT",
+    "type": ["audio_provider"],
+    "requiredRuntimeFeatures": ["fetch@1", "settings@1", "streamResolution@1", "songContext@1"],
+    "labels": ["DEMO"],
+    "capabilities": ["searchTracks", "getTrackStreamUrl", "getLyrics"],
+    "settings": {
+      "quality": {
+        "type": "select",
+        "label": "Audio quality",
+        "description": "Declared quality (demo).",
+        "defaultValue": "lossless",
+        "options": [
+          { "label": "Lossless", "value": "lossless" },
+          { "label": "Hi-Res", "value": "hires" }
+        ]
+      },
+      "apiToken": {
+        "type": "password",
+        "label": "Token (optional in demo)",
+        "description": "Not required in the demo.",
+        "defaultValue": null,
+        "required": false,
+        "secret": true
+      }
+    }
+  }
+}

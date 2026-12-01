@@ -1,0 +1,1900 @@
+//! Application state + event loop.
+
+use crate::config::{modules_dir, Config};
+use crate::core::{Album, Artist, Lyrics, Playlist, SearchKind, SearchResults, Suggestions, Track};
+use crate::modules::manager::ModuleManager;
+use crate::player::{PlayState, Player};
+use crate::providers::{self, LocalProvider};
+use anyhow::Result;
+use std::sync::Arc;
+
+/// Rows on the Settings screen (booleans + steppers).
+pub const SETTINGS_ROWS: usize = 9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Search,
+    Queue,
+    Library,
+    Modules,
+    Settings,
+    Help,
+    NowPlaying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTab {
+    Tracks,
+    Albums,
+    Artists,
+    Playlists,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub provider: Arc<dyn crate::core::MusicProvider>,
+    pub modules: ModuleManager,
+    pub player: Player,
+    pub screen: Screen,
+    pub search_tab: SearchTab,
+    pub query: String,
+    pub results: SearchResults,
+    pub sel_track: usize,
+    pub sel_album: usize,
+    pub sel_artist: usize,
+    pub sel_playlist: usize,
+    pub queue: Vec<Track>,
+    pub queue_pos: Option<usize>,
+    pub liked: Vec<Track>,
+    pub current: Option<Track>,
+    pub current_info: Option<String>,
+    pub lyrics: Option<Lyrics>,
+    /// Parsed line timings when the lyrics are synced (LRC), for the
+    /// Now Playing highlight. Empty for plain text.
+    pub lyrics_lines: Vec<crate::lyrics::LrcLine>,
+    pub lyrics_scroll: u16,
+    pub status: String,
+    pub use_modules: bool,
+    pub should_quit: bool,
+    pub input_mode: bool,
+    no_player: bool,
+    /// Discord Rich Presence sender (background thread). None = disabled.
+    discord_tx: Option<std::sync::mpsc::Sender<crate::discord::PresenceMsg>>,
+    /// Real-time spectrum analyzer for the current stream (own thread,
+    /// own decode — mpv is untouched). None = disabled/unsupported format.
+    pub spectrum: Option<crate::spectrum::SpectrumAnalyzer>,
+    /// Cover art cache (thumbnails) + current stateful image protocol.
+    pub cover_cache: std::sync::Arc<crate::cover::CoverCache>,
+    pub cover: std::sync::Arc<std::sync::Mutex<CoverSlot>>,
+    /// Search-preview pane: highlighted result details + cover, fetched lazily.
+    pub preview: std::sync::Arc<std::sync::Mutex<PreviewSlot>>,
+    /// Restored playback position of `current` (cleared on first resume/play).
+    resume_from: Option<f64>,
+    /// Set when the user changed something persisted in config.toml
+    /// (volume, modules toggle) — only then do we rewrite the file on exit,
+    /// so hand edits (even with typos) are never wiped.
+    config_dirty: bool,
+    /// Recent searches (newest first) shown when the search box is empty.
+    pub search_history: Vec<String>,
+    /// Locally recorded listening history (newest first, capped).
+    pub history: Vec<Track>,
+    /// Remote autocomplete for the search box (debounced, stale replies dropped).
+    pub suggestions: Suggestions,
+    /// Highlighted autocomplete row (`queries` first, then recommended items).
+    pub suggest_sel: Option<usize>,
+    suggest_tx: tokio::sync::mpsc::UnboundedSender<SuggestMsg>,
+    suggest_rx: tokio::sync::mpsc::UnboundedReceiver<SuggestMsg>,
+    suggest_seq: u64,
+    /// Telemetry URL for the current stream (history reporting).
+    current_tracking: Option<String>,
+    /// Whether the current listen was already sent to YouTube Music.
+    history_registered: bool,
+    /// Seconds actually played of the current track (seek/pause-safe),
+    /// used for the history threshold instead of the raw player position.
+    history_listen_secs: f64,
+    last_listen_pos: f64,
+    /// Home feed ("For you") shown while the search box is empty.
+    pub home: Vec<Track>,
+    pub home_sel: usize,
+    pub home_loading: bool,
+    home_rx: tokio::sync::mpsc::UnboundedReceiver<Result<Vec<Track>>>,
+    /// Infinite scroll: append the next search page when the cursor nears
+    /// the end of the loaded list.
+    more_tx: tokio::sync::mpsc::UnboundedSender<MoreMsg>,
+    more_rx: tokio::sync::mpsc::UnboundedReceiver<MoreMsg>,
+    more_inflight: [bool; 4],
+    search_gen: u64,
+    /// Settings screen cursor.
+    pub settings_sel: usize,
+    /// When the player state/position was last polled. Between polls the
+    /// position is extrapolated so the visualizer/progress move every frame.
+    last_player_poll: std::time::Instant,
+}
+
+/// Background autocomplete reply; `seq` discards out-of-order responses.
+struct SuggestMsg {
+    seq: u64,
+    result: Result<Suggestions>,
+}
+
+/// Background "load more search results" reply.
+struct MoreMsg {
+    /// Search generation; replies from an older query are dropped.
+    gen: u64,
+    kind: SearchKind,
+    /// The token this request consumed (restored if the request fails).
+    token: String,
+    result: Result<SearchResults>,
+}
+
+#[derive(Default)]
+pub struct CoverSlot {
+    pub key: Option<String>,
+    /// Protocol for the big Now Playing cover.
+    pub proto: Option<ratatui_image::protocol::StatefulProtocol>,
+    /// Separate protocol for the small footer thumbnail — rendering the same
+    /// stateful protocol at two very different sizes forces a re-encode on
+    /// every frame (and made the big cover flicker / look tiny).
+    pub proto_small: Option<ratatui_image::protocol::StatefulProtocol>,
+}
+
+/// Details + cover of the currently highlighted search result.
+#[derive(Default)]
+pub struct PreviewSlot {
+    /// Thumbnail URL (hq) currently shown (or being fetched).
+    pub key: Option<String>,
+    pub proto: Option<ratatui_image::protocol::StatefulProtocol>,
+    pub pending: bool,
+    pub kind: String,
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+/// Persisted session: what was playing when the app closed.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct SessionState {
+    #[serde(default)]
+    current: Option<Track>,
+    #[serde(default)]
+    current_info: Option<String>,
+    #[serde(default)]
+    queue: Vec<Track>,
+    #[serde(default)]
+    queue_pos: Option<usize>,
+    #[serde(default)]
+    position_secs: f64,
+    #[serde(default = "d_session_volume")]
+    volume: u8,
+    #[serde(default = "d_session_modules")]
+    use_modules: bool,
+}
+
+fn d_session_volume() -> u8 {
+    80
+}
+fn d_session_modules() -> bool {
+    true
+}
+
+fn session_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("session.json")
+}
+
+fn load_session() -> SessionState {
+    std::fs::read_to_string(session_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+impl App {
+    pub async fn new(cfg: Config, no_player: bool) -> Result<Self> {
+        let provider = providers::default_provider(&cfg)?;
+        let mut modules = ModuleManager::new(modules_dir());
+        let _ = modules.load_from_disk();
+        let session = load_session();
+        let mut cfg = cfg;
+        // Restored volume wins over the config file.
+        if session.volume > 0 {
+            cfg.player.volume = session.volume.min(130);
+        }
+        let player = Player::new(
+            cfg.player.mpv_binary.clone(),
+            cfg.player.volume,
+            no_player || cfg.player.backend == "none",
+        );
+        let liked = load_liked();
+        let queue_pos = session
+            .queue_pos
+            .filter(|&i| !session.queue.is_empty() && i < session.queue.len());
+        let has_last = session.current.is_some();
+        let mut resume_note = match (&session.current, session.position_secs) {
+            (Some(t), pos) if pos > 5.0 => format!(
+                "Restored: {} — Space resumes from {}",
+                t.title,
+                fmt_dur(pos)
+            ),
+            (Some(t), _) => format!("Restored: {} — Space resumes", t.title),
+            _ => "Press / to search • ? for help • 1-7 screens".into(),
+        };
+        // Validate the Discord Application ID up front: the IPC library
+        // silently ignores handshake rejections, which otherwise looks
+        // exactly like "Discord doesn't work".
+        let (suggest_tx, suggest_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (more_tx, more_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Fetch the home feed once in the background: personalized when
+        // signed in, trending otherwise. Startup never waits on the network.
+        let (home_tx, home_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let p = provider.clone();
+            tokio::spawn(async move {
+                let _ = home_tx.send(p.home_suggestions().await);
+            });
+        }
+        let discord_tx = if cfg.discord.enabled && !cfg.discord.client_id.trim().is_empty() {
+            match crate::discord::validate_client_id(cfg.discord.client_id.trim()) {
+                Ok(()) => Some(crate::discord::start(
+                    cfg.discord.client_id.trim().to_string(),
+                )),
+                Err(e) => {
+                    tracing::warn!("discord disabled: {e}");
+                    if session.current.is_none() {
+                        resume_note = format!("Discord RPC off ({e}) — run `tuitone discord`");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            cfg,
+            provider,
+            modules,
+            player,
+            //Land on Now Playing when something was playing, Search otherwise.
+            screen: if has_last {
+                Screen::NowPlaying
+            } else {
+                Screen::Search
+            },
+            search_tab: SearchTab::Tracks,
+            query: String::new(),
+            results: SearchResults::default(),
+            sel_track: 0,
+            sel_album: 0,
+            sel_artist: 0,
+            sel_playlist: 0,
+            queue: session.queue,
+            queue_pos,
+            liked,
+            current: session.current,
+            current_info: session.current_info,
+            lyrics: None,
+            lyrics_lines: Vec::new(),
+            lyrics_scroll: 0,
+            status: resume_note,
+            use_modules: session.use_modules,
+            should_quit: false,
+            input_mode: false,
+            no_player,
+            resume_from: if session.position_secs > 5.0 {
+                Some(session.position_secs)
+            } else {
+                None
+            },
+            config_dirty: false,
+            cover_cache: std::sync::Arc::new(crate::cover::CoverCache::new()),
+            cover: std::sync::Arc::new(std::sync::Mutex::new(CoverSlot::default())),
+            preview: std::sync::Arc::new(std::sync::Mutex::new(PreviewSlot::default())),
+            discord_tx,
+            spectrum: None,
+            search_history: load_search_history(),
+            history: load_history(),
+            suggestions: Suggestions::default(),
+            suggest_sel: None,
+            suggest_tx,
+            suggest_rx,
+            suggest_seq: 0,
+            current_tracking: None,
+            history_registered: false,
+            history_listen_secs: 0.0,
+            last_listen_pos: 0.0,
+            home: Vec::new(),
+            home_sel: 0,
+            home_loading: true,
+            home_rx,
+            more_tx,
+            more_rx,
+            more_inflight: [false; 4],
+            search_gen: 0,
+            settings_sel: 0,
+            last_player_poll: std::time::Instant::now(),
+        })
+    }
+
+    fn save_session(&self) {
+        let st = SessionState {
+            current: self.current.clone(),
+            current_info: self.current_info.clone(),
+            queue: self.queue.clone(),
+            queue_pos: self.queue_pos,
+            position_secs: self.player.position_secs,
+            volume: self.cfg.player.volume,
+            use_modules: self.use_modules,
+        };
+        let p = session_path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&p, serde_json::to_string_pretty(&st).unwrap_or_default());
+    }
+
+    pub async fn run(&mut self) -> Result<()> {
+        use crossterm::execute;
+        use crossterm::terminal::disable_raw_mode;
+        use crossterm::terminal::LeaveAlternateScreen;
+        use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
+        use ratatui::Terminal;
+
+        enable_raw_mode()?;
+        let mut stdout = std::io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = ratatui::backend::CrosstermBackend::new(stdout);
+        let mut term = Terminal::new(backend)?;
+
+        // Probe terminal graphics support once (Kitty/Sixel/iTerm2/halfblocks).
+        crate::cover::init_picker();
+
+        // Start the player (mpv) in the background
+        let _ = self.player.ensure_started().await;
+
+        // If we restored a session, fetch its cover + preview art right away
+        // so Now Playing is not empty on launch.
+        if let Some(t) = self.current.clone() {
+            self.kick_cover(&t);
+        }
+
+        let mut ticks: u64 = 0;
+        while !self.should_quit {
+            // ~20 fps redraw: the spectrum/progress extrapolate between the
+            // (slower) mpv polls, so bars move smoothly instead of once per
+            // fifth of a second.
+            term.draw(|f| crate::ui::draw(f, self))?;
+            if crossterm::event::poll(std::time::Duration::from_millis(50))? {
+                if let crossterm::event::Event::Key(k) = crossterm::event::read()? {
+                    self.on_key(k).await;
+                }
+            }
+            // mpv IPC is 5× cheaper at 200 ms; the UI interpolates in between.
+            if self.last_player_poll.elapsed() >= std::time::Duration::from_millis(200) {
+                self.player.poll().await;
+                self.last_player_poll = std::time::Instant::now();
+            }
+            self.poll_suggestions();
+            self.poll_home();
+            self.poll_more();
+            self.maybe_register_history().await;
+            // Checkpoint the session (position etc.) about every 30 s.
+            ticks += 1;
+            if ticks % 600 == 0 {
+                self.save_session();
+                self.send_presence();
+            }
+            // Auto-advance when the track ends (Settings → Autoplay next).
+            if self.cfg.player.autoplay_next
+                && self.player.state == PlayState::Stopped
+                && self.current.is_some()
+                && self.queue_pos.is_some()
+            {
+                if let Some(d) = self.player.duration_secs {
+                    if self.player.position_secs >= d - 0.6 && d > 0.0 {
+                        // Reset before advancing: if the next stream fails to
+                        // start, a 20 fps loop must not skip the whole queue.
+                        self.player.position_secs = 0.0;
+                        self.player.duration_secs = None;
+                        self.next().await;
+                    }
+                }
+            }
+        }
+
+        disable_raw_mode()?;
+        execute!(term.backend_mut(), LeaveAlternateScreen)?;
+        // Persist session (track, queue, position, volume) + config (only when
+        // the user actually changed something, so hand edits are never wiped).
+        self.save_session();
+        if self.config_dirty {
+            let _ = self.cfg.save();
+        }
+        // Clear Discord presence, then never leave the mpv daemon behind.
+        if let Some(tx) = self.discord_tx.take() {
+            let _ = tx.send(crate::discord::PresenceMsg::Clear);
+        }
+        self.player.quit_daemon().await;
+        Ok(())
+    }
+
+    fn save_liked(&self) {
+        let p = crate::config::data_dir().join("liked.json");
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(
+            &p,
+            serde_json::to_string_pretty(&self.liked).unwrap_or_default(),
+        );
+    }
+
+    fn yt_watch_url(t: &Track) -> Option<String> {
+        let id = t.id.trim();
+        let looks_like_video_id = id.len() == 11
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if looks_like_video_id {
+            Some(format!("https://music.youtube.com/watch?v={id}"))
+        } else {
+            None
+        }
+    }
+
+    /// Push the current playback state to Discord (best effort, never blocks).
+    fn send_presence(&mut self) {
+        let Some(tx) = self.discord_tx.clone() else {
+            return;
+        };
+        let msg = match self.current.as_ref() {
+            None => crate::discord::PresenceMsg::Clear,
+            Some(t) => {
+                let paused = self.player.state != PlayState::Playing;
+                let (start, end) = crate::discord::timestamps(
+                    self.player.position_secs,
+                    self.player.duration_secs,
+                );
+                crate::discord::PresenceMsg::NowPlaying {
+                    title: t.title.clone(),
+                    artist: t.artist_line(),
+                    album: t.album.clone(),
+                    url: Self::yt_watch_url(t),
+                    cover_url: t
+                        .thumbnail_url
+                        .clone()
+                        .map(|u| crate::cover::hq_thumb(&u))
+                        .filter(|u| !u.is_empty()),
+                    start_epoch: start,
+                    end_epoch: end,
+                    paused,
+                }
+            }
+        };
+        if tx.send(msg).is_err() {
+            // Presence thread is gone; stop trying.
+            self.discord_tx = None;
+        }
+    }
+
+    pub fn toggle_like_current(&mut self) {
+        if let Some(t) = self.current.clone() {
+            if self.liked.iter().any(|x| x.id == t.id) {
+                self.liked.retain(|x| x.id != t.id);
+                self.status = "Removed from favorites".into();
+            } else {
+                self.liked.push(t);
+                self.status = "Added to favorites ♥".into();
+            }
+            self.save_liked();
+        }
+    }
+
+    pub async fn do_search(&mut self) {
+        let q = self.query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.status = format!("Searching: {q} …");
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.more_inflight = [false; 4];
+        match self.provider.search(&q, 50).await {
+            Ok(r) => {
+                let n = r.tracks.len();
+                let na = r.albums.len();
+                let nar = r.artists.len();
+                let np = r.playlists.len();
+                self.results = r;
+                self.sel_track = 0;
+                self.sel_album = 0;
+                self.sel_artist = 0;
+                self.sel_playlist = 0;
+                // Seed the queue with results (Enter plays, n/N = next)
+                self.status = format!(
+                    "Found {n} tracks · {na} albums · {nar} artists · {np} playlists for “{q}”"
+                );
+                self.record_search(&q);
+                self.suggestions = Suggestions::default();
+                self.suggest_sel = None;
+                // Invalidate any in-flight autocomplete for the previous prefix.
+                self.suggest_seq = self.suggest_seq.wrapping_add(1);
+                self.kick_preview();
+            }
+            Err(e) => {
+                self.status = format!("Search error: {e:#}");
+            }
+        }
+    }
+
+    pub fn selected_track(&self) -> Option<Track> {
+        self.results.tracks.get(self.sel_track).cloned()
+    }
+
+    /// (Re)start the real-time spectrum analyzer for a resolved stream.
+    /// DASH/HLS manifests and undecodable formats yield None (UI falls
+    /// back to decorative bars). Never blocks: all work happens
+    /// in the analyzer's own thread.
+    fn restart_spectrum(
+        &mut self,
+        url: &str,
+        headers: &std::collections::HashMap<String, String>,
+        format_hint: Option<&str>,
+    ) {
+        self.spectrum = if self.cfg.spectrum.enabled {
+            crate::spectrum::SpectrumAnalyzer::start(url, headers, format_hint)
+        } else {
+            None
+        };
+    }
+
+    pub async fn play_track(&mut self, t: Track) {
+        self.status = format!("Resolving: {} — {} …", t.title, t.artist_line());
+        self.lyrics = None;
+        self.lyrics_lines.clear();
+        self.lyrics_scroll = 0;
+        self.resume_from = None;
+        self.current_tracking = None;
+        self.history_registered = false;
+        self.history_listen_secs = 0.0;
+        self.last_listen_pos = 0.0;
+        self.kick_cover(&t);
+        // 1) modules first (when enabled)
+        let mut module_note: Option<String> = None;
+        if self.use_modules && !self.modules.modules.is_empty() {
+            let (resolved, attempts) = self.modules.resolve_via_modules(&t).await;
+            if let Some((mid, info)) = resolved {
+                self.status = format!("Starting playback (module {mid}): {} …", t.title);
+                match self
+                    .player
+                    .load(&info.url, &info.headers, info.format_hint.as_deref())
+                    .await
+                {
+                    Ok(()) => {
+                        self.current = Some(t.clone());
+                        self.current_info = Some(format!(
+                            "{mid} • {}",
+                            info.mime_type.clone().unwrap_or_default()
+                        ));
+                        self.status = format!("Playing via module {mid}: {}", t.title);
+                        self.restart_spectrum(
+                            &info.url,
+                            &info.headers,
+                            info.format_hint.as_deref(),
+                        );
+                        self.current_tracking = info.playback_tracking.clone();
+                        self.history_registered = false;
+                        self.record_history(&t);
+                        self.fetch_lyrics(&t).await;
+                        self.save_session();
+                        self.send_presence();
+                        return;
+                    }
+                    Err(e) => {
+                        module_note = Some(format!("module {mid} playback failed ({e:#})"));
+                    }
+                }
+            } else if let Some(a) = attempts.iter().find(|a| !a.ok) {
+                module_note = Some(format!("module {}: {}", a.module_id, a.detail));
+            }
+        }
+        // 2) default provider (ytmusic)
+        self.status = format!("Resolving via YouTube Music: {} …", t.title);
+        match self.provider.resolve_stream(&t).await {
+            Ok(info) => match self
+                .player
+                .load(&info.url, &info.headers, info.format_hint.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    self.current = Some(t.clone());
+                    self.current_info = Some(info.resolved_by.clone());
+                    self.status = match module_note {
+                        Some(note) => format!("Playing via YTM ({}): {}", note, t.title),
+                        None => format!("Playing: {} ({})", t.title, info.resolved_by),
+                    };
+                    self.restart_spectrum(&info.url, &info.headers, info.format_hint.as_deref());
+                    self.current_tracking = info.playback_tracking.clone();
+                    self.history_registered = false;
+                    self.record_history(&t);
+                    self.fetch_lyrics(&t).await;
+                    self.save_session();
+                    self.send_presence();
+                }
+                Err(e) => self.status = format!("Playback error: {e:#}"),
+            },
+            Err(e) => self.status = format!("No stream available: {e:#}"),
+        }
+    }
+
+    /// Remember a search (newest first, deduped, capped).
+    fn record_search(&mut self, q: &str) {
+        let q = q.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.search_history.retain(|x| !x.eq_ignore_ascii_case(q));
+        self.search_history.insert(0, q.to_string());
+        self.search_history.truncate(20);
+        self.save_search_history();
+    }
+
+    /// Remember a listen locally (newest first, deduped by track id).
+    fn record_history(&mut self, t: &Track) {
+        self.history.retain(|x| x.id != t.id);
+        self.history.insert(0, t.clone());
+        self.history.truncate(100);
+        self.save_history();
+    }
+
+    fn save_search_history(&self) {
+        let p = search_history_path();
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(
+            &p,
+            serde_json::to_string_pretty(&self.search_history).unwrap_or_default(),
+        );
+    }
+
+    fn save_history(&self) {
+        let p = history_path();
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(
+            &p,
+            serde_json::to_string_pretty(&self.history).unwrap_or_default(),
+        );
+    }
+
+    /// Ask the provider for autocomplete (debounced). Stale replies are
+    /// dropped by sequence number, so typing fast stays responsive.
+    fn request_suggestions(&mut self) {
+        let q = self.query.trim().to_string();
+        self.suggest_seq = self.suggest_seq.wrapping_add(1);
+        self.suggest_sel = None;
+        if q.chars().count() < 2 {
+            self.suggestions = Suggestions::default();
+            return;
+        }
+        let seq = self.suggest_seq;
+        let provider = self.provider.clone();
+        let tx = self.suggest_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            let result = provider.suggestions(&q).await;
+            let _ = tx.send(SuggestMsg { seq, result });
+        });
+    }
+
+    fn poll_suggestions(&mut self) {
+        while let Ok(msg) = self.suggest_rx.try_recv() {
+            if msg.seq != self.suggest_seq {
+                continue;
+            }
+            match msg.result {
+                Ok(s) => {
+                    self.suggestions = s;
+                    let total = self.suggestions.queries.len() + self.suggestions.items.len();
+                    if total == 0 {
+                        self.suggest_sel = None;
+                    } else if let Some(i) = self.suggest_sel {
+                        self.suggest_sel = Some(i.min(total - 1));
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("suggestions failed: {e:#}");
+                    self.suggestions = Suggestions::default();
+                }
+            }
+        }
+    }
+
+    fn poll_home(&mut self) {
+        while let Ok(result) = self.home_rx.try_recv() {
+            self.home_loading = false;
+            match result {
+                Ok(tracks) => {
+                    self.home = tracks;
+                    if self.home.is_empty() {
+                        self.home_sel = 0;
+                    } else {
+                        self.home_sel = self.home_sel.min(self.home.len() - 1);
+                    }
+                }
+                Err(e) => tracing::debug!("home feed failed: {e:#}"),
+            }
+        }
+    }
+
+    fn move_suggest(&mut self, d: i32) {
+        let total = self.suggestions.queries.len() + self.suggestions.items.len();
+        if total == 0 {
+            self.suggest_sel = None;
+            return;
+        }
+        self.suggest_sel = Some(match self.suggest_sel {
+            None if d >= 0 => 0,
+            None => total - 1,
+            Some(i) => ((i as i32 + d).rem_euclid(total as i32)) as usize,
+        });
+    }
+
+    /// Send the listen to YouTube Music once enough of the track played
+    /// (ArchiveTune registers history after 30 s by default).
+    async fn maybe_register_history(&mut self) {
+        // Count real playback time: seeking or resuming a saved position must
+        // not instantly satisfy the threshold.
+        let pos = self.player.position_secs;
+        if self.player.state == PlayState::Playing {
+            let delta = (pos - self.last_listen_pos).clamp(0.0, 2.0);
+            self.history_listen_secs += delta;
+        }
+        self.last_listen_pos = pos;
+        if self.history_registered || !self.cfg.ytmusic.save_history {
+            return;
+        }
+        let Some(url) = self.current_tracking.clone() else {
+            return;
+        };
+        let threshold = self.cfg.ytmusic.history_threshold_secs.clamp(5, 60) as f64;
+        if self.history_listen_secs < threshold {
+            return;
+        }
+        let Some(t) = self.current.clone() else {
+            return;
+        };
+        self.history_registered = true;
+        let provider = self.provider.clone();
+        match provider.register_playback(&t, &url).await {
+            Ok(()) => {
+                self.status = format!("History saved: {}", t.title);
+            }
+            Err(e) => tracing::debug!("history registration failed: {e:#}"),
+        }
+    }
+
+    async fn fetch_lyrics(&mut self, t: &Track) {
+        // Module lyrics first, then the open providers in the configured
+        // priority order, then the default provider. Bounded so a hanging
+        // lyrics service can never freeze the TUI.
+        let mut found = None;
+        if self.use_modules {
+            found = self.modules.lyrics_via_modules(t).await;
+        }
+        if found.is_none() {
+            let order = crate::lyrics::normalize_order(&self.cfg.lyrics.providers);
+            found =
+                crate::lyrics::fetch_lyrics_ordered(t, &order, self.cfg.lyrics.timeout_secs).await;
+            if found.is_none() {
+                found = self.provider.lyrics(t).await.unwrap_or(None);
+            }
+        }
+        if let Some(l) = found.as_ref() {
+            if l.format == "ttml" {
+                self.lyrics_lines = crate::lyrics::parse_ttml(&l.text);
+                if self.lyrics_lines.is_empty() {
+                    self.lyrics_lines = crate::lyrics::parse_lrc(&l.text);
+                }
+            } else if l.format == "lrc" || l.format == "syllable" {
+                self.lyrics_lines = crate::lyrics::parse_lrc(&l.text);
+            } else {
+                self.lyrics_lines.clear();
+            }
+        } else {
+            self.lyrics_lines.clear();
+        }
+        self.lyrics = found;
+    }
+
+    /// Fetch the track thumbnail in the background and build a
+    /// terminal-graphics protocol for it. Never blocks playback:
+    /// failures just leave the placeholder in place.
+    fn kick_cover(&self, t: &Track) {
+        let raw = match t.thumbnail_url.clone() {
+            Some(u) if !u.is_empty() => crate::cover::hq_thumb(&u),
+            _ => {
+                if let Ok(mut slot) = self.cover.lock() {
+                    slot.key = None;
+                    slot.proto = None;
+                    slot.proto_small = None;
+                }
+                return;
+            }
+        };
+        // Skip if this exact image is already shown.
+        if let Ok(slot) = self.cover.lock() {
+            if slot.key.as_deref() == Some(&raw)
+                && slot.proto.is_some()
+                && slot.proto_small.is_some()
+            {
+                return;
+            }
+        }
+        if let Ok(mut slot) = self.cover.lock() {
+            slot.key = Some(raw.clone());
+            slot.proto = None;
+            slot.proto_small = None;
+        }
+        let cache = self.cover_cache.clone();
+        let slot_arc = self.cover.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let img = cache.fetch(&raw).await;
+            let Some(img) = img else { return };
+            let proto = crate::cover::make_protocol(&img);
+            let proto_small = crate::cover::make_protocol(&img);
+            if let Ok(mut s) = slot_arc.lock() {
+                if s.key.as_deref() == Some(&raw) {
+                    s.proto = Some(proto);
+                    s.proto_small = Some(proto_small);
+                }
+            }
+        });
+    }
+
+    /// Refresh the search-preview pane for the highlighted result.
+    /// Meta updates synchronously; the image fetches in the background.
+    fn kick_preview(&self) {
+        let (url, kind, title, lines) = match self.search_tab {
+            SearchTab::Tracks => match self.results.tracks.get(self.sel_track) {
+                Some(t) => (
+                    t.thumbnail_url.clone(),
+                    "Track".to_string(),
+                    t.title.clone(),
+                    vec![
+                        format!("Artist: {}", t.artist_line()),
+                        format!("Album: {}", t.album.clone().unwrap_or_else(|| "—".into())),
+                        format!("Duration: {}", t.duration_str()),
+                        format!("ID: {}", t.id),
+                        format!("Source: {}", t.provider),
+                    ],
+                ),
+                None => (None, "Track".into(), "No results".into(), vec![]),
+            },
+            SearchTab::Albums => match self.results.albums.get(self.sel_album) {
+                Some(a) => (
+                    a.thumbnail_url.clone(),
+                    "Album".to_string(),
+                    a.title.clone(),
+                    vec![
+                        format!(
+                            "Artist: {}",
+                            if a.artists.is_empty() {
+                                "—".into()
+                            } else {
+                                a.artists.join(", ")
+                            }
+                        ),
+                        format!("ID: {}", a.id),
+                        format!("Source: {}", a.provider),
+                        "Enter: load album tracks".into(),
+                    ],
+                ),
+                None => (None, "Album".into(), "No results".into(), vec![]),
+            },
+            SearchTab::Artists => match self.results.artists.get(self.sel_artist) {
+                Some(a) => (
+                    a.thumbnail_url.clone(),
+                    "Artist".to_string(),
+                    a.name.clone(),
+                    vec![
+                        format!("ID: {}", a.id),
+                        format!("Source: {}", a.provider),
+                        "Enter: load top songs".into(),
+                    ],
+                ),
+                None => (None, "Artist".into(), "No results".into(), vec![]),
+            },
+            SearchTab::Playlists => match self.results.playlists.get(self.sel_playlist) {
+                Some(p) => (
+                    p.thumbnail_url.clone(),
+                    "Playlist".to_string(),
+                    p.title.clone(),
+                    vec![
+                        format!("ID: {}", p.id),
+                        format!("Source: {}", p.provider),
+                        "Enter: load playlist tracks".into(),
+                    ],
+                ),
+                None => (None, "Playlist".into(), "No results".into(), vec![]),
+            },
+        };
+        let hq = url
+            .map(|u| crate::cover::hq_thumb(&u))
+            .filter(|s| !s.is_empty());
+        let mut slot = match self.preview.lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        slot.kind = kind;
+        slot.title = title;
+        slot.lines = lines;
+        if slot.key == hq && (slot.proto.is_some() || slot.pending || hq.is_none()) {
+            return;
+        }
+        slot.key = hq.clone();
+        slot.proto = None;
+        slot.pending = hq.is_some();
+        if let Some(u) = hq {
+            let cache = self.cover_cache.clone();
+            let slot_arc = self.preview.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(async move {
+                    let img = cache.fetch(&u).await;
+                    if let Some(img) = img {
+                        let proto = crate::cover::make_protocol(&img);
+                        if let Ok(mut s) = slot_arc.lock() {
+                            if s.key.as_deref() == Some(&u) {
+                                s.proto = Some(proto);
+                                s.pending = false;
+                            }
+                        }
+                    } else if let Ok(mut s) = slot_arc.lock() {
+                        if s.key.as_deref() == Some(&u) {
+                            s.pending = false;
+                        }
+                    }
+                });
+            } else {
+                slot.pending = false;
+            }
+        }
+    }
+
+    /// Play the highlighted "For you" pick (empty search box).
+    pub async fn play_home_selected(&mut self) {
+        let Some(t) = self.home.get(self.home_sel).cloned() else {
+            return;
+        };
+        if !self.queue.iter().any(|x| x.id == t.id) {
+            self.queue.push(t.clone());
+            self.queue_pos = Some(self.queue.len() - 1);
+        } else {
+            self.queue_pos = self.queue.iter().position(|x| x.id == t.id);
+        }
+        self.play_track(t).await;
+    }
+
+    pub async fn play_selected(&mut self) {
+        // Every tab is playable: tracks play directly, albums/playlists/
+        // artists resolve to their track list via browse and replace the queue.
+        match self.screen {
+            Screen::Search => match self.search_tab {
+                SearchTab::Tracks => {
+                    if let Some(t) = self.selected_track() {
+                        if !self.queue.iter().any(|x| x.id == t.id) {
+                            self.queue.push(t.clone());
+                            self.queue_pos = Some(self.queue.len() - 1);
+                        } else {
+                            self.queue_pos = self.queue.iter().position(|x| x.id == t.id);
+                        }
+                        self.play_track(t).await;
+                    }
+                }
+                SearchTab::Albums => self.play_selected_album().await,
+                SearchTab::Artists => self.play_selected_artist().await,
+                SearchTab::Playlists => self.play_selected_playlist().await,
+            },
+            Screen::Library => self.play_selected_liked().await,
+            _ => {
+                // Queue/Modules/Help: fall back to the highlighted track.
+                if let Some(t) = self.selected_track() {
+                    self.play_track(t).await;
+                }
+            }
+        }
+    }
+
+    pub fn selected_album(&self) -> Option<Album> {
+        self.results.albums.get(self.sel_album).cloned()
+    }
+    pub fn selected_artist(&self) -> Option<Artist> {
+        self.results.artists.get(self.sel_artist).cloned()
+    }
+    pub fn selected_playlist(&self) -> Option<Playlist> {
+        self.results.playlists.get(self.sel_playlist).cloned()
+    }
+
+    /// Play an album: fetch its tracks, replace the queue, play the first.
+    pub async fn play_selected_album(&mut self) {
+        let Some(a) = self.selected_album() else {
+            return;
+        };
+        self.status = format!("Loading album: {} …", a.title);
+        match self.provider.album_tracks(&a.id).await {
+            Ok(tracks) if !tracks.is_empty() => {
+                self.status = format!("Playing album {} ({} tracks)", a.title, tracks.len());
+                self.queue = tracks;
+                self.queue_pos = Some(0);
+                let t = self.queue[0].clone();
+                self.play_track(t).await;
+            }
+            Ok(_) => self.status = format!("Album {} has no playable tracks", a.title),
+            Err(e) => self.status = format!("Cannot open album: {e:#}"),
+        }
+    }
+
+    /// Play a playlist the same way.
+    pub async fn play_selected_playlist(&mut self) {
+        let Some(p) = self.selected_playlist() else {
+            return;
+        };
+        self.status = format!("Loading playlist: {} …", p.title);
+        match self.provider.playlist_tracks(&p.id).await {
+            Ok(tracks) if !tracks.is_empty() => {
+                self.status = format!("Playing playlist {} ({} tracks)", p.title, tracks.len());
+                self.queue = tracks;
+                self.queue_pos = Some(0);
+                let t = self.queue[0].clone();
+                self.play_track(t).await;
+            }
+            Ok(_) => self.status = format!("Playlist {} has no playable tracks", p.title),
+            Err(e) => self.status = format!("Cannot open playlist: {e:#}"),
+        }
+    }
+
+    /// Play an artist: fetch top songs, replace the queue, play the first.
+    pub async fn play_selected_artist(&mut self) {
+        let Some(a) = self.selected_artist() else {
+            return;
+        };
+        self.status = format!("Loading top songs: {} …", a.name);
+        match self.provider.artist_tracks(&a.id).await {
+            Ok(tracks) if !tracks.is_empty() => {
+                self.status = format!("Playing top songs of {} ({} tracks)", a.name, tracks.len());
+                self.queue = tracks;
+                self.queue_pos = Some(0);
+                let t = self.queue[0].clone();
+                self.play_track(t).await;
+            }
+            Ok(_) => self.status = format!("No playable songs found for {}", a.name),
+            Err(e) => self.status = format!("Cannot open artist: {e:#}"),
+        }
+    }
+
+    async fn play_selected_liked(&mut self) {
+        // Library screen reuses sel_track as the liked-list cursor.
+        if let Some(t) = self.liked.get(self.sel_track).cloned() {
+            if !self.queue.iter().any(|x| x.id == t.id) {
+                self.queue.push(t.clone());
+            }
+            self.queue_pos = self.queue.iter().position(|x| x.id == t.id);
+            self.play_track(t).await;
+        }
+    }
+
+    /// Add the highlighted entry (any tab) to the queue.
+    pub async fn add_selected_to_queue(&mut self) {
+        match self.search_tab {
+            SearchTab::Tracks => {
+                if let Some(t) = self.selected_track() {
+                    self.queue.push(t);
+                    self.status = format!("Added to queue ({} tracks)", self.queue.len());
+                }
+            }
+            SearchTab::Albums => {
+                if let Some(a) = self.selected_album() {
+                    match self.provider.album_tracks(&a.id).await {
+                        Ok(ts) => {
+                            let n = ts.len();
+                            self.queue.extend(ts);
+                            self.status = format!(
+                                "Added album {} ({} tracks, queue: {})",
+                                a.title,
+                                n,
+                                self.queue.len()
+                            );
+                        }
+                        Err(e) => self.status = format!("Cannot open album: {e:#}"),
+                    }
+                }
+            }
+            SearchTab::Artists => {
+                if let Some(a) = self.selected_artist() {
+                    match self.provider.artist_tracks(&a.id).await {
+                        Ok(ts) => {
+                            let n = ts.len();
+                            self.queue.extend(ts);
+                            self.status = format!(
+                                "Added top songs of {} ({} tracks, queue: {})",
+                                a.name,
+                                n,
+                                self.queue.len()
+                            );
+                        }
+                        Err(e) => self.status = format!("Cannot open artist: {e:#}"),
+                    }
+                }
+            }
+            SearchTab::Playlists => {
+                if let Some(p) = self.selected_playlist() {
+                    match self.provider.playlist_tracks(&p.id).await {
+                        Ok(ts) => {
+                            let n = ts.len();
+                            self.queue.extend(ts);
+                            self.status = format!(
+                                "Added playlist {} ({} tracks, queue: {})",
+                                p.title,
+                                n,
+                                self.queue.len()
+                            );
+                        }
+                        Err(e) => self.status = format!("Cannot open playlist: {e:#}"),
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn next(&mut self) {
+        if self.queue.is_empty() {
+            // Build a queue from the current results
+            self.queue = self.results.tracks.clone();
+            self.queue_pos = None;
+        }
+        let nxt = match self.queue_pos {
+            None => 0,
+            Some(i) => i + 1,
+        };
+        if nxt < self.queue.len() {
+            self.queue_pos = Some(nxt);
+            let t = self.queue[nxt].clone();
+            self.play_track(t).await;
+            return;
+        }
+        // Queue exhausted: Settings → Autoplay similar appends a few "For
+        // you" picks (personalized when signed in) and keeps going.
+        if self.cfg.player.autoplay_similar {
+            let picks: Vec<Track> = self
+                .home
+                .iter()
+                .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
+                .take(10)
+                .cloned()
+                .collect();
+            if !picks.is_empty() {
+                let n = picks.len();
+                self.queue.extend(picks);
+                self.queue_pos = Some(self.queue.len() - n);
+                let t = self.queue[self.queue.len() - n].clone();
+                self.status = format!("Autoplay: {} more similar tracks", n);
+                self.play_track(t).await;
+                return;
+            }
+        }
+        self.status = "End of queue".into();
+    }
+
+    pub async fn prev(&mut self) {
+        if let Some(i) = self.queue_pos {
+            if i > 0 {
+                self.queue_pos = Some(i - 1);
+                let t = self.queue[self.queue_pos.unwrap()].clone();
+                self.play_track(t).await;
+            }
+        }
+    }
+
+    async fn on_key(&mut self, k: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // Search input mode
+        if self.input_mode {
+            match k.code {
+                KeyCode::Esc => {
+                    // First Esc closes the autocomplete list, second exits input.
+                    if self.suggest_sel.is_some() {
+                        self.suggest_sel = None;
+                    } else {
+                        self.input_mode = false;
+                        self.suggestions = Suggestions::default();
+                        self.suggest_seq = self.suggest_seq.wrapping_add(1);
+                    }
+                }
+                KeyCode::Enter => {
+                    self.input_mode = false;
+                    if let Some(i) = self.suggest_sel.take() {
+                        let query_count = self.suggestions.queries.len();
+                        if i < query_count {
+                            self.query = self.suggestions.queries[i].clone();
+                            self.suggestions = Suggestions::default();
+                            self.do_search().await;
+                        } else if let Some(t) = self.suggestions.items.get(i - query_count).cloned()
+                        {
+                            self.suggestions = Suggestions::default();
+                            self.play_track(t).await;
+                        } else {
+                            self.do_search().await;
+                        }
+                    } else {
+                        self.do_search().await;
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    self.request_suggestions();
+                }
+                KeyCode::Char(c) => {
+                    self.query.push(c);
+                    self.request_suggestions();
+                }
+                KeyCode::Down | KeyCode::Tab => self.move_suggest(1),
+                KeyCode::Up | KeyCode::BackTab => self.move_suggest(-1),
+                _ => {}
+            }
+            return;
+        }
+        // Settings screen: navigate, toggle, adjust — then fall through for
+        // global keys (q, numbers, /, ?).
+        if self.screen == Screen::Settings {
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.move_sel(1);
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.move_sel(-1);
+                    return;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.activate_setting();
+                    return;
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => {
+                    self.adjust_setting(1);
+                    return;
+                }
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => {
+                    self.adjust_setting(-1);
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.screen = Screen::Search;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match k.code {
+            KeyCode::Char('q') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true
+            }
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('/') => {
+                // Always jump to Search first — typing into another screen
+                // left the input invisible and the results unseen.
+                self.screen = Screen::Search;
+                self.input_mode = true;
+                self.request_suggestions();
+            }
+            KeyCode::Char('?') => self.screen = Screen::Help,
+            KeyCode::Char('1') => self.screen = Screen::NowPlaying,
+            KeyCode::Char('2') => self.screen = Screen::Search,
+            KeyCode::Char('3') => self.screen = Screen::Queue,
+            KeyCode::Char('4') => self.screen = Screen::Library,
+            KeyCode::Char('5') => self.screen = Screen::Modules,
+            KeyCode::Char('6') => self.screen = Screen::Help,
+            KeyCode::Char('7') | KeyCode::Char(',') => self.screen = Screen::Settings,
+            KeyCode::Tab => {
+                self.search_tab = match self.search_tab {
+                    SearchTab::Tracks => SearchTab::Albums,
+                    SearchTab::Albums => SearchTab::Artists,
+                    SearchTab::Artists => SearchTab::Playlists,
+                    SearchTab::Playlists => SearchTab::Tracks,
+                };
+            }
+            KeyCode::Enter => {
+                if self.screen == Screen::Search {
+                    if self.query.trim().is_empty() {
+                        self.play_home_selected().await;
+                    } else {
+                        self.play_selected().await;
+                    }
+                }
+            }
+            KeyCode::Char(' ') => {
+                // Resume a restored session when nothing is loaded yet.
+                if self.current.is_some() && self.player.current_url.is_none() {
+                    if let Some(t) = self.current.clone() {
+                        let pos = self.resume_from;
+                        self.play_track(t).await;
+                        if self.player.state == PlayState::Playing {
+                            self.resume_from = None;
+                            if let Some(p) = pos {
+                                let _ = self.player.seek(p).await;
+                                self.player.position_secs = p.max(0.0);
+                            }
+                        }
+                    }
+                } else {
+                    let _ = self.player.toggle().await;
+                }
+                self.save_session();
+                self.send_presence();
+            }
+            KeyCode::Char('n') => self.next().await,
+            KeyCode::Char('p') | KeyCode::Char('N') => self.prev().await,
+            KeyCode::Char('s') => {
+                let _ = self.player.stop().await;
+                self.current = None;
+                self.resume_from = None;
+                self.spectrum = None;
+                self.current_tracking = None;
+                self.history_registered = true;
+                self.history_listen_secs = 0.0;
+                self.last_listen_pos = 0.0;
+                self.save_session();
+                self.send_presence();
+            }
+            KeyCode::Char('l') => self.toggle_like_current(),
+            KeyCode::Char('m') => {
+                self.use_modules = !self.use_modules;
+                self.status = if self.use_modules {
+                    "Modules: ENABLED".into()
+                } else {
+                    "Modules: DISABLED (YouTube Music only)".into()
+                };
+                self.config_dirty = true;
+                self.save_session();
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                let step = self.cfg.player.volume_step.max(1);
+                let v = self.cfg.player.volume.saturating_add(step).min(130);
+                self.cfg.player.volume = v;
+                let _ = self.player.set_volume(v).await;
+                self.config_dirty = true;
+                self.save_session();
+            }
+            KeyCode::Char('-') => {
+                let step = self.cfg.player.volume_step.max(1);
+                let v = self.cfg.player.volume.saturating_sub(step);
+                self.cfg.player.volume = v;
+                let _ = self.player.set_volume(v).await;
+                self.config_dirty = true;
+                self.save_session();
+            }
+            KeyCode::Right | KeyCode::Char('f') => {
+                let step = self.cfg.player.seek_step_secs.max(1) as f64;
+                let _ = self.player.seek(step).await;
+                self.send_presence();
+            }
+            KeyCode::Left | KeyCode::Char('b') => {
+                let step = self.cfg.player.seek_step_secs.max(1) as f64;
+                let _ = self.player.seek(-step).await;
+                self.send_presence();
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
+            KeyCode::Char('a') => {
+                // Add the highlighted entry (any tab) to the queue
+                self.add_selected_to_queue().await;
+            }
+            _ => {}
+        }
+        // Keep the details pane in sync with the highlight.
+        if self.screen == Screen::Search {
+            self.kick_preview();
+        }
+    }
+
+    fn move_sel(&mut self, d: i32) {
+        if self.screen == Screen::Settings {
+            let n = SETTINGS_ROWS;
+            self.settings_sel = ((self.settings_sel as i32 + d).rem_euclid(n as i32)) as usize;
+            return;
+        }
+        // Empty search box → Discover ("For you") selection.
+        if self.screen == Screen::Search && self.query.trim().is_empty() {
+            let n = self.home.len();
+            if n > 0 {
+                self.home_sel = ((self.home_sel as i32 + d).rem_euclid(n as i32)) as usize;
+            }
+            return;
+        }
+        match self.search_tab {
+            SearchTab::Tracks => {
+                let n = self.results.tracks.len();
+                if n == 0 {
+                    return;
+                }
+                self.sel_track = ((self.sel_track as i32 + d).rem_euclid(n as i32)) as usize;
+            }
+            SearchTab::Albums => {
+                let n = self.results.albums.len().max(1);
+                self.sel_album = ((self.sel_album as i32 + d).rem_euclid(n as i32)) as usize;
+            }
+            SearchTab::Artists => {
+                let n = self.results.artists.len().max(1);
+                self.sel_artist = ((self.sel_artist as i32 + d).rem_euclid(n as i32)) as usize;
+            }
+            SearchTab::Playlists => {
+                let n = self.results.playlists.len().max(1);
+                self.sel_playlist = ((self.sel_playlist as i32 + d).rem_euclid(n as i32)) as usize;
+            }
+        }
+        self.maybe_load_more();
+    }
+
+    /// Selected row of the active search tab.
+    fn selected_index(&self) -> usize {
+        match self.search_tab {
+            SearchTab::Tracks => self.sel_track,
+            SearchTab::Albums => self.sel_album,
+            SearchTab::Artists => self.sel_artist,
+            SearchTab::Playlists => self.sel_playlist,
+        }
+    }
+
+    fn selected_len(&self) -> usize {
+        match self.search_tab {
+            SearchTab::Tracks => self.results.tracks.len(),
+            SearchTab::Albums => self.results.albums.len(),
+            SearchTab::Artists => self.results.artists.len(),
+            SearchTab::Playlists => self.results.playlists.len(),
+        }
+    }
+
+    /// When the cursor approaches the end, fetch the next page in the
+    /// background (infinite scroll). One request per tab at a time.
+    fn maybe_load_more(&mut self) {
+        if self.screen != Screen::Search || self.query.trim().is_empty() {
+            return;
+        }
+        let len = self.selected_len();
+        if len == 0 || self.selected_index() + 3 < len {
+            return;
+        }
+        let kind = match self.search_tab {
+            SearchTab::Tracks => SearchKind::Tracks,
+            SearchTab::Albums => SearchKind::Albums,
+            SearchTab::Artists => SearchKind::Artists,
+            SearchTab::Playlists => SearchKind::Playlists,
+        };
+        let idx = kind_index(kind);
+        if self.more_inflight[idx] {
+            return;
+        }
+        let Some(token) = self.results.continuations.get(kind).map(str::to_string) else {
+            return;
+        };
+        // Consume the token now: if this request fails, retry only after the
+        // user moves again.
+        self.results.continuations.set(kind, None);
+        self.more_inflight[idx] = true;
+        let gen = self.search_gen;
+        let provider = self.provider.clone();
+        let tx = self.more_tx.clone();
+        tokio::spawn(async move {
+            let result = provider.search_more(kind, &token).await;
+            let _ = tx.send(MoreMsg {
+                gen,
+                kind,
+                token,
+                result,
+            });
+        });
+    }
+
+    fn poll_more(&mut self) {
+        while let Ok(msg) = self.more_rx.try_recv() {
+            let idx = kind_index(msg.kind);
+            self.more_inflight[idx] = false;
+            if msg.gen != self.search_gen {
+                continue;
+            }
+            match msg.result {
+                Ok(mut more) => {
+                    let next = more.continuations.get(msg.kind).map(str::to_string);
+                    let added = match msg.kind {
+                        SearchKind::Tracks => append_tracks(
+                            &mut self.results.tracks,
+                            std::mem::take(&mut more.tracks),
+                        ),
+                        SearchKind::Albums => append_albums(
+                            &mut self.results.albums,
+                            std::mem::take(&mut more.albums),
+                        ),
+                        SearchKind::Artists => append_artists(
+                            &mut self.results.artists,
+                            std::mem::take(&mut more.artists),
+                        ),
+                        SearchKind::Playlists => append_playlists(
+                            &mut self.results.playlists,
+                            std::mem::take(&mut more.playlists),
+                        ),
+                    };
+                    // No new items or no token → this tab is exhausted.
+                    self.results
+                        .continuations
+                        .set(msg.kind, if added > 0 { next } else { None });
+                    if added > 0 {
+                        self.status = format!(
+                            "Loaded {added} more {} ({} total)",
+                            match msg.kind {
+                                SearchKind::Tracks => "songs",
+                                SearchKind::Albums => "albums",
+                                SearchKind::Artists => "artists",
+                                SearchKind::Playlists => "playlists",
+                            },
+                            self.len_of(msg.kind)
+                        );
+                    }
+                }
+                Err(e) => {
+                    // Keep the token so moving again retries this page.
+                    self.results.continuations.set(msg.kind, Some(msg.token));
+                    tracing::debug!("load more failed: {e:#}");
+                }
+            }
+        }
+    }
+
+    fn len_of(&self, kind: SearchKind) -> usize {
+        match kind {
+            SearchKind::Tracks => self.results.tracks.len(),
+            SearchKind::Albums => self.results.albums.len(),
+            SearchKind::Artists => self.results.artists.len(),
+            SearchKind::Playlists => self.results.playlists.len(),
+        }
+    }
+
+    /// Enter/Space on the Settings screen: toggle bools, bump steppers.
+    fn activate_setting(&mut self) {
+        match self.settings_sel {
+            0 => {
+                self.cfg.player.autoplay_next = !self.cfg.player.autoplay_next;
+                self.status = format!(
+                    "Autoplay next: {}",
+                    if self.cfg.player.autoplay_next {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                );
+                self.config_dirty = true;
+            }
+            1 => {
+                self.cfg.player.autoplay_similar = !self.cfg.player.autoplay_similar;
+                self.status = format!(
+                    "Autoplay similar when the queue ends: {}",
+                    if self.cfg.player.autoplay_similar {
+                        "ON (uses For you picks)"
+                    } else {
+                        "OFF"
+                    }
+                );
+                self.config_dirty = true;
+            }
+            2 => {
+                self.use_modules = !self.use_modules;
+                self.status = if self.use_modules {
+                    "Modules: ENABLED".into()
+                } else {
+                    "Modules: DISABLED (YouTube Music only)".into()
+                };
+                self.save_session();
+            }
+            3 => {
+                self.cfg.ytmusic.save_history = !self.cfg.ytmusic.save_history;
+                let logged_in = !self.cfg.ytmusic.cookie.trim().is_empty()
+                    || !self.cfg.ytmusic.auth_token.trim().is_empty();
+                self.status = if self.cfg.ytmusic.save_history && !logged_in {
+                    "History saving: ON — sign in with `tuitone login` to sync".into()
+                } else {
+                    format!(
+                        "History saving: {}",
+                        if self.cfg.ytmusic.save_history {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
+                    )
+                };
+                self.config_dirty = true;
+            }
+            4 => self.adjust_setting(1),
+            5 => self.adjust_setting(1),
+            6 => self.adjust_setting(1),
+            7 => {
+                self.cfg.spectrum.enabled = !self.cfg.spectrum.enabled;
+                if !self.cfg.spectrum.enabled {
+                    self.spectrum = None;
+                }
+                self.status = format!(
+                    "Spectrum: {} (applies to the next track)",
+                    if self.cfg.spectrum.enabled {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                );
+                self.config_dirty = true;
+            }
+            8 => {
+                self.cfg.ui.show_lyrics_pane = !self.cfg.ui.show_lyrics_pane;
+                self.status = format!(
+                    "Lyrics pane: {}",
+                    if self.cfg.ui.show_lyrics_pane {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                );
+                self.config_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// ←/→ on the Settings screen: change numeric steps.
+    fn adjust_setting(&mut self, delta: i32) {
+        match self.settings_sel {
+            4 => {
+                let v = self.cfg.ytmusic.history_threshold_secs as i64 + delta as i64 * 5;
+                self.cfg.ytmusic.history_threshold_secs = v.clamp(5, 60) as u64;
+                self.status = format!(
+                    "History threshold: {} s",
+                    self.cfg.ytmusic.history_threshold_secs
+                );
+                self.config_dirty = true;
+            }
+            5 => {
+                let v = self.cfg.player.seek_step_secs as i64 + delta as i64 * 5;
+                self.cfg.player.seek_step_secs = v.clamp(1, 60) as u64;
+                self.status = format!("Seek step: {} s", self.cfg.player.seek_step_secs);
+                self.config_dirty = true;
+            }
+            6 => {
+                let v = self.cfg.player.volume_step as i64 + delta as i64 * 5;
+                self.cfg.player.volume_step = v.clamp(1, 30) as u8;
+                self.status = format!("Volume step: {}", self.cfg.player.volume_step);
+                self.config_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Playback position with a short local extrapolation since the last mpv
+    /// poll (capped so a stalled IPC connection cannot run away). Used by the
+    /// progress bar and the spectrum — both update at the redraw rate.
+    pub fn playback_position(&self) -> f64 {
+        if self.player.state == PlayState::Playing {
+            let extra = self
+                .last_player_poll
+                .elapsed()
+                .as_secs_f64()
+                .clamp(0.0, 0.3);
+            let est = self.player.position_secs + extra;
+            match self.player.duration_secs {
+                Some(d) if d > 0.0 => est.min(d),
+                _ => est,
+            }
+        } else {
+            self.player.position_secs
+        }
+    }
+
+    pub fn progress(&self) -> (f64, Option<f64>) {
+        (self.playback_position(), self.player.duration_secs)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_demo(&self) -> bool {
+        self.no_player
+    }
+}
+
+fn kind_index(kind: SearchKind) -> usize {
+    match kind {
+        SearchKind::Tracks => 0,
+        SearchKind::Albums => 1,
+        SearchKind::Artists => 2,
+        SearchKind::Playlists => 3,
+    }
+}
+
+fn append_tracks(dst: &mut Vec<Track>, src: Vec<Track>) -> usize {
+    let mut seen: std::collections::HashSet<String> = dst.iter().map(|t| t.id.clone()).collect();
+    let before = dst.len();
+    for t in src {
+        if seen.insert(t.id.clone()) {
+            dst.push(t);
+        }
+    }
+    dst.len() - before
+}
+
+fn append_albums(dst: &mut Vec<Album>, src: Vec<Album>) -> usize {
+    let mut seen: std::collections::HashSet<String> = dst.iter().map(|a| a.id.clone()).collect();
+    let before = dst.len();
+    for a in src {
+        if seen.insert(a.id.clone()) {
+            dst.push(a);
+        }
+    }
+    dst.len() - before
+}
+
+fn append_artists(dst: &mut Vec<Artist>, src: Vec<Artist>) -> usize {
+    let mut seen: std::collections::HashSet<String> = dst.iter().map(|a| a.id.clone()).collect();
+    let before = dst.len();
+    for a in src {
+        if seen.insert(a.id.clone()) {
+            dst.push(a);
+        }
+    }
+    dst.len() - before
+}
+
+fn append_playlists(dst: &mut Vec<Playlist>, src: Vec<Playlist>) -> usize {
+    let mut seen: std::collections::HashSet<String> = dst.iter().map(|p| p.id.clone()).collect();
+    let before = dst.len();
+    for p in src {
+        if seen.insert(p.id.clone()) {
+            dst.push(p);
+        }
+    }
+    dst.len() - before
+}
+
+fn search_history_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("search_history.json")
+}
+
+fn history_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("history.json")
+}
+
+fn load_search_history() -> Vec<String> {
+    std::fs::read_to_string(search_history_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn load_history() -> Vec<Track> {
+    std::fs::read_to_string(history_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn load_liked() -> Vec<Track> {
+    let p = crate::config::data_dir().join("liked.json");
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn fmt_dur(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[allow(dead_code)]
+fn _assert_local_provider() {
+    let _ = LocalProvider;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_track() -> Track {
+        Track {
+            id: "x".into(),
+            title: "T".into(),
+            artists: vec!["A".into()],
+            album: None,
+            album_id: None,
+            duration_secs: Some(200),
+            explicit: None,
+            isrc: None,
+            thumbnail_url: None,
+            provider: "t".into(),
+            stream_url: None,
+        }
+    }
+
+    #[test]
+    fn append_more_dedupes_by_id() {
+        let mk = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        };
+        let mut tracks = vec![mk("a")];
+        let added = append_tracks(&mut tracks, vec![mk("a"), mk("b"), mk("c")]);
+        assert_eq!(added, 2);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[1].id, "b");
+    }
+
+    #[tokio::test]
+    async fn session_save_load_restore() {
+        // Don't clobber a real user session: back it up, restore afterwards.
+        let p = session_path();
+        let backup = std::fs::read_to_string(&p).ok();
+        let _ = std::fs::remove_file(&p);
+
+        // 1) save path
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.current = Some(test_track());
+        app.current_info = Some("src".into());
+        app.queue = vec![test_track()];
+        app.queue_pos = Some(0);
+        app.player.position_secs = 42.0;
+        app.cfg.player.volume = 66;
+        app.use_modules = false;
+        app.save_session();
+        let loaded = load_session();
+        assert_eq!(loaded.current.unwrap().title, "T");
+        assert_eq!(loaded.queue.len(), 1);
+        assert_eq!(loaded.queue_pos, Some(0));
+        assert!((loaded.position_secs - 42.0).abs() < 0.01);
+        assert_eq!(loaded.volume, 66);
+        assert!(!loaded.use_modules);
+
+        // 2) restore path in App::new (lands on Now Playing with resume pos)
+        let app2 = App::new(Config::default(), true).await.unwrap();
+        assert_eq!(app2.screen, Screen::NowPlaying);
+        assert_eq!(app2.resume_from, Some(42.0));
+        assert_eq!(app2.cfg.player.volume, 66);
+        assert!(!app2.use_modules);
+        assert_eq!(app2.queue.len(), 1);
+        assert!(app2.status.contains("Restored"));
+
+        // 3) out-of-range queue_pos is clamped away, empty session → Search
+        let _ = std::fs::remove_file(&p);
+        let app3 = App::new(Config::default(), true).await.unwrap();
+        assert_eq!(app3.screen, Screen::Search);
+        assert_eq!(app3.resume_from, None);
+
+        match backup {
+            Some(b) => {
+                let _ = std::fs::write(&p, b);
+            }
+            None => {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_presence_wiring() {
+        // Disabled config → no sender, send_presence is a no-op.
+        let mut plain = App::new(Config::default(), true).await.unwrap();
+        assert!(plain.discord_tx.is_none());
+        let _ = plain.current.take();
+        plain.send_presence();
+        // Dead sender is dropped instead of panicking or leaking.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        app.discord_tx = Some(tx);
+        app.current = Some(test_track());
+        app.player.position_secs = 10.0;
+        app.send_presence();
+        assert!(app.discord_tx.is_none());
+        // Validation rejects garbage IDs without a real handshake round-trip
+        // when no socket exists; with a socket it asks Discord itself.
+        let bad = crate::discord::validate_client_id("123");
+        assert!(bad.is_err());
+        assert!(crate::discord::validate_client_id("").is_err());
+    }
+}

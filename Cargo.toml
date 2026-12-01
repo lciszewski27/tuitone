@@ -1,0 +1,57 @@
+[package]
+name = "tuitone"
+version = "0.1.0"
+edition = "2021"
+description = "Modern, fast music TUI in Rust — YouTube Music by default + .arch (QuickJS) modules a la ArchiveTune"
+authors = ["tuitone contributors"]
+license = "MIT"
+repository = "https://github.com/lciszewski27/tuitone"
+keywords = ["tui", "music", "youtube-music", "ratatui", "quickjs"]
+categories = ["multimedia", "command-line-utilities"]
+rust-version = "1.75"
+
+[[bin]]
+name = "tuitone"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ratatui = "0.29"
+ratatui-image = "8"
+image = "0.25"
+symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "mp3", "vorbis", "pcm", "isomp4", "mkv", "ogg", "wav"] }
+symphonia-opus = "0.1"
+discord-rich-presence = "0.2"
+crossterm = "0.28"
+rquickjs = { version = "0.9", features = ["full"] }
+zip = "2"
+sha1 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures = "0.3"
+url = "2"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+fuzzy-matcher = "0.3"
+textwrap = "0.16"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 0

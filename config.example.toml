@@ -1,0 +1,65 @@
+# tuitone example config — copy to ~/.config/tuitone/config.toml
+default_provider = "ytmusic"
+
+[ytmusic]
+hl = "en"
+gl = "US"
+quality = "high"
+
+# `tuitone login` fills the auth fields below — no need to edit them by hand.
+# cookie = full YouTube Music cookie containing LOGIN_INFO and SAPISID
+#          (SAPISIDHASH is computed per request; the password is never stored).
+# auth_token = Google OAuth access token (alternative to the cookie, ~1 h).
+cookie = ""
+auth_token = ""
+# Brand-account page id (parsed from the DATASYNC_ID cookie on login).
+data_sync_id = ""
+# Google account slot: X-Goog-AuthUser (0 = default account).
+account_index = 0
+# Display only, filled after a successful login.
+account_name = ""
+account_email = ""
+# Write listens into the YouTube Music account history (needs login).
+save_history = true
+# Seconds of playback before a listen is registered (ArchiveTune default: 30).
+history_threshold_secs = 30
+visitor_data = ""
+
+[player]
+backend = "mpv"        # "mpv" or "none" (demo mode)
+mpv_binary = "mpv"
+ytdlp_binary = "yt-dlp"
+volume = 80
+
+# Autoplay: start the next queue track when one ends; optionally keep going
+# with "For you" picks when the queue is exhausted (Settings → Autoplay).
+autoplay_next = true
+autoplay_similar = false
+# Step sizes for keyboard control (←/→ seek, +/- volume).
+seek_step_secs = 10
+volume_step = 5
+
+[ui]
+show_lyrics_pane = true
+show_queue = true
+
+[network]
+timeout_secs = 20
+proxy = ""
+
+# Lyrics providers (first hit wins) + shared timeout in seconds.
+# Known: "unison" (Better Lyrics, word-timed TTML), "lrcred" (lrc.red, word-timed TTML), "lrclib" (line-timed LRC).
+[lyrics]
+providers = ["unison", "lrcred", "lrclib"]
+timeout_secs = 12
+# 1. Go to https://discord.com/developers → Applications → New Application.
+# 2. Copy the Application ID below and set enabled = true.
+# 3. Restart tuitone with the Discord desktop client running.
+[discord]
+enabled = false
+client_id = ""
+
+# Real-time spectrum (own background decode of the played stream).
+# Disable on metered connections — analysis re-downloads the audio.
+[spectrum]
+enabled = true

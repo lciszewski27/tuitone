@@ -1,0 +1,420 @@
+//! Headless audio backend: mpv as a background daemon (JSON IPC).
+//!
+//! The player NEVER opens a window:
+//! `--vo=null --audio-display=no --force-window=no --no-video` plus
+//! `--really-quiet --no-terminal --osd-level=0`, stdio fully nulled.
+//! A `--no-player` demo mode exists for UI testing without audio.
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayState {
+    Stopped,
+    Playing,
+    Paused,
+}
+
+pub struct Player {
+    mpv_bin: PathBuf,
+    socket: PathBuf,
+    log_file: PathBuf,
+    child: Option<tokio::process::Child>,
+    volume: u8,
+    pub state: PlayState,
+    pub position_secs: f64,
+    pub duration_secs: Option<f64>,
+    pub current_url: Option<String>,
+    demo: bool,
+    /// Wall-clock of the previous poll (demo mode advances in real time).
+    last_tick: std::time::Instant,
+}
+
+impl Player {
+    pub fn new(mpv_bin: String, volume: u8, demo: bool) -> Self {
+        let sock = std::env::temp_dir().join(format!("tuitone-mpv-{}.sock", std::process::id()));
+        let log = crate::config::cache_dir().join("mpv.log");
+        Self {
+            mpv_bin: PathBuf::from(mpv_bin),
+            socket: sock,
+            log_file: log,
+            child: None,
+            volume,
+            state: PlayState::Stopped,
+            position_secs: 0.0,
+            duration_secs: None,
+            current_url: None,
+            demo,
+            last_tick: std::time::Instant::now(),
+        }
+    }
+
+    /// Fully headless mpv flags. No window, no OSD, no terminal output.
+    /// Diagnostics still go to the log file (`--msg-level=all=warn`).
+    fn mpv_args(&self) -> Vec<String> {
+        vec![
+            "--idle=yes".into(),
+            "--no-video".into(),
+            "--vo=null".into(),
+            "--audio-display=no".into(),
+            "--force-window=no".into(),
+            "--no-terminal".into(),
+            "--msg-level=all=warn".into(),
+            format!("--log-file={}", self.log_file.display()),
+            "--osd-level=0".into(),
+            "--no-input-default-bindings".into(),
+            "--no-input-cursor".into(),
+            "--no-resume-playback".into(),
+            "--audio-pitch-correction=yes".into(),
+            format!("--input-ipc-server={}", self.socket.display()),
+            format!("--volume={}", self.volume),
+        ]
+    }
+
+    pub async fn ensure_started(&mut self) -> Result<()> {
+        if self.demo {
+            return Ok(());
+        }
+        if self.child.is_some() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        // Fresh diagnostics per session so `mpv.log` tail always matches this run.
+        if let Some(parent) = self.log_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&self.log_file);
+        let mut cmd = tokio::process::Command::new(&self.mpv_bin);
+        cmd.args(self.mpv_args());
+        // Fully detached: no window, no console, no pipes leaking into the TUI.
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: never flash a console window on Windows.
+            cmd.creation_flags(0x08000000);
+        }
+        // Keep the daemon quiet even if the binary ignores flags.
+        cmd.env("MPV_VERBOSE", "no");
+        let child = cmd
+            .spawn()
+            .context("cannot start mpv (install mpv or use --no-player)")?;
+        self.child = Some(child);
+        // Wait for the IPC socket, then force audio-only just in case.
+        for _ in 0..50 {
+            if self.socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let _ = self.cmd(json!(["set_property", "vo", "null"])).await;
+        let _ = self
+            .cmd(json!(["set_property", "force-window", false]))
+            .await;
+        let _ = self
+            .cmd(json!(["set_property", "audio-display", false]))
+            .await;
+        Ok(())
+    }
+
+    async fn cmd(&self, command: Value) -> Result<Value> {
+        #[cfg(unix)]
+        {
+            use tokio::net::UnixStream;
+            let mut s = UnixStream::connect(&self.socket)
+                .await
+                .context("no connection to mpv IPC")?;
+            let mut msg = serde_json::to_string(&json!({"command": command}))?;
+            msg.push('\n');
+            s.write_all(msg.as_bytes()).await?;
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).await?;
+            Ok(serde_json::from_str(&line).unwrap_or(Value::Null))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = command;
+            anyhow::bail!(
+                "mpv IPC on Windows needs named pipes — run mpv sidecar manually or use WSL in this build"
+            )
+        }
+    }
+
+    /// Map a module/provider format hint to an ffmpeg demuxer name.
+    /// Extensionless DASH/HLS URLs need this — probing alone often fails.
+    fn lavf_format(format_hint: Option<&str>) -> Option<&'static str> {
+        let h = format_hint.unwrap_or("").to_lowercase();
+        if h.contains("dash") || h.contains("mpd") {
+            Some("dash")
+        } else if h.contains("hls") || h.contains("m3u") || h.contains("mpegurl") {
+            Some("hls")
+        } else {
+            None
+        }
+    }
+
+    /// Last lines of the mpv log, for actionable error messages.
+    fn log_tail(&self, n: usize) -> String {
+        let txt = std::fs::read_to_string(&self.log_file).unwrap_or_default();
+        let lines: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            return format!("(no mpv log yet at {})", self.log_file.display());
+        }
+        lines
+            .iter()
+            .rev()
+            .take(n)
+            .rev()
+            .map(|s| s.trim().chars().take(220).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    async fn loadfile(&self, url: &str, lavf: Option<&str>) -> Result<Value> {
+        if let Some(fmt) = lavf {
+            // Newer mpv accepts per-file options; fall back to plain loadfile
+            // when the daemon rejects the options object.
+            let r = self
+                .cmd(json!(["loadfile", url, "replace", -1, {"demuxer-lavf-format": fmt}]))
+                .await?;
+            let err = r.get("error").and_then(|e| e.as_str()).unwrap_or("");
+            if err == "success" {
+                return Ok(r);
+            }
+            if err.to_lowercase().contains("invalid") || err.to_lowercase().contains("unknown") {
+                return self.cmd(json!(["loadfile", url, "replace"])).await;
+            }
+            return Ok(r);
+        }
+        self.cmd(json!(["loadfile", url, "replace"])).await
+    }
+
+    pub async fn load(
+        &mut self,
+        url: &str,
+        headers: &std::collections::HashMap<String, String>,
+        format_hint: Option<&str>,
+    ) -> Result<()> {
+        if self.demo {
+            self.current_url = Some(url.to_string());
+            self.state = PlayState::Playing;
+            self.position_secs = 0.0;
+            self.duration_secs = Some(210.0);
+            return Ok(());
+        }
+        self.ensure_started().await?;
+        // Keep it audio-only for every load (playlists from modules/YT are audio).
+        let _ = self.cmd(json!(["set_property", "vo", "null"])).await;
+        let _ = self.cmd(json!(["set_property", "vid", "no"])).await;
+        if !headers.is_empty() {
+            let hv: Vec<String> = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            let _ = self
+                .cmd(json!(["set_property", "http-header-fields", hv]))
+                .await;
+        } else {
+            let _ = self
+                .cmd(json!(["set_property", "http-header-fields", []]))
+                .await;
+        }
+        let lavf = Self::lavf_format(format_hint);
+        let r = self.loadfile(url, lavf).await?;
+        if r.get("error").and_then(|e| e.as_str()) != Some("success") {
+            anyhow::bail!("mpv rejected loadfile: {r} | {}", self.log_tail(6));
+        }
+        self.position_secs = 0.0;
+        self.duration_secs = None;
+        // Wait for first signs of life: a manifest/playlist can load fine and
+        // then die on 403 segments, DRM or a wrong demuxer. Catch instant
+        // death loudly (so the app can fall through to the next provider),
+        // but never block the UI long: on timeout assume buffering and let
+        // playback continue — `poll()` will surface a later stall.
+        let start = std::time::Instant::now();
+        loop {
+            let advanced = self
+                .cmd(json!(["get_property", "time-pos"]))
+                .await
+                .ok()
+                .and_then(|r| r.get("data").and_then(|d| d.as_f64()))
+                .map(|p| p > 0.05)
+                .unwrap_or(false);
+            if advanced {
+                break;
+            }
+            // Duration shows up as soon as the manifest is parsed, well before
+            // the first audible frame — good enough to stop blocking the UI.
+            let has_duration = self
+                .cmd(json!(["get_property", "duration"]))
+                .await
+                .ok()
+                .and_then(|r| r.get("data").and_then(|d| d.as_f64()))
+                .map(|d| d > 0.0)
+                .unwrap_or(false);
+            if has_duration {
+                self.duration_secs = self
+                    .cmd(json!(["get_property", "duration"]))
+                    .await
+                    .ok()
+                    .and_then(|r| r.get("data").and_then(|d| d.as_f64()));
+                break;
+            }
+            let eof = self
+                .cmd(json!(["get_property", "eof-reached"]))
+                .await
+                .ok()
+                .and_then(|r| r.get("data").and_then(|d| d.as_bool()))
+                .unwrap_or(false);
+            if eof {
+                self.state = PlayState::Stopped;
+                anyhow::bail!(
+                    "mpv stopped immediately (EOF/unsupported/DRM?): {}",
+                    self.log_tail(8)
+                );
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                let count = self
+                    .cmd(json!(["get_property", "playlist-count"]))
+                    .await
+                    .ok()
+                    .and_then(|r| r.get("data").and_then(|d| d.as_u64()))
+                    .unwrap_or(0);
+                if count == 0 {
+                    anyhow::bail!("mpv playlist empty after load: {}", self.log_tail(8));
+                }
+                tracing::debug!("stream slow to start, continuing optimistically");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        self.current_url = Some(url.to_string());
+        self.state = PlayState::Playing;
+        Ok(())
+    }
+
+    pub async fn toggle(&mut self) -> Result<()> {
+        if self.demo {
+            self.state = match self.state {
+                PlayState::Playing => PlayState::Paused,
+                _ => PlayState::Playing,
+            };
+            return Ok(());
+        }
+        self.ensure_started().await?;
+        let paused: bool = self
+            .cmd(json!(["get_property", "pause"]))
+            .await?
+            .get("data")
+            .and_then(|d| d.as_bool())
+            .unwrap_or(false);
+        let _ = self.cmd(json!(["set_property", "pause", !paused])).await?;
+        self.state = if !paused {
+            PlayState::Paused
+        } else {
+            PlayState::Playing
+        };
+        Ok(())
+    }
+
+    pub async fn stop(&mut self) -> Result<()> {
+        if self.demo {
+            self.state = PlayState::Stopped;
+            return Ok(());
+        }
+        if self.child.is_none() {
+            return Ok(());
+        }
+        let _ = self.cmd(json!(["stop"])).await;
+        self.state = PlayState::Stopped;
+        Ok(())
+    }
+
+    pub async fn quit_daemon(&mut self) {
+        if self.child.is_none() {
+            return;
+        }
+        let _ = self.cmd(json!(["quit"])).await;
+        if let Some(mut c) = self.child.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c.wait()).await;
+            // Force-kill if it lingers; never leave a window/process behind.
+            let _ = c.kill().await;
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+
+    pub async fn seek(&mut self, delta: f64) -> Result<()> {
+        if self.demo {
+            self.position_secs = (self.position_secs + delta).max(0.0);
+            return Ok(());
+        }
+        let _ = self.cmd(json!(["seek", delta, "relative"])).await?;
+        Ok(())
+    }
+
+    pub async fn set_volume(&mut self, v: u8) -> Result<()> {
+        self.volume = v.min(130);
+        if self.demo {
+            return Ok(());
+        }
+        if self.child.is_some() {
+            let _ = self
+                .cmd(json!(["set_property", "volume", self.volume]))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Poll position/duration — called on every UI tick.
+    pub async fn poll(&mut self) {
+        if self.demo {
+            let now = std::time::Instant::now();
+            let dt = now
+                .duration_since(self.last_tick)
+                .as_secs_f64()
+                .clamp(0.0, 0.5);
+            self.last_tick = now;
+            if self.state == PlayState::Playing {
+                self.position_secs += dt;
+            }
+            return;
+        }
+        if self.child.is_none() {
+            return;
+        }
+        if let Ok(r) = self.cmd(json!(["get_property", "time-pos"])).await {
+            if let Some(p) = r.get("data").and_then(|d| d.as_f64()) {
+                self.position_secs = p;
+            }
+        }
+        if let Ok(r) = self.cmd(json!(["get_property", "duration"])).await {
+            self.duration_secs = r.get("data").and_then(|d| d.as_f64());
+        }
+        if let Ok(r) = self.cmd(json!(["get_property", "pause"])).await {
+            if let Some(paused) = r.get("data").and_then(|d| d.as_bool()) {
+                self.state = if paused {
+                    PlayState::Paused
+                } else {
+                    PlayState::Playing
+                };
+            }
+        }
+        // Detect end of file.
+        if let Ok(r) = self.cmd(json!(["get_property", "eof-reached"])).await {
+            if r.get("data").and_then(|d| d.as_bool()).unwrap_or(false) {
+                self.state = PlayState::Stopped;
+            }
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Best-effort: blocking kill is fine during teardown.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
