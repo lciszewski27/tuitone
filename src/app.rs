@@ -51,6 +51,13 @@ pub enum SearchTab {
     Playlists,
 }
 
+/// Windows reports key-up events in addition to key-down ones, so acting on
+/// both doubles every keystroke (↓ moves two rows, typing inserts two chars).
+/// Unix only reports presses unless keyboard enhancement is enabled.
+fn is_actionable_key(kind: crossterm::event::KeyEventKind) -> bool {
+    !matches!(kind, crossterm::event::KeyEventKind::Release)
+}
+
 pub struct App {
     pub cfg: Config,
     pub provider: Arc<dyn crate::core::MusicProvider>,
@@ -458,7 +465,9 @@ impl App {
             term.draw(|f| crate::ui::draw(f, self))?;
             if crossterm::event::poll(std::time::Duration::from_millis(50))? {
                 if let crossterm::event::Event::Key(k) = crossterm::event::read()? {
-                    self.on_key(k).await;
+                    if is_actionable_key(k.kind) {
+                        self.on_key(k).await;
+                    }
                 }
             }
             // mpv IPC is 5× cheaper at 200 ms; the UI interpolates in between.
@@ -2124,6 +2133,14 @@ mod tests {
             provider: "t".into(),
             stream_url: None,
         }
+    }
+
+    #[test]
+    fn ignores_key_release_events() {
+        use crossterm::event::KeyEventKind;
+        assert!(is_actionable_key(KeyEventKind::Press));
+        assert!(is_actionable_key(KeyEventKind::Repeat));
+        assert!(!is_actionable_key(KeyEventKind::Release));
     }
 
     #[test]
