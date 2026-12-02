@@ -17,31 +17,37 @@ and a live spectrum visualizer where the terminal supports it.
 - **YouTube Music by default** (no login): ArchiveTune-core-style InnerTube — `ANDROID_MUSIC` (7.27.52) first for direct audio URLs, then `WEB_REMIX` (Firefox UA, like `youtube_clients.json`), `playabilityStatus` checks, cipher-aware (ciphered-only formats fall through to `yt-dlp`, our NewPipe equivalent for signature/`n`-throttling decipher).
 - **Optional Google login, ArchiveTune-style**: paste a YouTube Music cookie (`LOGIN_INFO` + `SAPISID`, `SAPISIDHASH` authorization) or a Google OAuth token. Signed in, the empty search box shows your personalized *For you* feed, typing gets autocomplete plus recommended tracks, and listens sync to your YouTube Music history after 30 s (configurable). `tuitone login` / `account` / `logout` / `history --remote` manage it.
 - **`.arch` modules (QuickJS)** in the [ArchiveTune](https://github.com/rukamori/ArchiveTune) style: `searchTracks` + `getTrackStreamUrl` + `getLyrics`/`getTrackMetadata`/`getCanvas`, with `fetch`/`Headers`/`URL`/`TextEncoder`/`atob`/`setTimeout`/`AbortController` host APIs and a 15 s per-call limit. Inline DASH/HLS manifests (`inlineManifest`, e.g. TIDAL Hi-Res) are materialized as local `.mpd`/`.m3u8` files so mpv plays them directly. Drop in community modules (e.g. Tidal/Qobuz-style providers) — see [MODULES.md](MODULES.md). `tuitone module-resolve "Title - Artist"` shows exactly why a module was skipped.
-- **Headless mpv daemon** via JSON IPC — never opens a window (`--vo=null --audio-display=no --force-window=no --no-terminal`, terminal output muted), handles progressive, **HLS and DASH** (demuxer forced from the module's `mimeType`/`streamType`, so extensionless manifests work), FLAC, Opus. Killed on exit. Playback start is verified (no silent stalls, max ~5 s) and mpv errors + log tail surface in the status line; diagnostics at `~/.cache/tuitone/mpv.log`. Nothing blocks the UI: yt-dlp is capped at 25 s, lyrics at 12 s, cover art loads in the background.
+- **Headless mpv daemon** via JSON IPC — never opens a window (`--vo=null --audio-display=no --force-window=no --no-terminal`, terminal output muted), handles progressive, **HLS and DASH** (demuxer forced from the module's `mimeType`/`streamType`, so extensionless manifests work), FLAC, Opus. Killed on exit. Playback start is verified (no silent stalls, max ~5 s) and mpv errors + log tail surface in the status line; diagnostics in `mpv.log` under the tuitone cache directory. Nothing blocks the UI: yt-dlp is capped at 25 s, lyrics at 12 s, cover art loads in the background.
 - **Cover art in the terminal** (spotatui-style): `ratatui-image` probe at startup (Kitty / Sixel / iTerm2, halfblocks fallback), YTM thumbnails upgraded to ~500px, cached in memory. The Now Playing art is centered and **scaled up to fill the pane** (important on high-DPI terminals where a 500 px thumbnail is only a few cells); the footer uses its own small protocol so resizing it does not shrink the big cover. Real pixels where supported; on text-only terminals the cover pane hides and the spectrum takes its space.
 - **Modern TUI**: rounded cards, Catppuccin-inspired theme, search with result pills and a **single Details card (cover art on top, metadata below)** next to results, **Now Playing screen (key `1`) with big cover, synced lyrics highlight + auto-scroll and a real-time spectrum visualizer**, queue + lyrics, favorites, module manager, a **Settings screen** (`7` or `,`) and help, plus a single-line footer player bar (square 1:1 cover, progress, volume, status with hints — no empty boxes).
 - **Infinite search results**: scrolling down a result list loads the next page from YouTube Music in the background (per tab — songs, albums, artists, playlists), deduped and appended, with the active row kept in view.
 - **Synced lyrics with karaoke word highlighting**: module `getLyrics` first, then open providers in your configured order (default **unison** → **lrc.red** → **lrclib**): word-timed TTML with merged syllables and separated backing vocals, line-timed LRC, plain lyrics as fallback. Now Playing **pins the current line to the vertical middle** (the rest scrolls around it), highlights the sung word and dims past lines. Edit priority in `config.toml` under `[lyrics]` (`providers = [...]`, `timeout_secs`).
-- **Discord Rich Presence** (optional): shows as *Listening to* with the track, artist, album art (streamed straight from the thumbnail URL — no portal uploads needed), live progress bar and an "Open in YouTube Music" button. Needs a free Client ID from the [Discord Developer Portal](https://discord.com/developers) (`[discord]` in `config.toml`), plus the Discord desktop client running. Off by default; never blocks the TUI. `tuitone discord` diagnoses the setup end-to-end (socket, process, handshake, test activity) and spots config typos like `[Discord]`/`clientID`.
+- **Discord Rich Presence** (optional): shows as *Listening to* with the track, artist, album art (streamed straight from the thumbnail URL — no portal uploads needed), live progress bar and an "Open in YouTube Music" button. Needs a free Client ID from the [Discord Developer Portal](https://discord.com/developers) (`[discord]` in `config.toml`), plus the Discord desktop client running. Off by default; never blocks the TUI. `tuitone discord` diagnoses the setup end-to-end (IPC endpoint, process, handshake, test activity) and spots config typos like `[Discord]`/`clientID`.
 - **Real-time spectrum** (no mpv involvement): a background thread re-downloads the playing stream and decodes it with Symphonia (+ pure-Rust Opus), runs a Hann-windowed FFT over ~43 ms windows into 24 log-spaced bands (60 Hz–16 kHz). The Now Playing visualizer shows real bands once decoded as a compact multi-row strip (partial block glyphs, so even 2 rows look like an equalizer; text-only terminals get a big multi-row view). DASH/HLS manifests are skipped with a bass-shaped animated fallback that still reads as a spectrum. The UI redraws at ~20 fps and extrapolates the playback position between the 200 ms mpv polls, so the bars and progress move smoothly. Toggle with `[spectrum] enabled`. `tuitone spectrum <url>` debugs a URL.
 
 ## Installation
 
 ### Prebuilt binaries
 
-Grab the latest archive from [Releases](https://github.com/lciszewski27/tuitone/releases):
+Grab the latest executable from [Releases](https://github.com/lciszewski27/tuitone/releases) — there are no archives:
 
-| Platform | Archive |
-|---|---|
-| Linux x86_64 | `tuitone-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS Apple Silicon | `tuitone-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `tuitone-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+| Platform | File | Runtime requirements |
+|---|---|---|
+| Linux x86_64 | `tuitone-linux-x86_64` | `mpv` (and optionally `yt-dlp`) |
+| Windows x86_64 | `tuitone-windows-x86_64.exe` | none — **mpv is bundled** (optional `yt-dlp`) |
 
-Extract it, put `tuitone` somewhere in `PATH`, and install the runtime
-requirements:
+On Linux, `chmod +x tuitone-linux-x86_64` and put it somewhere in `PATH`.
+On Windows just run the `.exe`: the bundled mpv is extracted to the tuitone
+cache directory (`%LOCALAPPDATA%\tuitone\tuitone\cache\bundled`) on first
+launch. If you already have
+your own `mpv.exe` next to `tuitone.exe`, that one is used instead. A custom
+`[player] mpv_binary` always wins.
 
-Native Windows is not supported yet (mpv IPC and Discord RPC use Unix
-sockets). Use WSL2 or run the Linux binary there.
+The bundled Windows mpv is built by
+[mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) (mpv is GPLv2+;
+source at [mpv-player/mpv](https://github.com/mpv-player/mpv)). It runs as a
+separate process, never opens a window, and is only used for audio. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for licensing details.
 
 ### From source
 
@@ -61,7 +67,9 @@ cargo install --git https://github.com/lciszewski27/tuitone
 ## Quick start
 
 Requirements: Rust 1.75+ (only for building from source), `mpv`, `yt-dlp`
-(for the stream fallback).
+(for the stream fallback). On Windows the release build embeds mpv; local
+builds use `mpv.exe` from `PATH` unless you set `TUITONE_BUNDLED_MPV` to an
+`mpv.exe` while building.
 
 ```sh
 cargo build --release
@@ -171,7 +179,7 @@ src/
   main.rs        CLI (tui / login / account / history / suggest / search / package / check /
                  inspect / modules / module-test)
   app.rs         App state, queue, key handling, search→resolve→play flow, cover fetch
-  config.rs      TOML config + XDG paths
+  config.rs      TOML config + XDG (Linux) / AppData (Windows) paths
   core.rs        Track/Album/Artist/Playlist/StreamInfo/Lyrics + MusicProvider trait
   cover.rs       Cover art: ratatui-image probe (Kitty/Sixel/iTerm2/halfblocks) + thumb cache
   providers/     ytmusic.rs (ArchiveTune-core-style multi-client + auth, suggestions,
@@ -179,7 +187,8 @@ src/
   modules/       manifest.rs (spec validation) / package.rs (.arch ZIP+sha256)
                  runtime.rs (QuickJS + host APIs + Promise draining)
                  manager.rs (install/order/resolve/matcher)
-  player.rs      Headless mpv daemon (never opens a window) + demo mode
+  player.rs      Headless mpv daemon (never opens a window; Unix socket / Windows named pipe) + demo mode
+  bundled.rs     Windows-only: extract the embedded mpv.exe on first launch
   spectrum.rs    Background decode (Symphonia+Opus) + FFT into 24 bands
   ui.rs          Modern rounded-card ratatui screens + now-playing cover art
 ```
@@ -194,7 +203,7 @@ src/
 
 ## Multi-platform
 
-Pure Rust + mpv + yt-dlp: Linux (tested), macOS and Windows (mpv IPC via Unix socket on Unix; on Windows use WSL or run mpv sidecar manually — named-pipe support is the one known gap, PRs welcome).
+Pure Rust + mpv + yt-dlp: **Linux and Windows** (tested; mpv and Discord use Unix sockets on Unix and named pipes on Windows). macOS should still build from source but has no prebuilt release for now.
 
 ## Status & known gaps
 
@@ -204,11 +213,14 @@ Pure Rust + mpv + yt-dlp: Linux (tested), macOS and Windows (mpv IPC via Unix so
   module `fetch` host API and the spectrum downloader.
 - **Local files**: the `LocalProvider` is still a stub — tuitone currently
   plays YouTube Music and `.arch` providers only.
-- **Windows**: native builds are not supported while mpv IPC / Discord RPC use
-  Unix sockets; WSL2 works. Release artifacts cover Linux and macOS.
+- **Windows**: supported natively (named-pipe mpv IPC and Discord RPC). The
+  Windows release is a single `.exe` with mpv embedded; `yt-dlp` remains
+  optional for streams that need signature deciphering.
 - YouTube Music uses private InnerTube endpoints; Google can change or break
   them at any time. Login is optional and only needed for suggestions/history.
-- Release binaries are built by CI for Linux x86_64 and macOS (arm64 + x86_64).
+- Release binaries are built by CI for Linux x86_64 and Windows x86_64.
+  They are published as bare executables (no zip/tar archives), with
+  `SHA256SUMS`. macOS builds are disabled for now.
 
 ## Contributing
 
@@ -222,8 +234,9 @@ cargo build --release
 
 Release flow: bump `version` in `Cargo.toml`, commit, then push a matching tag
 (`git tag v0.1.0 && git push origin v0.1.0`). The **Release** workflow checks
-that the tag matches the crate version, builds Linux/macOS archives and
-publishes them with generated release notes.
+that the tag matches the crate version, builds the Linux binary and the
+single-file Windows executable (with bundled mpv), and publishes them with
+generated release notes.
 
 Never paste a YouTube/Google cookie into an issue — it is a full account
 session. `tuitone login` stores it in `config.toml` with owner-only

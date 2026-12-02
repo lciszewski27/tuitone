@@ -20,7 +20,7 @@ pub fn config_dir() -> PathBuf {
 pub fn cache_dir() -> PathBuf {
     proj()
         .map(|p| p.cache_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("/tmp/tuitone"))
+        .unwrap_or_else(|| std::env::temp_dir().join("tuitone"))
 }
 pub fn modules_dir() -> PathBuf {
     data_dir().join("modules")

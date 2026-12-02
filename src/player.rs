@@ -10,6 +10,22 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// IPC endpoint used to talk to the mpv daemon.
+///
+/// Unix gets a temporary socket file; Windows gets a named pipe (mpv supports
+/// `\\.\pipe\...` for `--input-ipc-server`). The PID keeps concurrent tuitone
+/// instances from colliding.
+fn ipc_endpoint() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("tuitone-mpv-{}.sock", std::process::id()))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"\\.\pipe\tuitone-mpv-{}", std::process::id()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayState {
     Stopped,
@@ -34,7 +50,14 @@ pub struct Player {
 
 impl Player {
     pub fn new(mpv_bin: String, volume: u8, demo: bool) -> Self {
-        let sock = std::env::temp_dir().join(format!("tuitone-mpv-{}.sock", std::process::id()));
+        // On Windows the release binary embeds mpv.exe; resolve that before
+        // mpv is spawned. Demo mode must not unpack 100+ MB for nothing.
+        let mpv_bin = if demo {
+            mpv_bin
+        } else {
+            crate::bundled::resolve_mpv_binary(&mpv_bin)
+        };
+        let sock = ipc_endpoint();
         let log = crate::config::cache_dir().join("mpv.log");
         Self {
             mpv_bin: PathBuf::from(mpv_bin),
@@ -80,6 +103,7 @@ impl Player {
         if self.child.is_some() {
             return Ok(());
         }
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket);
         // Fresh diagnostics per session so `mpv.log` tail always matches this run.
         if let Some(parent) = self.log_file.parent() {
@@ -94,23 +118,35 @@ impl Player {
             .stderr(std::process::Stdio::null());
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             // CREATE_NO_WINDOW: never flash a console window on Windows.
             cmd.creation_flags(0x08000000);
         }
         // Keep the daemon quiet even if the binary ignores flags.
         cmd.env("MPV_VERBOSE", "no");
-        let child = cmd
-            .spawn()
-            .context("cannot start mpv (install mpv or use --no-player)")?;
+        let child = cmd.spawn().with_context(|| {
+            format!(
+                "cannot start mpv at {} (install mpv or use --no-player)",
+                self.mpv_bin.display()
+            )
+        })?;
         self.child = Some(child);
-        // Wait for the IPC socket, then force audio-only just in case.
-        for _ in 0..50 {
-            if self.socket.exists() {
+        // Wait until the IPC endpoint accepts connections. A named pipe has no
+        // filesystem entry to poll, so try a real connection instead.
+        let mut connected = false;
+        for _ in 0..100 {
+            if self.connect().await.is_ok() {
+                connected = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        if !connected {
+            tracing::warn!(
+                "mpv IPC did not become ready at {} (is mpv installed?)",
+                self.socket.display()
+            );
+        }
+        // Force audio-only just in case.
         let _ = self.cmd(json!(["set_property", "vo", "null"])).await;
         let _ = self
             .cmd(json!(["set_property", "force-window", false]))
@@ -121,28 +157,31 @@ impl Player {
         Ok(())
     }
 
+    /// Connect to mpv's IPC endpoint (Unix socket or Windows named pipe).
+    #[cfg(unix)]
+    async fn connect(&self) -> Result<tokio::net::UnixStream> {
+        tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .with_context(|| format!("no connection to mpv IPC at {}", self.socket.display()))
+    }
+
+    #[cfg(windows)]
+    async fn connect(&self) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        ClientOptions::new()
+            .open(&self.socket)
+            .with_context(|| format!("no connection to mpv IPC pipe {}", self.socket.display()))
+    }
+
     async fn cmd(&self, command: Value) -> Result<Value> {
-        #[cfg(unix)]
-        {
-            use tokio::net::UnixStream;
-            let mut s = UnixStream::connect(&self.socket)
-                .await
-                .context("no connection to mpv IPC")?;
-            let mut msg = serde_json::to_string(&json!({"command": command}))?;
-            msg.push('\n');
-            s.write_all(msg.as_bytes()).await?;
-            let mut r = BufReader::new(s);
-            let mut line = String::new();
-            r.read_line(&mut line).await?;
-            Ok(serde_json::from_str(&line).unwrap_or(Value::Null))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = command;
-            anyhow::bail!(
-                "mpv IPC on Windows needs named pipes — run mpv sidecar manually or use WSL in this build"
-            )
-        }
+        let mut s = self.connect().await?;
+        let mut msg = serde_json::to_string(&json!({"command": command}))?;
+        msg.push('\n');
+        s.write_all(msg.as_bytes()).await?;
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).await?;
+        Ok(serde_json::from_str(&line).unwrap_or(Value::Null))
     }
 
     /// Map a module/provider format hint to an ffmpeg demuxer name.
@@ -342,6 +381,7 @@ impl Player {
             // Force-kill if it lingers; never leave a window/process behind.
             let _ = c.kill().await;
         }
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket);
     }
 

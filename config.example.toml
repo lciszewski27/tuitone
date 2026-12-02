@@ -27,6 +27,8 @@ visitor_data = ""
 
 [player]
 backend = "mpv"        # "mpv" or "none" (demo mode)
+# "mpv" = PATH on Linux/macOS, bundled mpv on Windows (or mpv.exe next to
+# tuitone.exe). Set an explicit path to override.
 mpv_binary = "mpv"
 ytdlp_binary = "yt-dlp"
 volume = 80

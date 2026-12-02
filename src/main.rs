@@ -2,6 +2,7 @@
 //! YouTube Music by default + `.arch` (QuickJS) modules in the ArchiveTune style.
 
 mod app;
+mod bundled;
 mod config;
 mod core;
 mod cover;

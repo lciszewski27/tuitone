@@ -13,17 +13,17 @@ env:
 
 jobs:
   build:
-    name: build ${{ matrix.target }}
+    name: build ${{ matrix.artifact }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-14
-            target: aarch64-apple-darwin
-          - os: macos-14
-            target: x86_64-apple-darwin
+            artifact: tuitone-linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: tuitone-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -45,23 +45,47 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # The Windows executable is a single file: mpv.exe is embedded
+      # (gzip-compressed) by build.rs and unpacked to the cache on first run.
+      - name: Download mpv for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $headers = @{ 'User-Agent' = 'tuitone-release' }
+          $release = Invoke-RestMethod -Headers $headers `
+            -Uri 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest'
+          $asset = $release.assets |
+            Where-Object { $_.name -match '^mpv-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } |
+            Select-Object -First 1
+          if (-not $asset) { throw 'No x86_64 mpv asset found in the latest build' }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv.7z
+          7z x mpv.7z mpv.exe -ompv -y
+          if (-not (Test-Path 'mpv\mpv.exe')) { throw 'mpv.exe missing from the archive' }
+          $mpv = (Resolve-Path 'mpv\mpv.exe').Path
+          Add-Content -Path $env:GITHUB_ENV -Value "TUITONE_BUNDLED_MPV=$mpv"
+
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
 
-      - name: Package
+      - name: Stage executable (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          set -euo pipefail
-          name="tuitone-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/${name}"
-          cp "target/${{ matrix.target }}/release/tuitone" "dist/${name}/"
-          cp README.md LICENSE MODULES.md config.example.toml "dist/${name}/"
-          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/tuitone" "dist/${{ matrix.artifact }}"
+          chmod +x "dist/${{ matrix.artifact }}"
+
+      - name: Stage executable (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/tuitone.exe" "dist/${{ matrix.artifact }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: tuitone-${{ matrix.target }}
-          path: dist/*.tar.gz
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
           if-no-files-found: error
 
   release:
@@ -78,12 +102,13 @@ jobs:
         shell: bash
         run: |
           cd artifacts
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum * > SHA256SUMS
 
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/*.tar.gz
+            artifacts/tuitone-linux-x86_64
+            artifacts/tuitone-windows-x86_64.exe
             artifacts/SHA256SUMS
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

@@ -3628,6 +3628,7 @@ dependencies = [
  "crossterm",
  "directories",
  "discord-rich-presence",
+ "flate2",
  "futures",
  "fuzzy-matcher",
  "hex",

@@ -32,3 +32,18 @@ jobs:
 
       - name: Tests
         run: cargo test --locked
+
+  windows:
+    name: windows build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: Check
+        run: cargo check --locked --all-targets

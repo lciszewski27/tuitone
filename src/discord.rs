@@ -46,9 +46,11 @@ pub fn timestamps(position_secs: f64, duration_secs: Option<f64>) -> (i64, Optio
     (start, end)
 }
 
-/// Find a Discord IPC socket, replicating discord-rich-presence's search
-/// (XDG_RUNTIME_DIR → TMPDIR → TMP → TEMP, then /tmp), plus snap subpaths.
-pub fn find_ipc_socket() -> Option<std::path::PathBuf> {
+/// All IPC endpoints to probe: Unix socket files on Unix, named pipes on
+/// Windows. Replicates discord-rich-presence's search (XDG_RUNTIME_DIR →
+/// TMPDIR → TMP → TEMP, then /tmp), plus snap subpaths.
+#[cfg(unix)]
+fn ipc_candidates() -> Vec<std::path::PathBuf> {
     let mut bases: Vec<String> = Vec::new();
     for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
         if let Ok(base) = std::env::var(key) {
@@ -60,6 +62,7 @@ pub fn find_ipc_socket() -> Option<std::path::PathBuf> {
     if !bases.iter().any(|b| b == "/tmp") {
         bases.push("/tmp".into());
     }
+    let mut out = Vec::new();
     for base in &bases {
         for sub in [
             "",
@@ -68,16 +71,62 @@ pub fn find_ipc_socket() -> Option<std::path::PathBuf> {
             "snap.discord/",
         ] {
             for i in 0..10 {
-                let p = std::path::PathBuf::from(base)
-                    .join(sub)
-                    .join(format!("discord-ipc-{i}"));
-                if p.exists() {
-                    return Some(p);
-                }
+                out.push(
+                    std::path::PathBuf::from(base)
+                        .join(sub)
+                        .join(format!("discord-ipc-{i}")),
+                );
             }
         }
     }
-    None
+    out
+}
+
+#[cfg(windows)]
+fn ipc_candidates() -> Vec<std::path::PathBuf> {
+    (0..10)
+        .map(|i| std::path::PathBuf::from(format!(r"\\.\pipe\discord-ipc-{i}")))
+        .collect()
+}
+
+#[cfg(unix)]
+fn ipc_available(path: &std::path::Path) -> bool {
+    path.exists()
+}
+
+#[cfg(windows)]
+fn ipc_available(path: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .is_ok()
+}
+
+/// Find a Discord IPC endpoint (Unix socket or Windows named pipe).
+pub fn find_ipc_socket() -> Option<std::path::PathBuf> {
+    ipc_candidates().into_iter().find(|p| ipc_available(p))
+}
+
+#[cfg(unix)]
+fn connect_ipc(path: &std::path::Path) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::net::UnixStream;
+    let s = UnixStream::connect(path)
+        .map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("socket setup failed: {e}"))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("socket setup failed: {e}"))?;
+    Ok(s)
+}
+
+#[cfg(windows)]
+fn connect_ipc(path: &std::path::Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("cannot connect to {}: {e}", path.display()))
 }
 
 /// Validate the Application ID with a real handshake and read the reply.
@@ -85,7 +134,6 @@ pub fn find_ipc_socket() -> Option<std::path::PathBuf> {
 /// distinguishes "Discord not running" from "unknown Application ID".
 pub fn validate_client_id(client_id: &str) -> Result<(), String> {
     use std::io::{Read, Write};
-    use std::time::Duration;
 
     let id = client_id.trim();
     if id.is_empty() {
@@ -94,12 +142,7 @@ pub fn validate_client_id(client_id: &str) -> Result<(), String> {
     let path = find_ipc_socket().ok_or_else(|| {
         "no Discord IPC socket found — is the Discord desktop client running?".to_string()
     })?;
-    let mut s = std::os::unix::net::UnixStream::connect(&path)
-        .map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| format!("socket setup failed: {e}"))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| format!("socket setup failed: {e}"))?;
+    let mut s = connect_ipc(&path)?;
     let payload = serde_json::json!({"v": 1, "client_id": id}).to_string();
     let mut frame = (0u32).to_le_bytes().to_vec();
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -138,37 +181,29 @@ pub fn validate_client_id(client_id: &str) -> Result<(), String> {
 }
 
 /// Human-readable diagnostics for `tuitone discord`.
-/// Checks, in order: configured ID → IPC socket files → Discord process →
+/// Checks, in order: configured ID → IPC endpoints → Discord process →
 /// connect/handshake → a test activity (set + cleared).
 pub fn probe(client_id: &str) -> Vec<String> {
     let mut out = Vec::new();
 
-    // 1. IPC sockets.
+    // 1. IPC endpoints.
     let mut all: Vec<String> = Vec::new();
-    for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
-        if let Ok(base) = std::env::var(key) {
-            for sub in [
-                "",
-                "app/com.discordapp.Discord/",
-                "snap.discord-canary/",
-                "snap.discord/",
-            ] {
-                for i in 0..10 {
-                    let p = std::path::PathBuf::from(&base)
-                        .join(sub)
-                        .join(format!("discord-ipc-{i}"));
-                    if p.exists() {
-                        let s = p.display().to_string();
-                        if !all.contains(&s) {
-                            all.push(s);
-                        }
-                    }
-                }
+    for p in ipc_candidates() {
+        if ipc_available(&p) {
+            let s = p.display().to_string();
+            if !all.contains(&s) {
+                all.push(s);
             }
         }
     }
     if all.is_empty() {
-        out.push("socket: NONE FOUND (checked XDG_RUNTIME_DIR/TMPDIR/TMP/TEMP and /tmp → discord-ipc-0..9; is the Discord desktop client running as the same user?)".into());
+        #[cfg(unix)]
+        let hint = "checked XDG_RUNTIME_DIR/TMPDIR/TMP/TEMP and /tmp → discord-ipc-0..9";
+        #[cfg(windows)]
+        let hint = r"checked \\.\pipe\discord-ipc-0..9";
+        out.push(format!(
+            "socket: NONE FOUND ({hint}; is the Discord desktop client running as the same user?)"
+        ));
     } else {
         out.push(format!("socket: found {}", all.join(", ")));
     }
