@@ -36,108 +36,170 @@ struct TimedFrame {
 pub struct SpectrumAnalyzer {
     frames: Arc<Mutex<VecDeque<TimedFrame>>>,
     stop: Arc<AtomicBool>,
+    /// ffmpeg child used for HLS/DASH (killed on drop).
+    child: Arc<Mutex<Option<std::process::Child>>>,
 }
 
 impl Drop for SpectrumAnalyzer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
     }
 }
 
 impl SpectrumAnalyzer {
-    /// Spawn analysis of a direct audio URL. Returns `None` immediately for
-    /// manifests/playlists (DASH/HLS) or non-HTTP URLs — nothing is fetched.
+    /// Spawn analysis of a stream URL. Progressive HTTP audio is decoded with
+    /// Symphonia; DASH/HLS manifests (including local cached manifests) are
+    /// decoded with `ffmpeg_binary` when available. Returns `None` for
+    /// unsupported URLs or when no decoder can handle a manifest.
     pub fn start(
         url: &str,
         headers: &HashMap<String, String>,
         format_hint: Option<&str>,
+        ffmpeg_binary: &str,
     ) -> Option<Self> {
         let u = url.trim().to_lowercase();
-        if !(u.starts_with("https://") || u.starts_with("http://")) {
+        let is_http = u.starts_with("https://") || u.starts_with("http://");
+        let is_file = u.starts_with("file://");
+        if !(is_http || is_file) {
             return None;
         }
         let hint = format_hint.unwrap_or("").to_lowercase();
-        let looks_manifest = hint.contains("dash")
-            || hint.contains("hls")
-            || hint.contains("mpd")
-            || hint.contains("m3u")
-            || hint.contains("mpegurl");
         let path_end = u.split(['?', '#']).next().unwrap_or("");
-        let looks_manifest =
-            looks_manifest || path_end.ends_with(".mpd") || path_end.ends_with(".m3u8");
-        if looks_manifest {
+        let is_dash = hint.contains("dash")
+            || hint.contains("mpd")
+            || path_end.ends_with(".mpd");
+        let is_hls = hint.contains("hls")
+            || hint.contains("m3u")
+            || hint.contains("mpegurl")
+            || path_end.ends_with(".m3u8");
+        let looks_manifest = is_dash || is_hls;
+        let ffmpeg = ffmpeg_binary.trim().to_string();
+        let can_ffmpeg = !ffmpeg.is_empty();
+        if looks_manifest && !can_ffmpeg {
+            return None;
+        }
+        if !is_http && !looks_manifest {
             return None;
         }
         let frames = Arc::new(Mutex::new(VecDeque::<TimedFrame>::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let child = Arc::new(Mutex::new(None));
         let worker_frames = frames.clone();
         let worker_stop = stop.clone();
+        let worker_child = child.clone();
         let url = url.to_string();
         let headers = headers.clone();
+        let force_format = if is_dash {
+            Some("dash")
+        } else if is_hls {
+            Some("hls")
+        } else {
+            None
+        };
         std::thread::spawn(move || {
-            analyze_stream(&url, &headers, &worker_frames, &worker_stop);
+            if looks_manifest {
+                analyze_ffmpeg(
+                    &ffmpeg,
+                    &url,
+                    &headers,
+                    force_format,
+                    &worker_frames,
+                    &worker_stop,
+                    &worker_child,
+                );
+            } else {
+                analyze_stream(
+                    &url,
+                    &headers,
+                    &ffmpeg,
+                    &worker_frames,
+                    &worker_stop,
+                    &worker_child,
+                );
+            }
         });
-        Some(Self { frames, stop })
+        Some(Self { frames, stop, child })
     }
 
-    /// Spectrum for a playback position (holds the newest frame at/under it).
-    /// Returns `None` when nothing is decoded yet or the decoder fell more
-    /// than ~2 s behind (caller should show its idle state then).
+    /// Spectrum for a playback position (linearly interpolated between the
+    /// surrounding FFT frames). Returns `None` when nothing is decoded yet
+    /// or the decoder fell more than ~2 s behind.
     pub fn spectrum_at(&self, pos_secs: f64) -> Option<BandLevels> {
         let frames = self.frames.lock().ok()?;
         if frames.is_empty() {
             return None;
         }
-        let mut best: Option<BandLevels> = None;
-        for f in frames.iter() {
-            if f.time <= pos_secs + 0.05 {
-                best = Some(f.bands);
-            } else {
-                break;
-            }
-        }
         let newest = frames.back().map(|f| f.time).unwrap_or(0.0);
         if newest < pos_secs - 2.0 {
             return None;
         }
-        best
+        let mut prev: Option<&TimedFrame> = None;
+        let mut next: Option<&TimedFrame> = None;
+        for f in frames.iter() {
+            if f.time <= pos_secs {
+                prev = Some(f);
+            } else {
+                next = Some(f);
+                break;
+            }
+        }
+        match (prev, next) {
+            (Some(a), Some(b)) if b.time > a.time => {
+                let alpha = ((pos_secs - a.time) / (b.time - a.time)).clamp(0.0, 1.0) as f32;
+                let mut out = [0.0f32; BANDS];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = a.bands[i] * (1.0 - alpha) + b.bands[i] * alpha;
+                }
+                Some(out)
+            }
+            (Some(a), _) => Some(a.bands),
+            (None, Some(b)) if b.time <= pos_secs + 0.1 => Some(b.bands),
+            _ => None,
+        }
     }
 }
 
-fn analyze_stream(
-    url: &str,
-    headers: &HashMap<String, String>,
-    out: &Arc<Mutex<VecDeque<TimedFrame>>>,
-    stop: &Arc<AtomicBool>,
-) {
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-    let bytes = match download_capped(url, headers, stop) {
-        Some(b) if !b.is_empty() => b,
-        _ => return,
-    };
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-    decode_to_bands(&bytes, url, out, stop);
+struct StoppableReader<R> {
+    inner: R,
+    stop: Arc<AtomicBool>,
+    read_bytes: usize,
 }
 
-fn download_capped(
-    url: &str,
-    headers: &HashMap<String, String>,
-    stop: &Arc<AtomicBool>,
-) -> Option<Vec<u8>> {
-    let client = reqwest::blocking::Client::builder()
+impl<R: std::io::Read> std::io::Read for StoppableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) || self.read_bytes >= MAX_BYTES {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n);
+        Ok(n)
+    }
+}
+
+fn build_http_client() -> Option<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .user_agent("tuitone/0.1 (spectrum analysis; +https://github.com/lciszewski27/tuitone)")
         .build()
-        .ok()?;
+        .ok()
+}
+
+fn open_response(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Option<reqwest::blocking::Response> {
     let mut req = client.get(url);
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    let mut resp = req.send().ok()?;
+    let resp = req.send().ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -146,40 +208,199 @@ fn download_capped(
             return None;
         }
     }
-    // `take` caps the body even when the server lies about (or omits) length.
-    let mut limited = std::io::Read::take(&mut resp, MAX_BYTES as u64 + 1);
-    let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut limited, &mut buf).ok()?;
-    if buf.len() > MAX_BYTES || buf.is_empty() {
-        return None;
-    }
-    if stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    Some(buf)
+    Some(resp)
 }
 
-fn decode_to_bands(
-    bytes: &[u8],
+fn analyze_stream(
+    url: &str,
+    headers: &HashMap<String, String>,
+    ffmpeg: &str,
+    out: &Arc<Mutex<VecDeque<TimedFrame>>>,
+    stop: &Arc<AtomicBool>,
+    child: &Arc<Mutex<Option<std::process::Child>>>,
+) {
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(client) = build_http_client() else {
+        return;
+    };
+    // 1) Stream-first: decode frames as audio arrives (< 0.5 s startup).
+    if let Some(resp) = open_response(&client, url, headers) {
+        let reader = StoppableReader {
+            inner: resp,
+            stop: stop.clone(),
+            read_bytes: 0,
+        };
+        let mss = symphonia::core::io::MediaSourceStream::new(
+            Box::new(symphonia::core::io::ReadOnlySource::new(reader))
+                as Box<dyn symphonia::core::io::MediaSource>,
+            symphonia::core::io::MediaSourceStreamOptions::default(),
+        );
+        if decode_mss_to_bands(mss, url, out, stop) {
+            return;
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    // 2) Fallback for containers that require seeking (e.g. non-faststart MP4).
+    if let Some(resp) = open_response(&client, url, headers) {
+        let mut limited = std::io::Read::take(resp, MAX_BYTES as u64 + 1);
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut limited, &mut buf).is_ok()
+            && buf.len() <= MAX_BYTES
+            && !buf.is_empty()
+            && !stop.load(Ordering::Relaxed)
+        {
+            let mss = symphonia::core::io::MediaSourceStream::new(
+                Box::new(std::io::Cursor::new(buf)) as Box<dyn symphonia::core::io::MediaSource>,
+                symphonia::core::io::MediaSourceStreamOptions::default(),
+            );
+            if decode_mss_to_bands(mss, url, out, stop) {
+                return;
+            }
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    // 3) Last resort for codecs/containers Symphonia does not handle.
+    if !ffmpeg.trim().is_empty() {
+        analyze_ffmpeg(ffmpeg, url, headers, None, out, stop, child);
+    }
+}
+
+/// Decode any URL/manifest ffmpeg understands into mono f32 PCM and feed the
+/// same FFT pipeline. Used for DASH/HLS module streams (ffmpeg handles the
+/// manifest, segment concatenation and encryption) and as a final fallback for
+/// containers Symphonia cannot probe.
+fn analyze_ffmpeg(
+    binary: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+    force_format: Option<&str>,
+    out: &Arc<Mutex<VecDeque<TimedFrame>>>,
+    stop: &Arc<AtomicBool>,
+    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+) {
+    use std::process::{Command, Stdio};
+
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut cmd = Command::new(binary);
+    cmd.arg("-hide_banner")
+        .arg("-nostdin")
+        .arg("-loglevel")
+        .arg("error");
+    if !headers.is_empty() {
+        let mut block = String::new();
+        for (k, v) in headers {
+            block.push_str(k);
+            block.push_str(": ");
+            block.push_str(v);
+            block.push_str("\r\n");
+        }
+        cmd.arg("-headers").arg(block);
+    }
+    if let Some(fmt) = force_format {
+        cmd.arg("-f").arg(fmt);
+    }
+    cmd.arg("-protocol_whitelist")
+        .arg("file,http,https,tcp,tls,crypto,data")
+        .arg("-i")
+        .arg(url)
+        .args([
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return;
+    };
+    if let Ok(mut slot) = child_slot.lock() {
+        *slot = Some(child);
+    } else {
+        return;
+    }
+
+    const RATE: u32 = 48_000;
+    let mut mono: Vec<f32> = Vec::with_capacity(FFT_SIZE * 2);
+    let mut carry: Vec<u8> = Vec::with_capacity(8192);
+    let mut buf = [0u8; 8192];
+    let mut total_samples: u64 = 0;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let n = match std::io::Read::read(&mut stdout, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        carry.extend_from_slice(&buf[..n]);
+        let usable = carry.len() - carry.len() % 4;
+        for chunk in carry[..usable].chunks_exact(4) {
+            mono.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            if mono.len() >= FFT_SIZE {
+                let window: Vec<f32> = mono.drain(..FFT_SIZE).collect();
+                total_samples += FFT_SIZE as u64;
+                let bands = spectrum_bands(&window, RATE);
+                let t = total_samples as f64 / RATE as f64;
+                if let Ok(mut frames) = out.lock() {
+                    if frames.len() >= MAX_FRAMES {
+                        frames.pop_front();
+                    }
+                    frames.push_back(TimedFrame { time: t, bands });
+                }
+            }
+        }
+        carry.drain(..usable);
+    }
+    if let Ok(mut slot) = child_slot.lock() {
+        if let Some(mut child) = slot.take() {
+            if stop.load(Ordering::Relaxed) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn decode_mss_to_bands(
+    mss: symphonia::core::io::MediaSourceStream,
     url: &str,
     out: &Arc<Mutex<VecDeque<TimedFrame>>>,
     stop: &Arc<AtomicBool>,
-) {
+) -> bool {
     use symphonia::core::codecs::registry::CodecRegistry;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
-    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
     use symphonia::core::meta::MetadataOptions;
 
     let mut codecs = CodecRegistry::new();
     symphonia::default::register_enabled_codecs(&mut codecs);
     codecs.register_audio_decoder::<symphonia_opus::OpusDecoder>();
 
-    let cursor = std::io::Cursor::new(bytes.to_vec());
-    let mss = MediaSourceStream::new(
-        Box::new(cursor) as Box<dyn symphonia::core::io::MediaSource>,
-        MediaSourceStreamOptions::default(),
-    );
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint(url) {
         hint.with_extension(ext);
@@ -191,32 +412,33 @@ fn decode_to_bands(
         MetadataOptions::default(),
     ) {
         Ok(f) => f,
-        Err(_) => return,
+        Err(_) => return false,
     };
     let track = match format.default_track(TrackType::Audio) {
         Some(t) => t,
-        None => return,
+        None => return false,
     };
     let track_id = track.id;
     let params = match track.codec_params.as_ref().and_then(|p| p.audio()) {
         Some(p) => p.clone(),
-        None => return,
+        None => return false,
     };
     let mut decoder = match codecs.make_audio_decoder(
         &params,
         &symphonia::core::codecs::audio::AudioDecoderOptions::default(),
     ) {
         Ok(d) => d,
-        Err(_) => return,
+        Err(_) => return false,
     };
 
     let mut mono = Vec::<f32>::new();
     let mut sample_rate: u32;
     let mut total_samples: u64 = 0;
     let mut bad_packets = 0u32;
+    let mut emitted = false;
     loop {
         if stop.load(Ordering::Relaxed) {
-            return;
+            return emitted;
         }
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
@@ -231,7 +453,7 @@ fn decode_to_bands(
             Err(_) => {
                 bad_packets += 1;
                 if bad_packets > 100 {
-                    return;
+                    return emitted;
                 }
                 continue;
             }
@@ -242,7 +464,7 @@ fn decode_to_bands(
         // Emit one frame per FFT_SIZE decoded samples.
         while mono.len() >= FFT_SIZE {
             if stop.load(Ordering::Relaxed) {
-                return;
+                return emitted;
             }
             let window: Vec<f32> = mono.drain(..FFT_SIZE).collect();
             total_samples += FFT_SIZE as u64;
@@ -253,9 +475,11 @@ fn decode_to_bands(
                     frames.pop_front();
                 }
                 frames.push_back(TimedFrame { time: t, bands });
+                emitted = true;
             }
         }
     }
+    emitted
 }
 
 /// Append decoded audio as mono f32 (channels averaged).
@@ -322,16 +546,18 @@ pub fn spectrum_bands(mono: &[f32], sample_rate: u32) -> BandLevels {
         power[b] += re[k] * re[k] + im[k] * im[k];
         count[b] += 1;
     }
+    // Normalize by Hann-windowed full-scale sine power (N/4)^2 so 0 dBFS
+    // lands at 0 dB instead of clipping every band to 1.0.
+    let full_scale_power = (FFT_SIZE as f64 * 0.25).powi(2);
     let mut out = [0.0f32; BANDS];
     for b in 0..BANDS {
         let avg = if count[b] > 0 {
-            power[b] / count[b] as f64
+            power[b] / (count[b] as f64 * full_scale_power)
         } else {
             0.0
         };
-        // Average power of a full-scale sine lands near 0 dB in this scaling.
         let db = 10.0 * (avg + 1e-12).log10();
-        out[b] = ((db + 70.0) / 65.0).clamp(0.0, 1.0) as f32;
+        out[b] = ((db + 62.0) / 58.0).clamp(0.0, 1.0) as f32;
     }
     out
 }
@@ -398,11 +624,10 @@ fn extension_hint(url: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    fn sine_440() -> Vec<f32> {
-        // Quiet (-60 dBFS) so no band clips at 1.0 and the peak is unique.
+    fn sine_440(amp: f64) -> Vec<f32> {
         (0..FFT_SIZE)
             .map(|i| {
-                (0.001 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin()) as f32
+                (amp * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin()) as f32
             })
             .collect()
     }
@@ -410,7 +635,7 @@ mod tests {
     #[test]
     fn tone_lands_in_expected_band() {
         // 440 Hz at 48 kHz: band = floor(24 * log2(440/60) / log2(16000/60)) = 8.
-        let bands = spectrum_bands(&sine_440(), 48_000);
+        let bands = spectrum_bands(&sine_440(0.1), 48_000);
         let peak = bands
             .iter()
             .enumerate()
@@ -418,7 +643,7 @@ mod tests {
             .map(|(i, _)| i)
             .unwrap();
         assert_eq!(peak, 8);
-        assert!(bands[8] > 0.5, "peak band strong, got {}", bands[8]);
+        assert!(bands[8] > 0.5 && bands[8] < 1.0, "got {}", bands[8]);
         assert!(
             bands
                 .iter()

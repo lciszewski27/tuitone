@@ -31,6 +31,9 @@ impl InstalledModule {
     pub fn id(&self) -> &str {
         &self.manifest.module.id
     }
+    pub fn is_extension(&self) -> bool {
+        self.manifest.is_extension()
+    }
     pub fn name(&self) -> String {
         self.manifest.display_name()
     }
@@ -43,8 +46,33 @@ impl InstalledModule {
         }
         serde_json::Value::Null
     }
+    pub fn effective_settings(&self) -> HashMap<String, serde_json::Value> {
+        let mut out = HashMap::new();
+        for (k, def) in &self.manifest.module.settings {
+            if let Some(d) = def.effective_default() {
+                out.insert(k.clone(), d);
+            }
+        }
+        for (k, v) in &self.settings_values {
+            out.insert(k.clone(), v.clone());
+        }
+        out
+    }
     pub fn quality(&self) -> serde_json::Value {
-        self.get_setting("quality")
+        let q = self.get_setting("quality");
+        if !q.is_null() {
+            return q;
+        }
+        if let Some(dq) = &self.manifest.module.default_quality {
+            return dq.clone();
+        }
+        self.manifest
+            .module
+            .quality_options
+            .as_ref()
+            .and_then(|opts| opts.first())
+            .map(|o| o.id.clone())
+            .unwrap_or(serde_json::Value::Null)
     }
 }
 

@@ -16,6 +16,18 @@ pub struct Manifest {
     pub sha256: Option<String>,
     #[serde(rename = "iconSha256", default)]
     pub icon_sha256: Option<String>,
+    /// `"archivetune"` (default) or `"extension"` (registerExtension API).
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// Extension-runtime network/file/storage permissions (ignored by native modules).
+    #[serde(default)]
+    pub permissions: Option<serde_json::Value>,
+    /// Extension-runtime signed-session declaration (not used by tuitone yet).
+    #[serde(default, rename = "signedSession")]
+    pub signed_session: Option<serde_json::Value>,
+    /// Some extension packages put runtime requirements at the root.
+    #[serde(default, rename = "requiredRuntimeFeatures", deserialize_with = "str_or_list")]
+    pub required_runtime_features: Vec<String>,
     pub module: ModuleMeta,
 }
 
@@ -40,12 +52,12 @@ pub struct ModuleMeta {
     #[serde(default, deserialize_with = "str_or_list")]
     #[serde(rename = "type")]
     pub kind: Vec<String>,
-    #[serde(default, rename = "requiredRuntimeFeatures")]
+    #[serde(default, rename = "requiredRuntimeFeatures", deserialize_with = "str_or_list")]
     pub required_runtime_features: Vec<String>,
     #[serde(default)]
     pub labels: Vec<String>,
     pub capabilities: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "settings_map")]
     pub settings: HashMap<String, SettingDef>,
     #[serde(default)]
     pub icon: Option<String>,
@@ -57,6 +69,11 @@ pub struct ModuleMeta {
     pub default_quality: Option<serde_json::Value>,
     #[serde(default, rename = "qualityLabel")]
     pub quality_label: Option<String>,
+    /// Extension-runtime declarations can live inside `module` too.
+    #[serde(default)]
+    pub permissions: Option<serde_json::Value>,
+    #[serde(default, rename = "signedSession")]
+    pub signed_session: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +88,10 @@ pub struct QualityOption {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingDef {
+    /// Present when `settings` is authored as an array (ArchiveTune accepts
+    /// both array and object forms).
+    #[serde(default)]
+    pub key: Option<String>,
     #[serde(rename = "type")]
     pub stype: String,
     #[serde(default)]
@@ -110,6 +131,45 @@ impl SettingDef {
             "selector" | "dropdown" | "list" => "select",
             other => other,
         }
+    }
+}
+
+fn settings_map<'de, D>(d: D) -> Result<HashMap<String, SettingDef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as DeError;
+    let value = serde_json::Value::deserialize(d)?;
+    match value {
+        serde_json::Value::Null => Ok(HashMap::new()),
+        serde_json::Value::Object(map) => {
+            let mut out = HashMap::new();
+            for (key, field) in map {
+                let def: SettingDef =
+                    serde_json::from_value(field).map_err(D::Error::custom)?;
+                out.insert(key, def);
+            }
+            Ok(out)
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = HashMap::new();
+            for item in items {
+                let mut obj = item
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| D::Error::custom("settings array entries must be objects"))?;
+                let key = obj
+                    .remove("key")
+                    .and_then(|k| k.as_str().map(|s| s.to_string()))
+                    .ok_or_else(|| D::Error::custom("settings array entry is missing a string key"))?;
+                let def: SettingDef =
+                    serde_json::from_value(serde_json::Value::Object(obj))
+                        .map_err(D::Error::custom)?;
+                out.insert(key, def);
+            }
+            Ok(out)
+        }
+        _ => Err(D::Error::custom("settings must be an object or an array")),
     }
 }
 
@@ -159,6 +219,7 @@ where
 const KNOWN_CAPS: &[&str] = &[
     "searchTracks",
     "getTrackStreamUrl",
+    "download",
     "getAlbum",
     "getArtist",
     "getPlaylist",
@@ -169,16 +230,43 @@ const KNOWN_CAPS: &[&str] = &[
 ];
 
 const KNOWN_FEATURES: &[&str] = &[
+    // Native `.arch` runtime (module.exports)
     "fetch@1",
     "settings@1",
     "streamResolution@1",
     "packagedIcon@1",
     "qualityOptions@1",
-    "appAttestation@1",
     "songContext@1",
+    // ArchiveTune extension compatibility (registerExtension)
+    "downloadSegments@1",
+    "preparedContext@1",
+    "signedSession@3",
+    "sessionGrant@1",
+    // Recognized but unavailable on desktop (rejected below).
+    "appAttestation@1",
+];
+
+const EXTENSION_ONLY_FEATURES: &[&str] = &[
+    "downloadSegments@1",
+    "preparedContext@1",
+    "signedSession@3",
+    "sessionGrant@1",
 ];
 
 impl Manifest {
+    /// ArchiveTune extension packages use `registerExtension(...)` instead of
+    /// `module.exports`; the runtime adapter maps `download` to
+    /// `getTrackStreamUrl`.
+    pub fn is_extension(&self) -> bool {
+        self.runtime.as_deref() == Some("extension")
+            || self
+                .module
+                .required_runtime_features
+                .iter()
+                .chain(self.required_runtime_features.iter())
+                .any(|f| EXTENSION_ONLY_FEATURES.contains(&f.as_str()))
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.format != "archivetune.module" {
             bail!("unknown format: {}", self.format);
@@ -188,6 +276,11 @@ impl Manifest {
         }
         if self.entry != "provider.js" {
             bail!("entry must be provider.js");
+        }
+        if let Some(runtime) = &self.runtime {
+            if runtime != "archivetune" && runtime != "extension" {
+                bail!("unknown runtime: {runtime} (expected archivetune or extension)");
+            }
         }
         if self.module.id.is_empty() || self.module.id.len() > 128 {
             bail!("invalid module.id");
@@ -218,19 +311,25 @@ impl Manifest {
             .module
             .capabilities
             .contains(&"searchTracks".to_string())
-            && self
+            && (self
                 .module
                 .capabilities
-                .contains(&"getTrackStreamUrl".to_string());
+                .contains(&"getTrackStreamUrl".to_string())
+                || self.module.capabilities.contains(&"download".to_string()));
         let has_other = ["getLyrics", "getTrackMetadata", "getCanvas"]
             .iter()
             .any(|c| self.module.capabilities.contains(&c.to_string()));
         if !(has_audio || has_other) {
             bail!("module must declare searchTracks+getTrackStreamUrl or getLyrics/getTrackMetadata/getCanvas");
         }
-        for f in &self.module.required_runtime_features {
+        for f in self
+            .module
+            .required_runtime_features
+            .iter()
+            .chain(self.required_runtime_features.iter())
+        {
             if !KNOWN_FEATURES.contains(&f.as_str()) {
-                bail!("unknown requiredRuntimeFeature: {f} (tuitone supports: fetch@1, settings@1, streamResolution@1, packagedIcon@1, qualityOptions@1, songContext@1; appAttestation@1 is rejected)");
+                bail!("unknown requiredRuntimeFeature: {f} (tuitone supports: fetch@1, settings@1, streamResolution@1, packagedIcon@1, qualityOptions@1, songContext@1, downloadSegments@1, preparedContext@1, signedSession@3, sessionGrant@1; appAttestation@1 is rejected)");
             }
             if f == "appAttestation@1" {
                 bail!("appAttestation@1 is not supported in tuitone (no Android Keystore) — a module requiring attestation cannot run on desktop");
@@ -248,5 +347,75 @@ impl Manifest {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.module.name.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(features: Vec<&str>) -> Manifest {
+        serde_json::from_value(serde_json::json!({
+            "format": "archivetune.module",
+            "formatVersion": 1,
+            "apiVersion": 1,
+            "entry": "provider.js",
+            "runtime": "extension",
+            "module": {
+                "id": "org.example.semitone",
+                "name": "Semitone",
+                "version": "1.5.0",
+                "requiredRuntimeFeatures": features,
+                "capabilities": ["searchTracks", "getTrackStreamUrl"],
+                "settings": {}
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn extension_runtime_features_are_accepted() {
+        let m = manifest(vec!["fetch@1", "downloadSegments@1", "preparedContext@1"]);
+        assert!(m.is_extension());
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn attestation_is_still_rejected() {
+        let m = manifest(vec!["fetch@1", "appAttestation@1"]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("appAttestation"));
+    }
+
+    #[test]
+    fn settings_array_is_normalized() {
+        let m: Manifest = serde_json::from_value(serde_json::json!({
+            "format": "archivetune.module",
+            "formatVersion": 1,
+            "apiVersion": 1,
+            "entry": "provider.js",
+            "runtime": "extension",
+            "module": {
+                "id": "org.example.semitone",
+                "name": "Semitone",
+                "version": "1.5.0",
+                "capabilities": ["searchTracks", "getTrackStreamUrl"],
+                "settings": [
+                    {"key": "refreshToken", "type": "password", "required": true},
+                    {"key": "quality", "type": "select", "defaultValue": "lossless", "options": ["lossless", "high"]}
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(m.module.settings.contains_key("refreshToken"));
+        assert_eq!(m.module.settings["quality"].effective_default().unwrap(), "lossless");
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn unknown_runtime_is_rejected() {
+        let mut m = manifest(vec!["fetch@1"]);
+        m.runtime = Some("mystery".into());
+        assert!(m.validate().is_err());
     }
 }

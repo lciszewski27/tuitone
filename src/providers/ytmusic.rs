@@ -28,6 +28,8 @@ const SUGGESTIONS_URL: &str =
     "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?alt=json&key=AIzaSyC9XL3ZjWddXya6iNfkqwsYZsVmNPSssMac";
 const ACCOUNT_MENU_URL: &str =
     "https://music.youtube.com/youtubei/v1/account/account_menu?alt=json&key=AIzaSyC9XL3ZjWddXya6iNfkqwsYZsVmNPSssMac";
+const NEXT_URL: &str =
+    "https://music.youtube.com/youtubei/v1/next?alt=json&key=AIzaSyC9XL3ZjWddXya6iNfkqwsYZsVmNPSssMac";
 /// YouTube Music account history (Library → History in the web UI).
 const HISTORY_BROWSE_ID: &str = "FEmusic_history";
 /// Personalized home feed (anonymous requests return trending picks).
@@ -328,10 +330,15 @@ impl YtMusic {
     /// Recursively find `contents` arrays and extract musicResponsiveListItem entries.
     fn parse_search(&self, v: &Value) -> SearchResults {
         let mut out = SearchResults::default();
+        let mut video_tracks = Vec::new();
         let items = find_music_items(v);
         for it in items.into_iter().take(200) {
             if let Some(t) = parse_track(&it) {
-                out.tracks.push(t);
+                if is_video_item(&it) {
+                    video_tracks.push(t);
+                } else {
+                    out.tracks.push(t);
+                }
             } else if let Some(a) = parse_album(&it) {
                 out.albums.push(a);
             } else if let Some(a) = parse_artist(&it) {
@@ -340,6 +347,7 @@ impl YtMusic {
                 out.playlists.push(p);
             }
         }
+        out.tracks.extend(video_tracks);
         // A single-shelf (type-filtered) response has exactly one token; the
         // mixed response's first token is a best-effort fallback for all tabs.
         if let Some(token) = find_continuation(v) {
@@ -482,6 +490,51 @@ impl YtMusic {
         )
     }
 
+    /// Related / "Up Next" radio tracks for a seed track (`RDAMVM<videoId>`
+    /// via InnerTube `/youtubei/v1/next`, ArchiveTune `YouTube.next`).
+    pub async fn fetch_related(&self, track: &Track) -> Result<Vec<Track>> {
+        let id = track.id.trim();
+        let is_video_id = id.len() == 11
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let video_id = if is_video_id {
+            id.to_string()
+        } else {
+            let query = track.module_query();
+            if query.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            let found = self.search_filtered(&query, Some(FILTER_SONG)).await?;
+            let Some(best) = pick_best_track(&found.tracks, track) else {
+                return Ok(Vec::new());
+            };
+            best.id.clone()
+        };
+        let body = json!({
+            "context": self.context(WEB_REMIX),
+            "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "isAudioOnly": true,
+            "enablePersistentPlaylistPanel": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+        });
+        let r: Value = self
+            .http
+            .post(NEXT_URL)
+            .headers(self.headers_for(WEB_REMIX))
+            .json(&body)
+            .send()
+            .await
+            .context("failed to reach YouTube Music next/radio")?
+            .json()
+            .await
+            .context("failed to parse next/radio response")?;
+        let mut tracks = parse_next_panel(&r);
+        tracks.retain(|t| t.id != video_id);
+        Ok(tracks)
+    }
+
     /// The account's YouTube Music history (`FEmusic_history`), newest first.
     pub async fn fetch_history(&self) -> Result<Vec<Track>> {
         if !self.is_logged_in() {
@@ -512,16 +565,10 @@ impl YtMusic {
         if !self.is_logged_in() {
             anyhow::bail!("not signed in");
         }
-        let mut url = reqwest::Url::parse(tracking_url).context("invalid playbackTracking URL")?;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("ver", "2");
-            qp.append_pair("c", WEB_REMIX.name);
-            qp.append_pair("cpn", &make_cpn());
-            qp.append_pair("prettyPrint", "false");
-        }
+        let url = build_register_playback_url(tracking_url, &make_cpn())?;
         let mut h = self.headers_for(WEB_REMIX);
-        h.insert("Accept", "application/json".parse().unwrap());
+        h.remove(reqwest::header::CONTENT_TYPE);
+        h.insert("Accept", "*/*".parse().unwrap());
         h.insert("Cache-Control", "no-cache".parse().unwrap());
         let resp = self
             .http
@@ -602,6 +649,7 @@ impl YtMusic {
             "videoId": video_id,
             "racyCheckOk": true,
             "contentCheckOk": true,
+            "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
         });
         let r: Value = self
             .http
@@ -807,16 +855,9 @@ impl MusicProvider for YtMusic {
         if let Ok(r) = songs.as_ref() {
             out.continuations.tracks = r.continuations.tracks.clone();
         }
-        if let Ok(r) = mixed {
-            if let Some(t) = r.continuations.tracks.clone() {
-                fallback_token = Some(t);
-            }
-            out.tracks.extend(r.tracks);
-            out.albums.extend(r.albums);
-            out.artists.extend(r.artists);
-            out.playlists.extend(r.playlists);
-        }
-        // Tracks: song-filter first (full shelf), then mixed leftovers.
+        // Filtered results FIRST on every tab (Songs, Albums, Artists, Playlists),
+        // then mixed leftovers — otherwise unfiltered Videos / Top Result items
+        // bury the official studio songs.
         if let Ok(r) = songs {
             out.tracks.extend(r.tracks);
         }
@@ -830,6 +871,15 @@ impl MusicProvider for YtMusic {
         }
         if let Ok(r) = playlists {
             out.continuations.playlists = r.continuations.playlists.clone();
+            out.playlists.extend(r.playlists);
+        }
+        if let Ok(r) = mixed {
+            if let Some(t) = r.continuations.tracks.clone() {
+                fallback_token = Some(t);
+            }
+            out.tracks.extend(r.tracks);
+            out.albums.extend(r.albums);
+            out.artists.extend(r.artists);
             out.playlists.extend(r.playlists);
         }
         // Featured playlists as a second playlist source (best effort).
@@ -914,6 +964,9 @@ impl MusicProvider for YtMusic {
     async fn register_playback(&self, _track: &Track, tracking_url: &str) -> Result<()> {
         self.fetch_register_playback(tracking_url).await
     }
+    async fn related_tracks(&self, track: &Track) -> Result<Vec<Track>> {
+        self.fetch_related(track).await
+    }
 }
 
 /// Parse `music/get_search_suggestions`: the first section holds query
@@ -950,6 +1003,111 @@ fn parse_suggestions(v: &Value) -> Suggestions {
     out.queries.truncate(8);
     out.items.truncate(6);
     out
+}
+
+/// Extract unique tracks from `playlistPanelVideoRenderer` items in a
+/// `/youtubei/v1/next` radio/up-next response.
+fn parse_next_panel(v: &Value) -> Vec<Track> {
+    let mut raw = Vec::new();
+    collect_panel_videos(v, &mut raw);
+    let mut tracks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in raw {
+        let Some(vid) = item["videoId"]
+            .as_str()
+            .or_else(|| item["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !seen.insert(vid.clone()) {
+            continue;
+        }
+        let title = runs_text(&item["title"]).trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let mut artists = Vec::new();
+        let mut album = None;
+        let mut album_id = None;
+        let byline_runs = item["longBylineText"]["runs"]
+            .as_array()
+            .or_else(|| item["shortBylineText"]["runs"].as_array());
+        if let Some(runs) = byline_runs {
+            for r in runs {
+                let text = r["text"].as_str().unwrap_or("").trim();
+                if text.is_empty() || text == "•" || text == "," || text == "&" {
+                    continue;
+                }
+                if text.len() == 4 && text.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                if let Some(bid) = r["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str() {
+                    if bid.starts_with("UC") {
+                        if !artists.iter().any(|a| a == text) {
+                            artists.push(text.to_string());
+                        }
+                        continue;
+                    }
+                    if bid.starts_with("MPRE") {
+                        album = Some(text.to_string());
+                        album_id = Some(bid.to_string());
+                        continue;
+                    }
+                }
+            }
+            if artists.is_empty() {
+                if let Some(first) = runs
+                    .first()
+                    .and_then(|r| r["text"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "•")
+                {
+                    artists.push(first.to_string());
+                }
+            }
+        }
+        let duration_secs = parse_mmss(runs_text(&item["lengthText"]).trim());
+        let thumbnail_url = item["thumbnail"]["thumbnails"]
+            .as_array()
+            .and_then(|ts| ts.last())
+            .and_then(|t| t["url"].as_str())
+            .map(str::to_string);
+        tracks.push(Track {
+            id: vid,
+            title,
+            artists,
+            album,
+            album_id,
+            duration_secs,
+            explicit: None,
+            isrc: None,
+            thumbnail_url,
+            provider: "ytmusic".into(),
+            stream_url: None,
+        });
+    }
+    tracks
+}
+
+fn collect_panel_videos(v: &Value, acc: &mut Vec<Value>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::Object(pvr)) = m.get("playlistPanelVideoRenderer") {
+                acc.push(Value::Object(pvr.clone()));
+            }
+            for child in m.values() {
+                collect_panel_videos(child, acc);
+            }
+        }
+        Value::Array(a) => {
+            for child in a {
+                collect_panel_videos(child, acc);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extract unique playable tracks from an `FEmusic_history` browse response.
@@ -1035,6 +1193,31 @@ fn pick_best_track<'a>(candidates: &'a [Track], want: &Track) -> Option<&'a Trac
         }
     }
     best.map(|(t, _)| t)
+}
+
+/// Rewrite `s.youtube.com` -> `music.youtube.com` (ArchiveTune
+/// `YouTube.registerPlayback`) and set `ver`, `c`, `cpn` without duplicates.
+fn build_register_playback_url(tracking_url: &str, cpn: &str) -> Result<reqwest::Url> {
+    let rewritten = tracking_url
+        .replacen("https://s.youtube.com", "https://music.youtube.com", 1)
+        .replacen("http://s.youtube.com", "https://music.youtube.com", 1);
+    let mut url = reqwest::Url::parse(&rewritten).context("invalid playbackTracking URL")?;
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k != "ver" && k != "c" && k != "cpn")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("ver", "2");
+        qp.append_pair("c", WEB_REMIX.name);
+        qp.append_pair("cpn", cpn);
+    }
+    Ok(url)
 }
 
 /// `playbackTracking.videostatsPlaybackUrl` (baseUrl or url) from a player
@@ -1222,6 +1405,13 @@ fn browse_id(item: &Value) -> Option<String> {
     item["navigationEndpoint"]["browseEndpoint"]["browseId"]
         .as_str()
         .map(|s| s.to_string())
+}
+
+fn is_video_item(item: &Value) -> bool {
+    flex_text(item, 1)
+        .first()
+        .map(|(t, _)| t.trim().eq_ignore_ascii_case("video"))
+        .unwrap_or(false)
 }
 
 fn parse_track(item: &Value) -> Option<Track> {
@@ -1637,6 +1827,131 @@ mod tests {
             Some("https://example/track")
         );
         assert_eq!(playback_tracking_from(&json!({})), None);
+    }
+
+    #[test]
+    fn register_playback_url_rewrites_host_and_dedupes_params() {
+        let raw = "https://s.youtube.com/api/stats/playback?ns=yt&el=detailpage&ver=2&docid=abc";
+        let built = build_register_playback_url(raw, "AbCdEfGhIjKlMnOp").unwrap();
+        assert_eq!(built.host_str(), Some("music.youtube.com"));
+        assert_eq!(built.scheme(), "https");
+        let pairs: Vec<(String, String)> = built
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs.iter().filter(|(k, _)| k == "ver").count(), 1);
+        assert!(pairs.contains(&("c".into(), "WEB_REMIX".into())));
+        assert!(pairs.contains(&("cpn".into(), "AbCdEfGhIjKlMnOp".into())));
+        assert!(pairs.contains(&("docid".into(), "abc".into())));
+    }
+
+    #[test]
+    fn mixed_search_puts_songs_before_videos() {
+        let yt = YtMusic::new(
+            "en".into(),
+            "US",
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+            String::new(),
+            10,
+        )
+        .unwrap();
+        let resp = json!({
+            "contents": [
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "vid12345678" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Titanium (Official Video)" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                { "text": "Video" }, { "text": " • " }, { "text": "Random Channel" }, { "text": " • " }, { "text": "4:05" }
+                            ] } } }
+                        ]
+                    }
+                },
+                {
+                    "musicResponsiveListItemRenderer": {
+                        "playlistItemData": { "videoId": "sng12345678" },
+                        "flexColumns": [
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Titanium (feat. Sia)" }] } } },
+                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                { "text": "Song" }, { "text": " • " }, { "text": "David Guetta" }, { "text": " • " }, { "text": "4:05" }
+                            ] } } }
+                        ]
+                    }
+                }
+            ]
+        });
+        let res = yt.parse_search(&resp);
+        assert_eq!(res.tracks.len(), 2);
+        assert_eq!(res.tracks[0].id, "sng12345678");
+        assert_eq!(res.tracks[1].id, "vid12345678");
+    }
+
+    #[test]
+    fn next_panel_parses_related_tracks() {
+        let resp = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "seed1234567",
+                                                                "title": { "runs": [{ "text": "Titanium (feat. Sia)" }] },
+                                                                "longBylineText": { "runs": [
+                                                                    { "text": "David Guetta", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC123" } } },
+                                                                    { "text": " • " },
+                                                                    { "text": "Nothing but the Beat", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPRE123" } } }
+                                                                ] },
+                                                                "lengthText": { "runs": [{ "text": "4:05" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "rel12345678",
+                                                                "title": { "runs": [{ "text": "Without You (feat. Usher)" }] },
+                                                                "longBylineText": { "runs": [
+                                                                    { "text": "David Guetta", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC123" } } },
+                                                                    { "text": " • " },
+                                                                    { "text": "Nothing but the Beat", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPRE123" } } },
+                                                                    { "text": " • " },
+                                                                    { "text": "2011" }
+                                                                ] },
+                                                                "lengthText": { "runs": [{ "text": "3:28" }] }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let tracks = parse_next_panel(&resp);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[1].id, "rel12345678");
+        assert_eq!(tracks[1].title, "Without You (feat. Usher)");
+        assert_eq!(tracks[1].artists, vec!["David Guetta"]);
+        assert_eq!(tracks[1].album.as_deref(), Some("Nothing but the Beat"));
+        assert_eq!(tracks[1].duration_secs, Some(208));
     }
 
     #[test]

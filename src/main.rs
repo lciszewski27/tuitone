@@ -233,10 +233,9 @@ async fn main() -> Result<()> {
                 modules::runtime::JsModule::new(m.provider_js.clone(), m.settings_values.clone());
             let exports = js.exports()?;
             println!("exports:  {}", exports.join(", "));
-            for c in &m.manifest.module.capabilities {
-                if !exports.contains(c) {
-                    println!("ERROR: missing export {c}");
-                }
+            match modules::manager::verify_capabilities(&m, &exports) {
+                Ok(()) => {}
+                Err(e) => println!("ERROR: {e:#}"),
             }
             println!("OK: {}", file);
             Ok(())
@@ -318,7 +317,7 @@ async fn main() -> Result<()> {
                     "{} v{} [{}] caps={}",
                     m.id(),
                     m.manifest.module.version,
-                    if m.enabled { "on" } else { "off" },
+                    if mm.is_enabled(m) { "on" } else { "off" },
                     m.manifest.module.capabilities.join(",")
                 );
             }
@@ -326,8 +325,12 @@ async fn main() -> Result<()> {
         }
         Some(Commands::ModuleTest { file, query }) => {
             let m = modules::package::load_arch(std::path::Path::new(&file))?;
-            let js =
-                modules::runtime::JsModule::new(m.provider_js.clone(), m.settings_values.clone());
+            let storage = config::modules_dir().join(format!("{}.storage.json", m.id()));
+            let js = modules::runtime::JsModule::with_storage(
+                m.provider_js.clone(),
+                m.effective_settings(),
+                Some(storage),
+            );
             let song = modules::runtime::SongContext {
                 id: "test".into(),
                 title: query.clone(),
@@ -345,7 +348,7 @@ async fn main() -> Result<()> {
             }
             if let Some(first) = found.first() {
                 let tid = first.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let quality = m.get_setting("quality");
+                let quality = m.quality();
                 println!("getTrackStreamUrl({tid:?}) …");
                 match js.stream_url(tid, &quality, &song, first) {
                     Ok(s) => println!(
@@ -413,7 +416,7 @@ async fn main() -> Result<()> {
                     "== {} v{} [{}]",
                     m.id(),
                     m.manifest.module.version,
-                    if m.enabled { "enabled" } else { "disabled" }
+                    if mm.is_enabled(m) { "enabled" } else { "disabled" }
                 );
                 match attempts.iter().find(|a| a.module_id == m.id()) {
                     Some(a) if a.ok => println!(
@@ -639,10 +642,16 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Spectrum { url, format }) => {
             let headers = std::collections::HashMap::new();
-            match crate::spectrum::SpectrumAnalyzer::start(&url, &headers, format.as_deref()) {
+            let cfg = config::Config::load(None)?;
+            match crate::spectrum::SpectrumAnalyzer::start(
+                &url,
+                &headers,
+                format.as_deref(),
+                &cfg.spectrum.ffmpeg_binary,
+            ) {
                 None => {
-                    println!("skipped: DASH/HLS manifest or non-HTTP URL (nothing fetched)");
-                    println!("hint: pass a direct audio URL, or check format hint");
+                    println!("skipped: unsupported/non-HTTP URL, or a manifest without an ffmpeg decoder configured");
+                    println!("hint: pass a direct audio URL, set [spectrum] ffmpeg_binary, or check the format hint");
                 }
                 Some(a) => {
                     println!("analyzing (10s max, Ctrl-C to stop)…");

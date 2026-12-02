@@ -21,7 +21,7 @@ Same schema as ArchiveTune: `format: "archivetune.module"`, `formatVersion: 1`, 
 
 - `module.id`: stable, `[a-z0-9][a-z0-9._-]{0,127}`.
 - `capabilities`: must include `searchTracks`+`getTrackStreamUrl` for audio, or at least one of `getLyrics`/`getTrackMetadata`/`getCanvas`.
-- `requiredRuntimeFeatures`: tuitone supports `fetch@1`, `settings@1`, `streamResolution@1`, `packagedIcon@1`, `qualityOptions@1`, `songContext@1`. **`appAttestation@1` is rejected** — there is no Android Keystore on desktop, so attested modules cannot run here.
+- `requiredRuntimeFeatures`: tuitone supports `fetch@1`, `settings@1`, `streamResolution@1`, `packagedIcon@1`, `qualityOptions@1`, `songContext@1`, `downloadSegments@1` and `preparedContext@1` (ArchiveTune extension runtime). `signedSession@3`/`sessionGrant@1` are recognized but signed-session requests are not implemented; `appAttestation@1` is rejected — there is no Android Keystore on desktop, so attested modules cannot run here.
 - `settings`: typed fields (`text`/`password`/`number`/`integer`/`boolean`/`select` + ArchiveTune aliases). Required fields block resolution until configured.
 
 Validate locally:
@@ -41,6 +41,40 @@ module.exports = { searchTracks, getTrackStreamUrl };
 ```
 
 Runs in QuickJS (rquickjs) with a fresh Runtime per call (isolation). Top-level code should only define functions. Global state may survive calls while an engine is retained, but engines can be dropped after failures — never rely on persistence.
+
+## ArchiveTune extension packages
+
+Packages that use ArchiveTune's extension runtime (`registerExtension(...)`) work
+when the manifest has `"runtime": "extension"` (or uses the extension-only
+runtime features below). Instead of `getTrackStreamUrl`, the script registers a
+`download` method; tuitone adapts it to the normal stream resolver:
+
+```js
+registerExtension({
+  initialize(settings) { /* flat, typed setting values */ },
+  searchTracks(query, limit, { song }) { /* ... */ },
+  download(trackId, quality, outputPath, onProgress, options) {
+    // Return a direct URL with file.download(...) or a DASH/HLS manifest with
+    // file.downloadSegments(...).
+  }
+});
+```
+
+Extension declarations map to native capabilities: `download` supplies
+`getTrackStreamUrl`, and `searchTracks` is required for audio playback.
+`initialize` is called before every search/resolve, so settings are never stale.
+Track results may use `name`, `track_id`, `album_name`, `duration_ms`, and a
+singular `artist`; they are normalized during matching.
+
+`file.download(url, path, { headers })` records a progressive transfer.
+`file.downloadSegments(urls, path, { headers })` works exactly like ArchiveTune:
+tuitone records DASH/HLS manifests fetched by the module during resolution and
+matches the first segment/init URL against the original manifest. Relative
+segment URLs/key URIs are made absolute so mpv can play the manifest from a local
+cache file. A list of segment URLs without a captured manifest is rejected.
+Extension `fetch`, `http`, `storage` (typed JSON), `crypto.getRandomValues`,
+`utils`, `matching`, and `file.exists/delete` host bindings are available;
+`appAttestation` and signed sessions are not usable on desktop.
 
 ## Track search
 
@@ -113,7 +147,7 @@ Limits: 15 s per module (search+match+resolve), 30 s whole chain, QuickJS 32 MiB
 }
 ```
 
-Settings arrive as `context.settings.<key>.value` (typed JSON; `quality` is also passed as the 2nd arg of `getTrackStreamUrl`). Configure in `<id>.settings.json` next to the `.arch`.
+Settings arrive as `context.settings.<key>.value` (typed JSON; `quality` is also passed as the 2nd arg of `getTrackStreamUrl`). Configure in `<id>.settings.json` next to the `.arch`. Per-module enable/disable is toggled from Settings → **Tab** to the module pane → Enter, and is stored as an empty `<id>.disabled` marker next to the package.
 
 ## Configuring credentials (secrets)
 

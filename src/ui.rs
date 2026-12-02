@@ -4,7 +4,7 @@
 //! now-playing footer with a custom progress bar, cover placeholder,
 //! volume meter and one-line key hints. No popups, no external windows.
 
-use crate::app::{Screen, SearchTab};
+use crate::app::{Screen, SearchTab, SettingsFocus};
 use crate::player::PlayState;
 use ratatui::{
     layout::{Constraint, Direction, Layout},
@@ -16,13 +16,16 @@ use ratatui::{
 
 // ---------- theme (Catppuccin Mocha inspired) ----------
 const BG: Color = Color::Rgb(30, 30, 46);
+const MANTLE: Color = Color::Rgb(24, 24, 37);
 const SURFACE: Color = Color::Rgb(49, 50, 68);
 const TEXT: Color = Color::Rgb(205, 214, 244);
+const SUBTEXT: Color = Color::Rgb(166, 173, 200);
 const DIM: Color = Color::Rgb(127, 132, 156);
 const ACCENT: Color = Color::Rgb(137, 180, 250);
 const ACCENT2: Color = Color::Rgb(203, 166, 247);
 const GOOD: Color = Color::Rgb(166, 227, 161);
 const WARN: Color = Color::Rgb(250, 179, 135);
+const PINK: Color = Color::Rgb(243, 139, 168);
 const SEL_BG: Color = Color::Rgb(69, 71, 90);
 
 fn card(title: impl Into<String>) -> Block<'static> {
@@ -67,7 +70,7 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(8),
+            Constraint::Length(6),
         ])
         .split(f.area());
 
@@ -77,7 +80,6 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
         Screen::Search => draw_search(f, app, root[1]),
         Screen::Queue => draw_queue(f, app, root[1]),
         Screen::Library => draw_library(f, app, root[1]),
-        Screen::Modules => draw_modules(f, app, root[1]),
         Screen::Settings => draw_settings(f, app, root[1]),
         Screen::Help => draw_help(f, app, root[1]),
         Screen::NowPlaying => draw_now_playing(f, app, root[1]),
@@ -88,17 +90,14 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
 
 // ---------- header ----------
 fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
-    let tabs = [
-        "Now", "Search", "Queue", "Library", "Modules", "Help", "Settings",
-    ];
+    let tabs = ["Now", "Search", "Queue", "Library", "Settings", "Help"];
     let idx = match app.screen {
         Screen::NowPlaying => 0,
         Screen::Search => 1,
         Screen::Queue => 2,
         Screen::Library => 3,
-        Screen::Modules => 4,
+        Screen::Settings => 4,
         Screen::Help => 5,
-        Screen::Settings => 6,
     };
     let mut spans: Vec<Span> = vec![
         Span::styled(
@@ -112,14 +111,6 @@ fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect
         Span::styled(
             app.provider.name().to_string(),
             Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            if app.use_modules {
-                " ● modules "
-            } else {
-                " ○ modules "
-            },
-            Style::default().fg(if app.use_modules { GOOD } else { DIM }),
         ),
         Span::raw("  "),
     ];
@@ -141,14 +132,23 @@ fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect
     if app.input_mode {
         spans.push(Span::styled(
             " TYPE + ENTER ",
-            Style::default().fg(Color::Black).bg(WARN),
+            Style::default()
+                .fg(Color::Black)
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if app.history_syncing {
+        spans.push(Span::styled(
+            " ↻ syncing ",
+            Style::default().fg(ACCENT),
         ));
     }
     let p = Paragraph::new(Line::from(spans)).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(SURFACE)),
+            .border_style(Style::default().fg(SURFACE))
+            .style(Style::default().bg(MANTLE)),
     );
     f.render_widget(p, area);
 }
@@ -495,11 +495,7 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
         picks.push(ListItem::new(Line::from(dim_span(msg))));
     } else {
         let visible = right[0].height.saturating_sub(2) as usize;
-        let start = if visible > 0 && app.home.len() > visible {
-            app.home_sel.saturating_sub(visible - 1)
-        } else {
-            0
-        };
+        let start = scroll_start(app.home.len(), app.home_sel, visible);
         for (i, t) in app.home.iter().enumerate().skip(start).take(visible.max(1)) {
             let on = foryou_focus && i == app.home_sel;
             let style = if on {
@@ -648,9 +644,10 @@ fn draw_search_preview(f: &mut Frame, app: &crate::app::App, area: ratatui::layo
     if inner.width < 10 || inner.height < 6 {
         return;
     }
+    let cover_h = (inner.height / 2).clamp(6, 12);
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(11), Constraint::Min(3)])
+        .constraints([Constraint::Length(cover_h), Constraint::Min(3)])
         .split(inner);
 
     // Cover art on top, inside the same frame.
@@ -730,6 +727,11 @@ fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect)
                 ),
                 Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                 dim_span(format!("  — {}", t.artist_line())),
+                Span::raw("  "),
+                Span::styled(
+                    format!("[{}]", t.duration_str()),
+                    Style::default().fg(ACCENT2),
+                ),
             ]))
             .style(style)
         })
@@ -748,44 +750,46 @@ fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect)
         ))),
         parts[0],
     );
-    let lyr = app
-        .lyrics
-        .as_ref()
-        .map(|l| crate::lyrics::display_text(l, &app.lyrics_lines))
-        .unwrap_or_else(|| {
-            "No lyrics yet.\n\nModules with getLyrics show here first,\nthen the built-in provider."
-                .into()
-        });
-    f.render_widget(
-        Paragraph::new(lyr)
-            .style(Style::default().fg(TEXT))
-            .block(card("Lyrics"))
-            .wrap(Wrap { trim: false }),
-        parts[1],
-    );
+    let (pos, _) = app.progress();
+    draw_synced_lyrics(f, app, parts[1], pos);
 }
 
 // ---------- library ----------
 fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
         .split(area);
 
+    let fav_focus = app.library_pane == crate::app::LibraryPane::Favorites;
+    let hist_focus = !fav_focus;
+
+    let fav_visible = cols[0].height.saturating_sub(2) as usize;
+    let fav_start = scroll_start(app.liked.len(), app.liked_sel, fav_visible);
     let items: Vec<ListItem> = app
         .liked
         .iter()
         .enumerate()
+        .skip(fav_start)
+        .take(fav_visible.max(1))
         .map(|(i, t)| {
+            let cur = app.current.as_ref().map(|c| c.id == t.id).unwrap_or(false);
+            let sel = fav_focus && i == app.liked_sel;
+            let style = if sel {
+                Style::default().bg(SEL_BG).fg(Color::White)
+            } else {
+                Style::default().fg(TEXT)
+            };
             ListItem::new(Line::from(vec![
-                Span::styled("♥ ", Style::default().fg(Color::Rgb(243, 139, 168))),
-                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
                 Span::styled(
-                    t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    if cur { "▶ " } else { "♥ " },
+                    Style::default().fg(if cur { GOOD } else { PINK }),
                 ),
+                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
+                Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                 dim_span(format!("  — {}", t.artist_line())),
             ]))
+            .style(style)
         })
         .collect();
     f.render_widget(
@@ -796,27 +800,45 @@ fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
         } else {
             items
         })
-        .block(card("Favorites  ·  l toggles like")),
+        .block(card_state(
+            format!(
+                "{} Favorites ({}) · Enter play · a queue · l like · Tab switch",
+                if fav_focus { "▸" } else { " " },
+                app.liked.len()
+            ),
+            fav_focus,
+        )),
         cols[0],
     );
 
     let logged_in =
         !app.cfg.ytmusic.cookie.trim().is_empty() || !app.cfg.ytmusic.auth_token.trim().is_empty();
+    let hist_visible = cols[1].height.saturating_sub(2) as usize;
+    let hist_start = scroll_start(app.history.len(), app.history_sel, hist_visible);
     let mut history: Vec<ListItem> = app
         .history
         .iter()
-        .take(30)
         .enumerate()
+        .skip(hist_start)
+        .take(hist_visible.max(1))
         .map(|(i, t)| {
+            let cur = app.current.as_ref().map(|c| c.id == t.id).unwrap_or(false);
+            let sel = hist_focus && i == app.history_sel;
+            let style = if sel {
+                Style::default().bg(SEL_BG).fg(Color::White)
+            } else {
+                Style::default().fg(TEXT)
+            };
             ListItem::new(Line::from(vec![
-                Span::styled("♪ ", Style::default().fg(GOOD)),
-                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
                 Span::styled(
-                    t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    if cur { "▶ " } else { "♪ " },
+                    Style::default().fg(GOOD),
                 ),
+                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
+                Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                 dim_span(format!("  — {}", t.artist_line())),
             ]))
+            .style(style)
         })
         .collect();
     if history.is_empty() {
@@ -830,83 +852,37 @@ fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
             )));
         }
     }
+    let hist_title = if app.history_syncing {
+        format!(
+            "{} Recently played · syncing YT Music …",
+            if hist_focus { "▸" } else { " " }
+        )
+    } else if logged_in {
+        format!(
+            "{} Recently played ({}) · YT Music synced · r refresh",
+            if hist_focus { "▸" } else { " " },
+            app.history.len()
+        )
+    } else {
+        format!(
+            "{} Recently played ({}) · local",
+            if hist_focus { "▸" } else { " " },
+            app.history.len()
+        )
+    };
     f.render_widget(
-        List::new(history).block(card(if logged_in {
-            "Recently played · synced to YouTube Music".to_string()
-        } else {
-            "Recently played · local".to_string()
-        })),
+        List::new(history).block(card_state(hist_title, hist_focus)),
         cols[1],
     );
 }
 
-// ---------- modules ----------
-fn draw_modules(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
-    let mut lines: Vec<Line> = vec![
-        Line::from(vec![
-            dim_span("ArchiveTune-style providers: "),
-            Span::styled(
-                "searchTracks + getTrackStreamUrl + getLyrics",
-                Style::default().fg(ACCENT),
-            ),
-        ]),
-        Line::from(dim_span(
-            "Install: copy .arch files to ~/.local/share/tuitone/modules/ (<id>.arch)",
-        )),
-        Line::from(""),
-    ];
-    if app.modules.modules.is_empty() {
-        lines.push(Line::from(vec![
-            dim_span("No modules installed. Try the demo: "),
-            Span::styled("modules/example/", Style::default().fg(WARN)),
-            dim_span(" — see MODULES.md"),
-        ]));
-    }
-    for m in &app.modules.modules {
-        let dot = if m.enabled { "●" } else { "○" };
-        let dot_c = if m.enabled { GOOD } else { DIM };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{dot} "), Style::default().fg(dot_c)),
-            Span::styled(
-                m.name(),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
-            dim_span(format!(
-                "  {} v{} · {}",
-                m.id(),
-                m.manifest.module.version,
-                m.manifest.module.capabilities.join(", ")
-            )),
-        ]));
-        let req: Vec<String> = m
-            .manifest
-            .module
-            .settings
-            .iter()
-            .filter(|(_, d)| d.required)
-            .map(|(k, _)| k.clone())
-            .collect();
-        if !req.is_empty() {
-            lines.push(Line::from(dim_span(format!(
-                "     needs settings: {}",
-                req.join(", ")
-            ))));
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(dim_span(
-        "m toggles modules · secrets live in <id>.settings.json next to the .arch",
-    )));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("Modules"))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
-}
-
-// ---------- help ----------
+// ---------- settings + modules ----------
 fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(area);
+
     let logged_in =
         !app.cfg.ytmusic.cookie.trim().is_empty() || !app.cfg.ytmusic.auth_token.trim().is_empty();
     let on_off = |on: bool| if on { "ON" } else { "OFF" };
@@ -957,7 +933,7 @@ fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
         .iter()
         .enumerate()
         .map(|(i, (label, value))| {
-            let sel = i == app.settings_sel;
+            let sel = i == app.settings_sel && app.settings_focus == SettingsFocus::Options;
             let style = if sel {
                 Style::default().bg(SEL_BG).fg(Color::White)
             } else {
@@ -973,7 +949,7 @@ fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!("  {:<42}", label),
+                    format!("  {:<38}", label),
                     style.add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(value.clone(), value_style),
@@ -981,8 +957,139 @@ fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             .style(style)
         })
         .collect();
-    let block = card("Settings · ↑↓ move · Enter toggle/bump · ←/→ adjust · saved to config.toml");
-    f.render_widget(List::new(items).block(block), area);
+    let block = card(if app.settings_focus == SettingsFocus::Options {
+        "Settings · ↑↓ move · Enter toggle · Tab modules"
+    } else {
+        "Settings · Tab back to options"
+    });
+    f.render_widget(List::new(items).block(block), cols[0]);
+
+    draw_modules_panel(f, app, cols[1]);
+}
+
+fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
+    let focus = app.settings_focus == SettingsFocus::Modules;
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            dim_span("Status: "),
+            Span::styled(
+                if app.use_modules {
+                    "ENABLED"
+                } else {
+                    "DISABLED (enable in Settings)"
+                },
+                Style::default()
+                    .fg(if app.use_modules { GOOD } else { WARN })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(dim_span(
+            "Dir: ~/.local/share/tuitone/modules/ (<id>.arch)",
+        )),
+        Line::from(dim_span(if focus {
+            "↑↓ select · Enter enable/disable · ←/→ off/on · Tab options"
+        } else {
+            "Tab to focus modules · then Enter to disable one"
+        })),
+        Line::from(""),
+    ];
+    if app.modules.modules.is_empty() {
+        lines.push(Line::from(vec![
+            dim_span("No modules installed. Demo: "),
+            Span::styled("modules/example/", Style::default().fg(WARN)),
+        ]));
+    }
+    let selected = app
+        .module_sel
+        .min(app.modules.modules.len().saturating_sub(1));
+    for (i, m) in app.modules.modules.iter().enumerate() {
+        let enabled = app.modules.is_enabled(m);
+        let dot = if enabled { "●" } else { "○" };
+        let dot_c = if enabled { GOOD } else { DIM };
+        let row_style = if focus && i == selected {
+            Style::default().bg(SEL_BG).fg(Color::White)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let cursor = if focus && i == selected { "› " } else { "  " };
+        lines.push(
+            Line::from(vec![
+                Span::styled(cursor, Style::default().fg(ACCENT2)),
+                Span::styled(format!("{dot} "), Style::default().fg(dot_c)),
+                Span::styled(
+                    m.name(),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+                dim_span(format!(
+                    "  {} v{} · {}{}",
+                    m.id(),
+                    m.manifest.module.version,
+                    m.manifest.module.capabilities.join(", "),
+                    if enabled { "" } else { " · DISABLED" }
+                )),
+            ])
+            .style(row_style),
+        );
+        let effective = m.effective_settings();
+        let missing: Vec<String> = m
+            .manifest
+            .module
+            .settings
+            .iter()
+            .filter(|(k, d)| {
+                d.required
+                    && match effective.get(*k) {
+                        None | Some(serde_json::Value::Null) => true,
+                        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+                        _ => false,
+                    }
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !missing.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("     ! missing required settings: {}", missing.join(", ")),
+                Style::default().fg(WARN),
+            )));
+        }
+    }
+    if !app.modules.load_errors.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Load errors:",
+            Style::default().fg(PINK).add_modifier(Modifier::BOLD),
+        )));
+        for (file, err) in &app.modules.load_errors {
+            lines.push(Line::from(Span::styled(
+                format!("  ✗ {file}: {err}"),
+                Style::default().fg(PINK),
+            )));
+        }
+    }
+    if !app.module_attempts.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Last playback resolution:",
+            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+        )));
+        for a in &app.module_attempts {
+            let (mark, col) = if a.ok { ("✓", GOOD) } else { ("✗", PINK) };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {mark} {} ", a.module_id), Style::default().fg(col)),
+                dim_span(a.detail.clone()),
+            ]));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(card(if focus {
+                "Modules · Enter enable/disable"
+            } else {
+                "Modules & Status · Tab to focus"
+            }))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::layout::Rect) {
@@ -999,18 +1106,15 @@ fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::layout::Rect)
         help_row("/", "search mode (Enter search, Esc cancel)"),
         help_row("Enter", "play highlighted track"),
         help_row("j/k · ↑/↓", "move selection"),
-        help_row("Tab", "switch result tab"),
-        help_row(
-            "1–7 · ,",
-            "Now · Search · Queue · Library · Modules · Help · Settings",
-        ),
+        help_row("g/G · Home/End", "jump to top / bottom of list"),
+        help_row("Tab / Shift+Tab", "switch tab or pane"),
+        help_row("1–6 · ,", "Now · Search · Queue · Library · Settings · Help"),
         help_row("1", "Now Playing: cover + synced lyrics + visualizer"),
         Line::from(""),
         help_row("Space", "pause / resume"),
         help_row("n · p", "next / previous track"),
         help_row("←/→ · b/f", "seek back/forward (step in Settings)"),
-        help_row(",", "Settings: autoplay next/similar, history, steps"),
-        help_row("s", "stop"),
+        help_row("s", "stop playback"),
     ];
     let right = vec![
         Line::from(Span::styled(
@@ -1018,16 +1122,14 @@ fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::layout::Rect)
             Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        help_row("+/-", "volume up / down"),
+        help_row("+/- · m", "volume up / down · mute toggle"),
         help_row("a", "add highlighted track to queue"),
-        help_row("x", "Queue: remove the selected track"),
-        help_row("l", "like current track (favorites)"),
-        help_row("m", "toggle QuickJS modules on/off"),
-        help_row(
-            "7 · ,",
-            "Settings (autoplay, history, steps, spectrum, lyrics)",
-        ),
-        help_row("q", "quit (Ctrl+C works too)"),
+        help_row("x · c", "Queue: remove track · clear queue"),
+        help_row("r", "Library: sync YouTube Music history"),
+        help_row("l", "like / unlike current track"),
+        help_row("5 · ,", "Settings & Modules status"),
+        help_row("Tab (Settings)", "focus modules · Enter enables/disables one"),
+        help_row("q · Ctrl+C", "quit"),
         Line::from(""),
         Line::from(dim_span("Files:")),
         Line::from(dim_span("  config   ~/.config/tuitone/config.toml")),
@@ -1082,11 +1184,21 @@ fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
         None => "♪ Nothing playing".to_string(),
     };
     let (pos, _) = app.progress();
+    let live_fft = app
+        .spectrum
+        .as_ref()
+        .and_then(|s| s.spectrum_at(pos))
+        .is_some();
+    let spec_title = if live_fft {
+        "Spectrum · live FFT"
+    } else {
+        "Spectrum"
+    };
 
     // Text-only terminals (no Kitty/Sixel/iTerm2): hide the cover pane
     // entirely and give all left-column space to a big multi-row spectrum.
     if !crate::cover::full_image_support() {
-        let block = card("Spectrum");
+        let block = card(spec_title);
         let inner = block.inner(cols[0]);
         f.render_widget(block, cols[0]);
         if inner.width >= 8 && inner.height >= 3 {
@@ -1102,11 +1214,10 @@ fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
     }
 
     // Left: big cover (all remaining space, min 6 rows) + EQ strip.
-    // Track info lives in the cover card title — the footer player bar
-    // already shows title/artist/progress, so no second info box is needed.
+    let spec_h = if cols[0].height >= 24 { 6 } else { 5 };
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(4)])
+        .constraints([Constraint::Min(6), Constraint::Length(spec_h)])
         .split(cols[0]);
 
     let has_cover = app.cover.lock().map(|s| s.proto.is_some()).unwrap_or(false);
@@ -1127,11 +1238,9 @@ fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
         }
     }
 
-    let (pos, _) = app.progress();
-
     // Compact multi-row spectrum. It used to be a 5-row card with a single
     // line of glyphs inside, so it took space without looking like a spectrum.
-    let block = card("Spectrum");
+    let block = card(spec_title);
     let inner = block.inner(left[1]);
     f.render_widget(block, left[1]);
     if inner.width >= 8 && inner.height >= 1 {
@@ -1194,10 +1303,19 @@ fn fallback_amplitude(pos: f64, i: usize, width: usize, seed: u64) -> f64 {
     (0.04 + slope * (0.10 + 0.78 * envelope)).clamp(0.03, 0.98)
 }
 
+fn sample_band(bands: &[f32; crate::spectrum::BANDS], pos: f64) -> f64 {
+    let max_idx = (crate::spectrum::BANDS - 1) as f64;
+    let x = (pos * max_idx).clamp(0.0, max_idx);
+    let i0 = x.floor() as usize;
+    let i1 = (i0 + 1).min(crate::spectrum::BANDS - 1);
+    let frac = x - i0 as f64;
+    let v = bands[i0] as f64 * (1.0 - frac) + bands[i1] as f64 * frac;
+    v.clamp(0.0, 1.0)
+}
+
 /// Multi-row vertical spectrum: real FFT bands when available, a bass-heavy
-/// animated fallback otherwise. Each column maps to a log-spaced band; rows
-/// grow bottom-up and the top partial cell uses a block glyph, so even a
-/// 2-row strip looks like a proper equalizer.
+/// animated fallback otherwise. Interpolates smoothly across bands and uses
+/// 1-column gaps on wider panes so bars read like a crisp equalizer.
 fn big_spectrum(app: &crate::app::App, width: usize, height: usize) -> Vec<Line<'static>> {
     let w = width.clamp(4, 160);
     let h = height.clamp(1, 40);
@@ -1215,14 +1333,19 @@ fn big_spectrum(app: &crate::app::App, width: usize, height: usize) -> Vec<Line<
                 .fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64))
         })
         .unwrap_or(7);
+    let spaced = w >= 32;
     let vals: Vec<f64> = (0..w)
         .map(|i| {
+            if spaced && i % 2 == 1 {
+                return 0.0;
+            }
+            let norm_x = if w <= 1 { 0.0 } else { i as f64 / (w - 1) as f64 };
             if let Some(bands) = bands_opt.as_ref() {
-                bands[(i * crate::spectrum::BANDS) / w].clamp(0.0, 1.0) as f64
+                sample_band(bands, norm_x)
             } else if playing {
                 fallback_amplitude(pos, i, w, seed)
             } else {
-                0.04 + 0.06 * (1.0 - i as f64 / w.max(2) as f64)
+                0.04 + 0.06 * (1.0 - norm_x)
             }
         })
         .collect();
@@ -1564,81 +1687,123 @@ fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect
         );
     }
 
-    let (title, artist) = match &app.current {
-        Some(t) => (t.title.clone(), t.artist_line()),
+    let (title, artist, album) = match &app.current {
+        Some(t) => (
+            t.title.clone(),
+            t.artist_line(),
+            t.album.clone().unwrap_or_default(),
+        ),
         None => (
             "Nothing playing".to_string(),
             "press / and search".to_string(),
+            String::new(),
         ),
     };
+    let is_liked = app
+        .current
+        .as_ref()
+        .map(|c| app.liked.iter().any(|x| x.id == c.id))
+        .unwrap_or(false);
     let src = app.current_info.clone().unwrap_or_default();
-    let bar_w = 24usize;
-    let filled = (ratio * bar_w as f64).round() as usize;
-    let bar: String = format!(
-        "{}{}●{}",
-        "━".repeat(filled.min(bar_w)),
-        "",
-        "─".repeat(bar_w.saturating_sub(filled))
-    );
+
     let vol_blocks = (app.cfg.player.volume as usize * 10 / 130).min(10);
     let vol: String = format!("{}{}", "■".repeat(vol_blocks), "□".repeat(10 - vol_blocks));
+    let pos_s = fmt_time(pos);
+    let dur_s = dur.map(fmt_time).unwrap_or_else(|| "--:--".into());
+    let vol_text = format!("  VOL {vol} {:>3}%", app.cfg.player.volume);
+    // Use the entire width of mid[1] for the progress bar + volume meter.
+    let fixed_w = pos_s.len() + 1 + 1 + dur_s.len() + vol_text.len() + 1;
+    let bar_w = (mid[1].width as usize).saturating_sub(fixed_w).max(8);
+    let filled = ((ratio * bar_w as f64).round() as usize).min(bar_w);
+    let bar_done = "━".repeat(filled);
+    let bar_rest = "─".repeat(bar_w.saturating_sub(filled));
+
+    let state_label = match app.player.state {
+        PlayState::Playing => format!(" {state_icon} PLAYING "),
+        PlayState::Paused => format!(" {state_icon} PAUSED "),
+        PlayState::Stopped => format!(" {state_icon} STOPPED "),
+    };
+    let mut top_line = vec![
+        Span::styled(
+            state_label,
+            Style::default()
+                .fg(Color::Black)
+                .bg(state_c)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(title, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  —  {artist}"), Style::default().fg(SUBTEXT)),
+    ];
+    if is_liked {
+        top_line.push(Span::styled("  ♥", Style::default().fg(PINK)));
+    }
+    if app.history_registered && app.cfg.ytmusic.save_history {
+        top_line.push(Span::styled("  ✓ synced", Style::default().fg(GOOD)));
+    }
+
+    let mut meta_parts: Vec<Span> = Vec::new();
+    if !album.is_empty() {
+        meta_parts.push(Span::styled(album, Style::default().fg(ACCENT2)));
+    }
+    if let Some(qp) = app.queue_pos {
+        if !meta_parts.is_empty() {
+            meta_parts.push(dim_span("  ·  "));
+        }
+        meta_parts.push(dim_span(format!("Queue {}/{}", qp + 1, app.queue.len())));
+    }
+    if !src.is_empty() {
+        if !meta_parts.is_empty() {
+            meta_parts.push(dim_span("  ·  "));
+        }
+        meta_parts.push(Span::styled(
+            src,
+            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+        ));
+    }
+    if meta_parts.is_empty() {
+        meta_parts.push(dim_span("Space play/pause · / search · 1-7 screens · ? help"));
+    }
+
+    let status_text = if app.status.trim().is_empty() {
+        "Space play/pause · n/p next/prev · ←/→ seek · +/- vol · a queue · l like · ? help"
+            .to_string()
+    } else {
+        format!(
+            "{}  ·  Space play/pause · n/p · ←/→ · +/- · l · ?",
+            app.status.trim()
+        )
+    };
+    let status_style = if app.status.to_lowercase().contains("error")
+        || app.status.to_lowercase().contains("fail")
+    {
+        Style::default().fg(PINK)
+    } else {
+        Style::default().fg(DIM)
+    };
 
     f.render_widget(
         Paragraph::new(vec![
+            Line::from(truncate_spans(top_line, mid[1].width as usize)),
+            Line::from(truncate_spans(meta_parts, mid[1].width as usize)),
             Line::from(vec![
-                Span::styled(
-                    format!(" {state_icon} "),
-                    Style::default().fg(Color::Black).bg(state_c),
-                ),
-                Span::raw(" "),
-                Span::styled(title, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
-                dim_span(format!("  —  {artist}")),
-                Span::raw("  "),
-                Span::styled(
-                    src,
-                    Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(format!("{} ", fmt_time(pos)), Style::default().fg(ACCENT)),
-                Span::styled(bar, Style::default().fg(ACCENT)),
-                Span::styled(format!(" {} ", dur.map(fmt_time).unwrap_or_else(|| "--:--".into())), Style::default().fg(DIM)),
-                Span::styled("VOL ", Style::default().fg(DIM)),
+                Span::styled(format!("{pos_s} "), Style::default().fg(ACCENT)),
+                Span::styled(bar_done, Style::default().fg(ACCENT)),
+                Span::styled("●", Style::default().fg(Color::White)),
+                Span::styled(bar_rest, Style::default().fg(SURFACE)),
+                Span::styled(format!(" {dur_s}"), Style::default().fg(DIM)),
+                Span::styled("  VOL ", Style::default().fg(DIM)),
                 Span::styled(vol, Style::default().fg(ACCENT2)),
-                Span::styled(format!(" {}%", app.cfg.player.volume), Style::default().fg(DIM)),
-            ]),
-            Line::from(vec![
                 Span::styled(
-                    format!(
-                        "{} ",
-                        match app.player.state {
-                            PlayState::Playing => "playing",
-                            PlayState::Paused => "paused",
-                            PlayState::Stopped => "stopped",
-                        }
-                    ),
-                    Style::default().fg(state_c),
-                ),
-                Span::styled(
-                    if app.status.trim().is_empty() {
-                        "Space play/pause · n/p next/prev · ←/→ seek · +/- vol · a queue · l like · ? help".to_string()
-                    } else {
-                        format!(
-                            "{}  ·  Space play/pause · n/p · ←/→ · +/- · a · l · ?",
-                            app.status.trim()
-                        )
-                    },
-                    if app.status.to_lowercase().contains("error")
-                        || app.status.to_lowercase().contains("fail")
-                    {
-                        Style::default().fg(Color::Rgb(243, 139, 168))
-                    } else {
-                        Style::default().fg(DIM)
-                    },
+                    format!(" {:>3}%", app.cfg.player.volume),
+                    Style::default().fg(DIM),
                 ),
             ]),
-        ])
-        .wrap(Wrap { trim: true }),
+            Line::from(Span::styled(
+                truncate_text(&status_text, mid[1].width as usize),
+                status_style,
+            )),
+        ]),
         mid[1],
     );
 }

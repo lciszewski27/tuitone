@@ -239,4 +239,8 @@ pub trait MusicProvider: Send + Sync {
     async fn register_playback(&self, _track: &Track, _tracking_url: &str) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Related / "Up Next" radio tracks for autoplay-similar. Default: none.
+    async fn related_tracks(&self, _track: &Track) -> anyhow::Result<Vec<Track>> {
+        Ok(Vec::new())
+    }
 }

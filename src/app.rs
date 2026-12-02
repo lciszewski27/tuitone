@@ -18,7 +18,6 @@ pub enum Screen {
     Search,
     Queue,
     Library,
-    Modules,
     Settings,
     Help,
     NowPlaying,
@@ -29,6 +28,13 @@ pub enum Screen {
 pub enum DiscoverPane {
     ForYou,
     Recent,
+}
+
+/// Which pane has the keyboard on the Library screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryPane {
+    Favorites,
+    History,
 }
 
 /// Starter queries shown when the user has no search history yet.
@@ -49,6 +55,13 @@ pub enum SearchTab {
     Albums,
     Artists,
     Playlists,
+}
+
+/// Which pane has the keyboard on the Settings screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFocus {
+    Options,
+    Modules,
 }
 
 /// Windows reports key-up events in addition to key-down ones, so acting on
@@ -111,6 +124,14 @@ pub struct App {
     pub discover_sel: usize,
     /// Locally recorded listening history (newest first, capped).
     pub history: Vec<Track>,
+    /// Library screen focus + cursors.
+    pub library_pane: LibraryPane,
+    pub liked_sel: usize,
+    pub history_sel: usize,
+    /// Remote YouTube Music account history sync channel.
+    history_tx: tokio::sync::mpsc::UnboundedSender<Result<Vec<Track>>>,
+    history_rx: tokio::sync::mpsc::UnboundedReceiver<Result<Vec<Track>>>,
+    pub history_syncing: bool,
     /// Remote autocomplete for the search box (debounced, stale replies dropped).
     pub suggestions: Suggestions,
     /// Highlighted autocomplete row (`queries` first, then recommended items).
@@ -121,7 +142,7 @@ pub struct App {
     /// Telemetry URL for the current stream (history reporting).
     current_tracking: Option<String>,
     /// Whether the current listen was already sent to YouTube Music.
-    history_registered: bool,
+    pub history_registered: bool,
     /// Last history-report attempt (retry every 30 s until it succeeds).
     last_history_attempt: Option<std::time::Instant>,
     /// Background lyrics fetch (module → unison → lrc.red → lrclib).
@@ -153,6 +174,18 @@ pub struct App {
     search_gen: u64,
     /// Settings screen cursor.
     pub settings_sel: usize,
+    /// Which Settings pane owns the keyboard (options list or module list).
+    pub settings_focus: SettingsFocus,
+    /// Cursor in the Settings → Modules list.
+    pub module_sel: usize,
+    /// True while a new track is resolving/loading. Prevents the autoplay
+    /// end-of-track check from firing again against the previous track's
+    /// stale mpv state (which used to skip the whole queue).
+    autoplay_guard: bool,
+    /// Last module resolution attempts (shown in Settings → Modules & Status).
+    pub module_attempts: Vec<crate::modules::manager::ModuleAttempt>,
+    /// Previous volume before `m` (mute) was pressed.
+    mute_prev_volume: Option<u8>,
     /// When the player state/position was last polled. Between polls the
     /// position is extrapolated so the visualizer/progress move every frame.
     last_player_poll: std::time::Instant,
@@ -174,6 +207,7 @@ struct TrackingMsg {
 struct PlayMsg {
     seq: u64,
     track: Track,
+    attempts: Vec<crate::modules::manager::ModuleAttempt>,
     resolved: Result<(StreamInfo, String)>,
 }
 
@@ -183,16 +217,26 @@ async fn resolve_playback(
     modules: Arc<ModuleManager>,
     provider: Arc<dyn crate::core::MusicProvider>,
     use_modules: bool,
-) -> Result<(StreamInfo, String)> {
+) -> (
+    Vec<crate::modules::manager::ModuleAttempt>,
+    Result<(StreamInfo, String)>,
+) {
+    let mut attempts = Vec::new();
     if use_modules && !modules.modules.is_empty() {
-        let (resolved, _attempts) = modules.resolve_via_modules(track).await;
+        let (resolved, a) = modules.resolve_via_modules(track).await;
+        attempts = a;
         if let Some((mid, info)) = resolved {
-            return Ok((info, format!("module {mid}")));
+            return (attempts, Ok((info, format!("module {mid}"))));
         }
     }
-    let info = provider.resolve_stream(track).await?;
-    let note = info.resolved_by.clone();
-    Ok((info, note))
+    let res = match provider.resolve_stream(track).await {
+        Ok(info) => {
+            let note = info.resolved_by.clone();
+            Ok((info, note))
+        }
+        Err(e) => Err(e),
+    };
+    (attempts, res)
 }
 
 /// Background lyrics reply (matched against the current track id).
@@ -235,7 +279,7 @@ pub struct PreviewSlot {
 }
 
 /// Persisted session: what was playing when the app closed.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct SessionState {
     #[serde(default)]
     current: Option<Track>,
@@ -251,6 +295,20 @@ struct SessionState {
     volume: u8,
     #[serde(default = "d_session_modules")]
     use_modules: bool,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            current: None,
+            current_info: None,
+            queue: Vec::new(),
+            queue_pos: None,
+            position_secs: 0.0,
+            volume: d_session_volume(),
+            use_modules: d_session_modules(),
+        }
+    }
 }
 
 fn d_session_volume() -> u8 {
@@ -313,6 +371,7 @@ impl App {
         let (lyrics_tx, lyrics_rx) = tokio::sync::mpsc::unbounded_channel();
         let (play_tx, play_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tracking_tx, tracking_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (history_tx, history_rx) = tokio::sync::mpsc::unbounded_channel();
         // Fetch the home feed once in the background: personalized when
         // signed in, trending otherwise. Startup never waits on the network.
         let (home_tx, home_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -322,6 +381,18 @@ impl App {
                 let _ = home_tx.send(p.home_suggestions().await);
             });
         }
+        // Also pull YouTube Music account history in the background when signed in.
+        let history_syncing = if !no_player && provider.account().is_some() && cfg.ytmusic.save_history
+        {
+            let p = provider.clone();
+            let tx = history_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(p.account_history().await);
+            });
+            true
+        } else {
+            false
+        };
         let discord_tx = if cfg.discord.enabled && !cfg.discord.client_id.trim().is_empty() {
             match crate::discord::validate_client_id(cfg.discord.client_id.trim()) {
                 Ok(()) => Some(crate::discord::start(
@@ -385,6 +456,12 @@ impl App {
             discover_pane: DiscoverPane::ForYou,
             discover_sel: 0,
             history: load_history(),
+            library_pane: LibraryPane::Favorites,
+            liked_sel: 0,
+            history_sel: 0,
+            history_tx,
+            history_rx,
+            history_syncing,
             suggestions: Suggestions::default(),
             suggest_sel: None,
             suggest_tx,
@@ -411,6 +488,11 @@ impl App {
             more_inflight: [false; 4],
             search_gen: 0,
             settings_sel: 0,
+            settings_focus: SettingsFocus::Options,
+            module_sel: 0,
+            autoplay_guard: false,
+            module_attempts: Vec::new(),
+            mute_prev_volume: None,
             last_player_poll: std::time::Instant::now(),
         })
     }
@@ -481,6 +563,7 @@ impl App {
             self.poll_lyrics();
             self.poll_play().await;
             self.poll_tracking();
+            self.poll_account_history();
             self.maybe_register_history().await;
             // Checkpoint the session (position etc.) about every 30 s.
             ticks += 1;
@@ -490,6 +573,7 @@ impl App {
             }
             // Auto-advance when the track ends (Settings → Autoplay next).
             if self.cfg.player.autoplay_next
+                && !self.autoplay_guard
                 && self.player.state == PlayState::Stopped
                 && self.current.is_some()
                 && self.queue_pos.is_some()
@@ -498,6 +582,9 @@ impl App {
                     if self.player.position_secs >= d - 0.6 && d > 0.0 {
                         // Reset before advancing: if the next stream fails to
                         // start, a 20 fps loop must not skip the whole queue.
+                        // `autoplay_guard` also covers stale mpv duration/EOF
+                        // values that `poll()` can repopulate during resolution.
+                        self.autoplay_guard = true;
                         self.player.position_secs = 0.0;
                         self.player.duration_secs = None;
                         self.next().await;
@@ -643,13 +730,19 @@ impl App {
         format_hint: Option<&str>,
     ) {
         self.spectrum = if self.cfg.spectrum.enabled {
-            crate::spectrum::SpectrumAnalyzer::start(url, headers, format_hint)
+            crate::spectrum::SpectrumAnalyzer::start(
+                url,
+                headers,
+                format_hint,
+                &self.cfg.spectrum.ffmpeg_binary,
+            )
         } else {
             None
         };
     }
 
     pub async fn play_track(&mut self, t: Track) {
+        self.autoplay_guard = true;
         self.status = format!("Resolving: {} — {} …", t.title, t.artist_line());
         self.lyrics = None;
         self.lyrics_lines.clear();
@@ -671,10 +764,12 @@ impl App {
         let track = t.clone();
         let tx = self.play_tx.clone();
         tokio::spawn(async move {
-            let resolved = resolve_playback(&track, modules, provider, use_modules).await;
+            let (attempts, resolved) =
+                resolve_playback(&track, modules, provider, use_modules).await;
             let _ = tx.send(PlayMsg {
                 seq,
                 track,
+                attempts,
                 resolved,
             });
         });
@@ -687,6 +782,7 @@ impl App {
             if msg.seq != self.play_seq {
                 continue;
             }
+            self.module_attempts = msg.attempts;
             match msg.resolved {
                 Ok((info, note)) => {
                     self.status = format!("Starting playback: {} …", msg.track.title);
@@ -696,9 +792,22 @@ impl App {
                         .await
                     {
                         Ok(()) => {
+                            self.autoplay_guard = false;
                             self.current = Some(msg.track.clone());
                             self.current_info = Some(note.clone());
-                            self.status = format!("Playing: {} ({})", msg.track.title, note);
+                            if let Some(pos) = self.resume_from.take() {
+                                let _ = self.player.seek(pos).await;
+                                self.player.position_secs = pos.max(0.0);
+                                self.last_listen_pos = pos.max(0.0);
+                                self.status = format!(
+                                    "Resumed: {} from {} ({})",
+                                    msg.track.title,
+                                    fmt_dur(pos),
+                                    note
+                                );
+                            } else {
+                                self.status = format!("Playing: {} ({})", msg.track.title, note);
+                            }
                             self.restart_spectrum(
                                 &info.url,
                                 &info.headers,
@@ -715,10 +824,20 @@ impl App {
                             self.save_session();
                             self.send_presence();
                         }
-                        Err(e) => self.status = format!("Playback error: {e:#}"),
+                        Err(e) => {
+                            self.status = format!("Playback error: {e:#}");
+                            if self.player.state == PlayState::Playing {
+                                self.autoplay_guard = false;
+                            }
+                        }
                     }
                 }
-                Err(e) => self.status = format!("No stream available: {e:#}"),
+                Err(e) => {
+                    self.status = format!("No stream available: {e:#}");
+                    if self.player.state == PlayState::Playing {
+                        self.autoplay_guard = false;
+                    }
+                }
             }
         }
     }
@@ -869,9 +988,59 @@ impl App {
         match provider.register_playback(&t, &url).await {
             Ok(()) => {
                 self.history_registered = true;
-                self.status = format!("History saved: {}", t.title);
+                self.status = format!("History synced to YouTube Music: {}", t.title);
             }
-            Err(e) => tracing::debug!("history registration failed (will retry): {e:#}"),
+            Err(e) => {
+                tracing::debug!("history registration failed (will retry): {e:#}");
+                self.status = format!("History sync failed (retrying): {e:#}");
+            }
+        }
+    }
+
+    /// Fetch YouTube Music account history (`FEmusic_history`) in the background.
+    pub fn request_account_history(&mut self) {
+        if self.provider.account().is_none() {
+            self.status = "Sign in first (`tuitone login`) to sync YouTube Music history".into();
+            return;
+        }
+        if self.history_syncing {
+            return;
+        }
+        self.history_syncing = true;
+        self.status = "Syncing history from YouTube Music …".into();
+        let p = self.provider.clone();
+        let tx = self.history_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(p.account_history().await);
+        });
+    }
+
+    fn poll_account_history(&mut self) {
+        while let Ok(res) = self.history_rx.try_recv() {
+            self.history_syncing = false;
+            match res {
+                Ok(remote) => {
+                    if !remote.is_empty() {
+                        // Merge remote history (newest first) with local history,
+                        // keeping local-only tracks while avoiding duplicates.
+                        let mut merged: Vec<Track> = Vec::with_capacity(100);
+                        let mut seen = std::collections::HashSet::new();
+                        for t in remote.into_iter().chain(self.history.iter().cloned()) {
+                            if seen.insert(t.id.clone()) {
+                                merged.push(t);
+                                if merged.len() >= 100 {
+                                    break;
+                                }
+                            }
+                        }
+                        self.history = merged;
+                        self.history_sel =
+                            self.history_sel.min(self.history.len().saturating_sub(1));
+                        self.save_history();
+                    }
+                }
+                Err(e) => tracing::debug!("account history sync failed: {e:#}"),
+            }
         }
     }
 
@@ -1316,8 +1485,11 @@ impl App {
     }
 
     async fn play_selected_liked(&mut self) {
-        // Library screen reuses sel_track as the liked-list cursor.
-        if let Some(t) = self.liked.get(self.sel_track).cloned() {
+        let track = match self.library_pane {
+            LibraryPane::Favorites => self.liked.get(self.liked_sel).cloned(),
+            LibraryPane::History => self.history.get(self.history_sel).cloned(),
+        };
+        if let Some(t) = track {
             if !self.queue.iter().any(|x| x.id == t.id) {
                 self.queue.push(t.clone());
             }
@@ -1328,6 +1500,18 @@ impl App {
 
     /// Add the highlighted entry (any tab) to the queue.
     pub async fn add_selected_to_queue(&mut self) {
+        if self.screen == Screen::Library {
+            let track = match self.library_pane {
+                LibraryPane::Favorites => self.liked.get(self.liked_sel).cloned(),
+                LibraryPane::History => self.history.get(self.history_sel).cloned(),
+            };
+            if let Some(t) = track {
+                self.queue.push(t);
+                self.queue_sel = self.queue.len() - 1;
+                self.status = format!("Added to queue ({} tracks)", self.queue.len());
+            }
+            return;
+        }
         // Discover: `a` queues the highlighted For-you pick.
         if self.screen == Screen::Search && self.query.trim().is_empty() {
             if self.discover_pane == DiscoverPane::ForYou {
@@ -1418,22 +1602,47 @@ impl App {
             self.play_track(t).await;
             return;
         }
-        // Queue exhausted: Settings → Autoplay similar appends a few "For
-        // you" picks (personalized when signed in) and keeps going.
+        // Queue exhausted: Settings → Autoplay similar fetches YouTube Music
+        // "Up Next" radio tracks for the current/last track, falling back to
+        // "For you" picks only if no related tracks are available.
         if self.cfg.player.autoplay_similar {
-            let picks: Vec<Track> = self
-                .home
-                .iter()
-                .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
-                .take(10)
-                .cloned()
-                .collect();
+            let mut picks: Vec<Track> = Vec::new();
+            let seed = self.current.clone().or_else(|| self.queue.last().cloned());
+            if let Some(ref s) = seed {
+                self.status = format!("Finding tracks similar to {} …", s.title);
+                if let Ok(rel) = self.provider.related_tracks(s).await {
+                    picks = rel
+                        .into_iter()
+                        .filter(|t| t.id != s.id && !self.queue.iter().any(|q| q.id == t.id))
+                        .take(15)
+                        .collect();
+                }
+            }
+            let from_radio = !picks.is_empty();
+            if picks.is_empty() {
+                picks = self
+                    .home
+                    .iter()
+                    .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
+                    .take(10)
+                    .cloned()
+                    .collect();
+            }
             if !picks.is_empty() {
                 let n = picks.len();
                 self.queue.extend(picks);
                 self.queue_pos = Some(self.queue.len() - n);
+                self.queue_sel = self.queue.len() - n;
                 let t = self.queue[self.queue.len() - n].clone();
-                self.status = format!("Autoplay: {} more similar tracks", n);
+                self.status = if from_radio {
+                    format!(
+                        "Autoplay: {} similar tracks (via {})",
+                        n,
+                        seed.as_ref().map(|s| s.title.as_str()).unwrap_or("radio")
+                    )
+                } else {
+                    format!("Autoplay: {} For you picks", n)
+                };
                 self.play_track(t).await;
                 return;
             }
@@ -1504,6 +1713,19 @@ impl App {
         // global keys (q, numbers, /, ?).
         if self.screen == Screen::Settings {
             match k.code {
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.settings_focus = match self.settings_focus {
+                        SettingsFocus::Options => SettingsFocus::Modules,
+                        SettingsFocus::Modules => SettingsFocus::Options,
+                    };
+                    self.status = match self.settings_focus {
+                        SettingsFocus::Options => "Settings: options — ↑↓ move, Enter toggle".into(),
+                        SettingsFocus::Modules => {
+                            "Settings: modules — ↑↓ select, Enter enable/disable".into()
+                        }
+                    };
+                    return;
+                }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.move_sel(1);
                     return;
@@ -1513,15 +1735,27 @@ impl App {
                     return;
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => {
-                    self.activate_setting();
+                    if self.settings_focus == SettingsFocus::Modules {
+                        self.toggle_selected_module();
+                    } else {
+                        self.activate_setting();
+                    }
                     return;
                 }
                 KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => {
-                    self.adjust_setting(1);
+                    if self.settings_focus == SettingsFocus::Modules {
+                        self.set_selected_module(true);
+                    } else {
+                        self.adjust_setting(1);
+                    }
                     return;
                 }
                 KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => {
-                    self.adjust_setting(-1);
+                    if self.settings_focus == SettingsFocus::Modules {
+                        self.set_selected_module(false);
+                    } else {
+                        self.adjust_setting(-1);
+                    }
                     return;
                 }
                 KeyCode::Esc => {
@@ -1554,14 +1788,13 @@ impl App {
                 self.input_mode = true;
                 self.request_suggestions();
             }
-            KeyCode::Char('?') => self.screen = Screen::Help,
+            KeyCode::Char('?') | KeyCode::Char('6') => self.screen = Screen::Help,
             KeyCode::Char('1') => self.screen = Screen::NowPlaying,
             KeyCode::Char('2') => self.screen = Screen::Search,
             KeyCode::Char('3') => self.screen = Screen::Queue,
             KeyCode::Char('4') => self.screen = Screen::Library,
-            KeyCode::Char('5') => self.screen = Screen::Modules,
-            KeyCode::Char('6') => self.screen = Screen::Help,
-            KeyCode::Char('7') | KeyCode::Char(',') => self.screen = Screen::Settings,
+            KeyCode::Char('5') | KeyCode::Char(',') => self.screen = Screen::Settings,
+            KeyCode::Esc if self.screen == Screen::Help => self.screen = Screen::Search,
             KeyCode::Tab => {
                 if self.screen == Screen::Search && self.query.trim().is_empty() {
                     self.discover_pane = match self.discover_pane {
@@ -1571,6 +1804,11 @@ impl App {
                     self.status = match self.discover_pane {
                         DiscoverPane::ForYou => "Discover: For you — Enter plays, a queues".into(),
                         DiscoverPane::Recent => "Discover: recent searches — Enter searches".into(),
+                    };
+                } else if self.screen == Screen::Library {
+                    self.library_pane = match self.library_pane {
+                        LibraryPane::Favorites => LibraryPane::History,
+                        LibraryPane::History => LibraryPane::Favorites,
                     };
                 } else {
                     self.search_tab = match self.search_tab {
@@ -1586,6 +1824,11 @@ impl App {
                     self.discover_pane = match self.discover_pane {
                         DiscoverPane::ForYou => DiscoverPane::Recent,
                         DiscoverPane::Recent => DiscoverPane::ForYou,
+                    };
+                } else if self.screen == Screen::Library {
+                    self.library_pane = match self.library_pane {
+                        LibraryPane::Favorites => LibraryPane::History,
+                        LibraryPane::History => LibraryPane::Favorites,
                     };
                 } else {
                     self.search_tab = match self.search_tab {
@@ -1612,13 +1855,7 @@ impl App {
                     if let Some(t) = self.current.clone() {
                         let pos = self.resume_from;
                         self.play_track(t).await;
-                        if self.player.state == PlayState::Playing {
-                            self.resume_from = None;
-                            if let Some(p) = pos {
-                                let _ = self.player.seek(p).await;
-                                self.player.position_secs = p.max(0.0);
-                            }
-                        }
+                        self.resume_from = pos;
                     }
                 } else {
                     let _ = self.player.toggle().await;
@@ -1641,23 +1878,39 @@ impl App {
                 self.save_session();
                 self.send_presence();
             }
+            KeyCode::Char('r') if self.screen == Screen::Library => {
+                self.request_account_history();
+            }
             KeyCode::Char('l') => self.toggle_like_current(),
             KeyCode::Char('x') | KeyCode::Delete if self.screen == Screen::Queue => {
                 self.remove_queue_selected().await;
             }
+            KeyCode::Char('c') if self.screen == Screen::Queue => {
+                self.queue.clear();
+                self.queue_pos = None;
+                self.queue_sel = 0;
+                self.status = "Queue cleared".into();
+                self.save_session();
+            }
             KeyCode::Char('m') => {
-                self.use_modules = !self.use_modules;
-                self.status = if self.use_modules {
-                    "Modules: ENABLED".into()
+                if self.cfg.player.volume > 0 {
+                    self.mute_prev_volume = Some(self.cfg.player.volume);
+                    self.cfg.player.volume = 0;
+                    let _ = self.player.set_volume(0).await;
+                    self.status = "Muted (press m to unmute)".into();
                 } else {
-                    "Modules: DISABLED (YouTube Music only)".into()
-                };
+                    let prev = self.mute_prev_volume.take().unwrap_or(80).max(10);
+                    self.cfg.player.volume = prev;
+                    let _ = self.player.set_volume(prev).await;
+                    self.status = format!("Unmuted ({prev}%)");
+                }
                 self.config_dirty = true;
                 self.save_session();
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 let step = self.cfg.player.volume_step.max(1);
                 let v = self.cfg.player.volume.saturating_add(step).min(130);
+                self.mute_prev_volume = None;
                 self.cfg.player.volume = v;
                 let _ = self.player.set_volume(v).await;
                 self.config_dirty = true;
@@ -1666,6 +1919,7 @@ impl App {
             KeyCode::Char('-') => {
                 let step = self.cfg.player.volume_step.max(1);
                 let v = self.cfg.player.volume.saturating_sub(step);
+                self.mute_prev_volume = None;
                 self.cfg.player.volume = v;
                 let _ = self.player.set_volume(v).await;
                 self.config_dirty = true;
@@ -1683,6 +1937,8 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
+            KeyCode::Home | KeyCode::Char('g') => self.jump_edge(false),
+            KeyCode::End | KeyCode::Char('G') => self.jump_edge(true),
             KeyCode::Char('a') => {
                 // Add the highlighted entry (any tab) to the queue
                 self.add_selected_to_queue().await;
@@ -1692,6 +1948,35 @@ impl App {
         // Keep the details pane in sync with the highlight.
         if self.screen == Screen::Search {
             self.kick_preview();
+        }
+    }
+
+    fn jump_edge(&mut self, to_end: bool) {
+        let edge = |len: usize| if to_end { len.saturating_sub(1) } else { 0 };
+        match self.screen {
+            Screen::Queue => self.queue_sel = edge(self.queue.len()),
+            Screen::Settings => {
+                if self.settings_focus == SettingsFocus::Modules {
+                    self.module_sel = edge(self.modules.modules.len());
+                } else {
+                    self.settings_sel = edge(SETTINGS_ROWS);
+                }
+            }
+            Screen::Library => match self.library_pane {
+                LibraryPane::Favorites => self.liked_sel = edge(self.liked.len()),
+                LibraryPane::History => self.history_sel = edge(self.history.len()),
+            },
+            Screen::Search if self.query.trim().is_empty() => match self.discover_pane {
+                DiscoverPane::ForYou => self.home_sel = edge(self.home.len()),
+                DiscoverPane::Recent => self.discover_sel = edge(self.discover_recent().len()),
+            },
+            Screen::Search => match self.search_tab {
+                SearchTab::Tracks => self.sel_track = edge(self.results.tracks.len()),
+                SearchTab::Albums => self.sel_album = edge(self.results.albums.len()),
+                SearchTab::Artists => self.sel_artist = edge(self.results.artists.len()),
+                SearchTab::Playlists => self.sel_playlist = edge(self.results.playlists.len()),
+            },
+            _ => {}
         }
     }
 
@@ -1706,8 +1991,39 @@ impl App {
             return;
         }
         if self.screen == Screen::Settings {
+            if self.settings_focus == SettingsFocus::Modules {
+                let n = self.modules.modules.len();
+                if n == 0 {
+                    self.module_sel = 0;
+                } else {
+                    self.module_sel =
+                        ((self.module_sel as i32 + d).rem_euclid(n as i32)) as usize;
+                }
+                return;
+            }
             let n = SETTINGS_ROWS;
             self.settings_sel = ((self.settings_sel as i32 + d).rem_euclid(n as i32)) as usize;
+            return;
+        }
+        if self.screen == Screen::Library {
+            match self.library_pane {
+                LibraryPane::Favorites => {
+                    let n = self.liked.len();
+                    self.liked_sel = if n == 0 {
+                        0
+                    } else {
+                        ((self.liked_sel as i32 + d).rem_euclid(n as i32)) as usize
+                    };
+                }
+                LibraryPane::History => {
+                    let n = self.history.len();
+                    self.history_sel = if n == 0 {
+                        0
+                    } else {
+                        ((self.history_sel as i32 + d).rem_euclid(n as i32)) as usize
+                    };
+                }
+            }
             return;
         }
         // Empty search box → Discover (Tab switches Recent / For you).
@@ -1876,6 +2192,49 @@ impl App {
         }
     }
 
+    /// Enter/Space on the Settings → Modules pane: enable/disable one module.
+    fn toggle_selected_module(&mut self) {
+        let Some((_, _, enabled)) = self.selected_module_info() else {
+            self.status = "No modules installed".into();
+            return;
+        };
+        self.set_selected_module(!enabled);
+    }
+
+    fn set_selected_module(&mut self, enabled: bool) {
+        let Some((id, name, current)) = self.selected_module_info() else {
+            self.status = "No modules installed".into();
+            return;
+        };
+        if current == enabled {
+            self.status = format!(
+                "Module {name}: already {}",
+                if enabled { "enabled" } else { "disabled" }
+            );
+            return;
+        }
+        match self.modules.set_enabled(&id, enabled) {
+            Ok(()) => {
+                self.status = format!(
+                    "Module {name}: {} — applies to the next playback",
+                    if enabled { "ENABLED" } else { "DISABLED" }
+                );
+            }
+            Err(e) => {
+                self.status = format!("Module {name}: cannot update state — {e:#}");
+            }
+        }
+    }
+
+    fn selected_module_info(&self) -> Option<(String, String, bool)> {
+        let n = self.modules.modules.len();
+        if n == 0 {
+            return None;
+        }
+        let m = &self.modules.modules[self.module_sel.min(n - 1)];
+        Some((m.id().to_string(), m.name(), self.modules.is_enabled(m)))
+    }
+
     /// Enter/Space on the Settings screen: toggle bools, bump steppers.
     fn activate_setting(&mut self) {
         match self.settings_sel {
@@ -1896,7 +2255,7 @@ impl App {
                 self.status = format!(
                     "Autoplay similar when the queue ends: {}",
                     if self.cfg.player.autoplay_similar {
-                        "ON (uses For you picks)"
+                        "ON (YouTube Music Radio)"
                     } else {
                         "OFF"
                     }

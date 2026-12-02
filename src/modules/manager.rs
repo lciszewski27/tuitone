@@ -4,13 +4,19 @@ use super::package::{load_arch, InstalledModule};
 use super::runtime::{JsModule, SongContext};
 use crate::core::{Lyrics, StreamInfo, Track};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[allow(dead_code)]
 pub struct ModuleManager {
     dir: PathBuf,
     pub modules: Vec<InstalledModule>,
+    /// Broken `.arch` files encountered during `load_from_disk` (`(filename, error)`).
+    pub load_errors: Vec<(String, String)>,
+    /// Per-module enable/disable overrides, persisted as `<id>.disabled`.
+    /// `InstalledModule::enabled` stays the package default so the marker can
+    /// outlive reloads without rewriting the archive settings file.
+    disabled: std::sync::Mutex<HashSet<String>>,
     /// Optional catalog (registry) sha256 / URL
     pub catalog_url: Option<String>,
 }
@@ -21,6 +27,8 @@ impl ModuleManager {
         Self {
             dir,
             modules: Vec::new(),
+            load_errors: Vec::new(),
+            disabled: std::sync::Mutex::new(HashSet::new()),
             catalog_url: None,
         }
     }
@@ -28,6 +36,7 @@ impl ModuleManager {
     pub fn load_from_disk(&mut self) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         self.modules.clear();
+        self.load_errors.clear();
         let mut files: Vec<PathBuf> = std::fs::read_dir(&self.dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().map(|e| e == "arch").unwrap_or(false))
@@ -44,8 +53,31 @@ impl ModuleManager {
                     }
                     self.modules.push(m);
                 }
-                Err(e) => tracing::warn!("skipping broken module {}: {e:#}", f.display()),
+                Err(e) => {
+                    let name = f
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| f.display().to_string());
+                    let msg = format!("{e:#}");
+                    tracing::warn!("skipping broken module {name}: {msg}");
+                    self.load_errors.push((name, msg));
+                }
             }
+        }
+        // Per-module enable/disable markers live next to the `.arch` files.
+        let mut disabled = HashSet::new();
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(id) = name.strip_suffix(".disabled") {
+                    if !id.is_empty() {
+                        disabled.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(mut set) = self.disabled.lock() {
+            *set = disabled;
         }
         self.sort();
         Ok(())
@@ -61,6 +93,14 @@ impl ModuleManager {
 
     fn settings_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.settings.json"))
+    }
+
+    fn storage_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.storage.json"))
+    }
+
+    fn disabled_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.disabled"))
     }
 
     fn read_settings(&self, id: &str) -> Result<HashMap<String, serde_json::Value>> {
@@ -88,10 +128,41 @@ impl ModuleManager {
         Ok(())
     }
 
-    pub fn set_enabled(&mut self, id: &str, enabled: bool) {
-        if let Some(m) = self.modules.iter_mut().find(|m| m.id() == id) {
-            m.enabled = enabled;
+    /// Whether a module participates in resolution. Combines the package default
+/// with the per-module `<id>.disabled` marker.
+    pub fn is_enabled(&self, m: &InstalledModule) -> bool {
+        if !m.enabled {
+            return false;
         }
+        self.disabled
+            .lock()
+            .map(|set| !set.contains(m.id()))
+            .unwrap_or(true)
+    }
+
+    /// Enable/disable one module and persist the choice next to its `.arch`.
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        if !self.modules.iter().any(|m| m.id() == id) {
+            anyhow::bail!("module not found: {id}");
+        }
+        let path = self.disabled_path(id);
+        if enabled {
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("cannot remove {}", path.display()))?;
+            }
+        } else {
+            std::fs::write(&path, b"")
+                .with_context(|| format!("cannot create {}", path.display()))?;
+        }
+        if let Ok(mut set) = self.disabled.lock() {
+            if enabled {
+                set.remove(id);
+            } else {
+                set.insert(id.to_string());
+            }
+        }
+        Ok(())
     }
 
     pub fn install_file(&mut self, src: &std::path::Path) -> Result<String> {
@@ -100,14 +171,7 @@ impl ModuleManager {
         // Verify JS exports vs declared capabilities
         let js = JsModule::new(m.provider_js.clone(), m.settings_values.clone());
         let exports = js.exports()?;
-        for cap in &m.manifest.module.capabilities {
-            if !exports.contains(cap) {
-                anyhow::bail!(
-                    "provider.js does not export declared capability `{cap}` (exports: {})",
-                    exports.join(", ")
-                );
-            }
-        }
+        verify_capabilities(&m, &exports)?;
         let dst = self.dir.join(format!("{}.arch", m.manifest.module.id));
         std::fs::copy(src, &dst)?;
         let id = m.manifest.module.id.clone();
@@ -117,13 +181,10 @@ impl ModuleManager {
 
     pub fn install_bytes(&mut self, bytes: &[u8], filename_hint: &str) -> Result<String> {
         let m = super::package::load_arch_bytes(bytes, None)?;
+        m.manifest.validate()?;
         let js = JsModule::new(m.provider_js.clone(), m.settings_values.clone());
         let exports = js.exports()?;
-        for cap in &m.manifest.module.capabilities {
-            if !exports.contains(cap) {
-                anyhow::bail!("provider.js does not export `{cap}`");
-            }
-        }
+        verify_capabilities(&m, &exports)?;
         let safe = filename_hint
             .chars()
             .map(|c| {
@@ -143,7 +204,15 @@ impl ModuleManager {
 
     pub fn remove(&mut self, id: &str) -> Result<()> {
         self.modules.retain(|m| m.id() != id);
-        for p in [self.dir.join(format!("{id}.arch")), self.settings_path(id)] {
+        if let Ok(mut set) = self.disabled.lock() {
+            set.remove(id);
+        }
+        for p in [
+            self.dir.join(format!("{id}.arch")),
+            self.settings_path(id),
+            self.storage_path(id),
+            self.disabled_path(id),
+        ] {
             let _ = std::fs::remove_file(p);
         }
         // Also remove files installed via install_bytes
@@ -269,30 +338,52 @@ fn sanitize(msg: &str) -> String {
 }
 
 fn missing_settings(m: &InstalledModule) -> Vec<String> {
+    let eff = m.effective_settings();
     m.manifest
         .module
         .settings
         .iter()
         .filter(|(k, d)| {
             d.required
-                && matches!(
-                    m.settings_values.get(*k),
-                    None | Some(serde_json::Value::Null)
-                )
+                && match eff.get(*k) {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+                    _ => false,
+                }
         })
         .map(|(k, _)| k.clone())
         .collect()
 }
 
 fn has_audio_caps(m: &InstalledModule) -> bool {
-    m.manifest
-        .module
-        .capabilities
-        .contains(&"searchTracks".to_string())
-        && m.manifest
-            .module
-            .capabilities
-            .contains(&"getTrackStreamUrl".to_string())
+    let caps = &m.manifest.module.capabilities;
+    caps.contains(&"searchTracks".to_string())
+        && (caps.contains(&"getTrackStreamUrl".to_string())
+            || caps.contains(&"download".to_string()))
+}
+
+/// Check declared capabilities against the script's exports. ArchiveTune
+/// extension packages declare `getTrackStreamUrl` but export `download`; the
+/// runtime adapter supplies the former.
+pub fn verify_capabilities(m: &InstalledModule, exports: &[String]) -> Result<()> {
+    // Extensions may omit `runtime: extension`; detect the adapter shape from
+    // the exports as well so `getTrackStreamUrl` can be satisfied by `download`.
+    let extension = m.is_extension()
+        || (exports.iter().any(|e| e == "download")
+            && !exports.iter().any(|e| e == "getTrackStreamUrl"));
+    for cap in &m.manifest.module.capabilities {
+        let ok = exports.contains(cap)
+            || (extension
+                && cap == "getTrackStreamUrl"
+                && exports.iter().any(|e| e == "download"));
+        if !ok {
+            anyhow::bail!(
+                "provider.js does not export declared capability `{cap}` (exports: {})",
+                exports.join(", ")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Resolve one module (no enabled-filter). Returns stream + failure note
@@ -301,11 +392,12 @@ async fn resolve_one(
     m: &InstalledModule,
     song: &SongContext,
     query: &str,
+    storage_path: Option<PathBuf>,
 ) -> (Option<StreamInfo>, String) {
     if !has_audio_caps(m) {
         return (
             None,
-            "no audio capabilities (needs searchTracks + getTrackStreamUrl)".into(),
+            "no audio capabilities (needs searchTracks + getTrackStreamUrl/download)".into(),
         );
     }
     let missing = missing_settings(m);
@@ -315,7 +407,7 @@ async fn resolve_one(
             format!("missing required settings: {}", missing.join(", ")),
         );
     }
-    let js = JsModule::new(m.provider_js.clone(), m.settings_values.clone());
+    let js = JsModule::with_storage(m.provider_js.clone(), m.effective_settings(), storage_path);
     let quality = m.quality();
     let mid = m.id().to_string();
     let mid2 = mid.clone();
@@ -373,8 +465,9 @@ impl ModuleManager {
         let song = SongContext::from_track(track);
         let query = track.module_query();
         let mut attempts = Vec::new();
-        for m in self.modules.iter().filter(|m| m.enabled) {
-            let (opt, note) = resolve_one(m, &song, &query).await;
+        for m in self.modules.iter().filter(|m| self.is_enabled(m)) {
+            let sp = Some(self.storage_path(m.id()));
+            let (opt, note) = resolve_one(m, &song, &query, sp).await;
             let mid = m.id().to_string();
             match opt {
                 Some(info) => {
@@ -404,7 +497,8 @@ impl ModuleManager {
         let query = track.module_query();
         let mut out = Vec::new();
         for m in self.modules.iter() {
-            let (opt, mut note) = resolve_one(m, &song, &query).await;
+            let sp = Some(self.storage_path(m.id()));
+            let (opt, mut note) = resolve_one(m, &song, &query, sp).await;
             let url_preview = opt.as_ref().map(|info| {
                 let u = sanitize(&info.url);
                 if u.len() > 120 {
@@ -413,7 +507,7 @@ impl ModuleManager {
                     u
                 }
             });
-            if !m.enabled {
+            if !self.is_enabled(m) {
                 note = format!("(disabled) {note}");
             }
             out.push(ModuleAttempt {
@@ -428,7 +522,7 @@ impl ModuleManager {
 
     pub async fn lyrics_via_modules(&self, track: &Track) -> Option<Lyrics> {
         let song = SongContext::from_track(track);
-        for m in self.modules.iter().filter(|m| m.enabled) {
+        for m in self.modules.iter().filter(|m| self.is_enabled(m)) {
             if !m
                 .manifest
                 .module
@@ -437,7 +531,11 @@ impl ModuleManager {
             {
                 continue;
             }
-            let js = JsModule::new(m.provider_js.clone(), m.settings_values.clone());
+            let js = JsModule::with_storage(
+                m.provider_js.clone(),
+                m.effective_settings(),
+                Some(self.storage_path(m.id())),
+            );
             let song_c = song.clone();
             let r = tokio::task::spawn_blocking(move || js.lyrics(&song_c)).await;
             if let Ok(Ok(Some(v))) = r {
@@ -588,15 +686,183 @@ fn write_manifest_file(module_id: &str, manifest: &str, ext: &str) -> Result<std
     Ok(path)
 }
 
-fn parse_stream(v: &serde_json::Value, module_id: &str) -> Result<StreamInfo> {
-    let url = v
-        .get("url")
-        .or_else(|| v.get("streamUrl"))
-        .and_then(|u| u.as_str())
-        .context("stream has no url")?;
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        anyhow::bail!("stream url must be http(s)");
+fn inline_manifest_text(v: &serde_json::Value) -> Option<String> {
+    if let Some(s) = v
+        .get("inlineManifest")
+        .or_else(|| v.get("manifest"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(s.to_string());
     }
+    if let Some(b64) = v
+        .get("manifestBase64")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        use base64::Engine;
+        let norm = b64.trim().replace('-', "+").replace('_', "/");
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD
+            .decode(&norm)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&norm))
+        {
+            if let Ok(s) = String::from_utf8(bytes) {
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn absolutize_manifest_url(base: &str, value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let value = value.replace("&amp;", "&");
+    if value.starts_with("http://")
+        || value.starts_with("https://")
+        || value.starts_with("data:")
+        || value.starts_with("urn:")
+    {
+        return Some(value);
+    }
+    let base = url::Url::parse(base).ok()?;
+    base.join(&value).ok().map(|u| u.to_string())
+}
+
+/// Rewrite relative URLs in an inline HLS manifest so a local .m3u8 file
+/// remains playable (its own location is not the provider's base URL).
+fn absolutize_hls_manifest(base: &str, text: &str) -> String {
+    let uri_re = regex::Regex::new(r#"(?i)URI="([^"]+)""#).expect("valid regex");
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let rewritten = uri_re.replace_all(line, |caps: &regex::Captures| {
+                match absolutize_manifest_url(base, &caps[1]) {
+                    Some(url) => format!("URI=\"{url}\""),
+                    None => caps[0].to_string(),
+                }
+            });
+            out.push_str(&rewritten);
+        } else {
+            match absolutize_manifest_url(base, trimmed) {
+                Some(url) => out.push_str(&url),
+                None => out.push_str(trimmed),
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Best-effort DASH rewrite for manifests delivered inline by an API endpoint
+/// (where the original response URL is not itself a DASH document).
+fn absolutize_dash_manifest(base: &str, text: &str) -> String {
+    let attr_re = regex::Regex::new(
+        r#"(?i)(initialization|media|sourceURL|href)\s*=\s*"([^"]+)""#,
+    )
+    .expect("valid regex");
+    let out = attr_re.replace_all(text, |caps: &regex::Captures| {
+        match absolutize_manifest_url(base, &caps[2]) {
+            Some(url) => format!("{}=\"{url}\"", &caps[1]),
+            None => caps[0].to_string(),
+        }
+    });
+    let base_re =
+        regex::Regex::new(r"(?is)<BaseURL([^>]*)>([^<]+)</BaseURL>").expect("valid regex");
+    base_re
+        .replace_all(&out, |caps: &regex::Captures| {
+            match absolutize_manifest_url(base, caps[2].trim()) {
+                Some(url) => format!("<BaseURL{}>{}</BaseURL>", &caps[1], url),
+                None => caps[0].to_string(),
+            }
+        })
+        .to_string()
+}
+
+fn absolutize_manifest(base: &str, text: &str) -> String {
+    if base.is_empty() {
+        return text.to_string();
+    }
+    if text.trim_start().starts_with("#EXTM3U") {
+        absolutize_hls_manifest(base, text)
+    } else {
+        absolutize_dash_manifest(base, text)
+    }
+}
+
+fn mime_from_path(path: &str) -> Option<&'static str> {
+    let ext = path
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "flac" => Some("audio/flac"),
+        "m4a" | "mp4" | "alac" => Some("audio/mp4"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" | "opus" => Some("audio/ogg"),
+        "aac" => Some("audio/aac"),
+        "wav" => Some("audio/wav"),
+        "m3u8" => Some("application/x-mpegURL"),
+        "mpd" => Some("application/dash+xml"),
+        _ => None,
+    }
+}
+
+fn segments_to_m3u8(v: &serde_json::Value) -> Option<String> {
+    let arr = v.get("segments").and_then(|s| s.as_array())?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n");
+    if let Some(init) = v
+        .get("initSegment")
+        .or_else(|| v.get("initialization"))
+        .and_then(|x| {
+            x.as_str()
+                .or_else(|| x.get("url").and_then(|u| u.as_str()))
+        })
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        out.push_str(&format!("#EXT-X-MAP:URI=\"{init}\"\n"));
+    }
+    let mut count = 0usize;
+    for seg in arr {
+        let u = seg
+            .as_str()
+            .or_else(|| seg.get("url").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .trim();
+        if u.starts_with("http://") || u.starts_with("https://") {
+            let dur = seg
+                .get("duration")
+                .and_then(|d| d.as_f64())
+                .unwrap_or(0.0)
+                .max(0.0);
+            out.push_str(&format!("#EXTINF:{dur:.3},\n{u}\n"));
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    Some(out)
+}
+
+fn parse_stream(v: &serde_json::Value, module_id: &str) -> Result<StreamInfo> {
     let headers = v
         .get("headers")
         .or_else(|| v.get("streamHeaders"))
@@ -608,96 +874,125 @@ fn parse_stream(v: &serde_json::Value, module_id: &str) -> Result<StreamInfo> {
                 .collect()
         })
         .unwrap_or_default();
+    let path = v.get("path").and_then(|x| x.as_str());
     let mime = v
         .get("mimeType")
         .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| path.and_then(mime_from_path).map(|s| s.to_string()));
     let mime_lc = mime.as_deref().unwrap_or("").to_lowercase();
     let stream_type = v
         .get("streamType")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_lowercase();
-    let is_manifest = mime_lc.contains("dash")
-        || mime_lc.contains("mpd")
-        || mime_lc.contains("mpegurl")
-        || mime_lc.contains("m3u")
-        || stream_type.contains("dash")
-        || stream_type.contains("hls");
-    // ArchiveTune-style inline manifests: some providers (e.g. TIDAL DASH)
-    // return the manifest XML inline while `url` points at the JSON API
-    // endpoint — unplayable as-is. Materialize it as a local .mpd/.m3u8
-    // file so mpv gets a real manifest (segment URLs carry their own tokens).
-    if is_manifest {
-        if let Some(manifest) = v
-            .get("inlineManifest")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            let ext = if mime_lc.contains("mpegurl")
-                || mime_lc.contains("m3u")
-                || stream_type.contains("hls")
-            {
-                "m3u8"
-            } else {
-                "mpd"
-            };
-            let kind = if ext == "m3u8" { "hls" } else { "dash" };
-            match write_manifest_file(module_id, manifest, ext) {
-                Ok(path) => {
-                    return Ok(StreamInfo {
-                        url: format!("file://{}", path.display()),
-                        mime_type: Some(if ext == "m3u8" {
-                            "application/x-mpegURL".into()
-                        } else {
-                            "application/dash+xml".into()
-                        }),
-                        codecs: v
-                            .get("codecs")
-                            .or_else(|| v.get("codec"))
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.into()),
-                        bitrate: v.get("bitrate").and_then(|x| x.as_u64()).map(|x| x as u32),
-                        sample_rate: v.get("sampleRate").and_then(|x| x.as_u64()).map(|x| {
-                            let x = x as u32;
-                            if x < 1000 {
-                                x * 1000
-                            } else {
-                                x
-                            }
-                        }),
-                        headers: Default::default(),
-                        expires_at_ms: None,
-                        resolved_by: format!("module:{module_id}"),
-                        format_hint: Some(kind.into()),
-                        playback_tracking: None,
-                    });
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "module {module_id}: cannot cache inline manifest ({e:#}), trying url"
-                    );
-                }
+    let codecs = v
+        .get("codecs")
+        .or_else(|| v.get("codec"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.into());
+    let bitrate = v.get("bitrate").and_then(|x| x.as_u64()).map(|x| x as u32);
+    let sample_rate = v.get("sampleRate").and_then(|x| x.as_u64()).map(|x| {
+        let x = x as u32;
+        if x < 1000 {
+            x * 1000
+        } else {
+            x
+        }
+    });
+
+    // 1) Segmented streams (`downloadSegments@1`): materialize as local .m3u8.
+    if let Some(m3u8) = segments_to_m3u8(v) {
+        if let Ok(path) = write_manifest_file(module_id, &m3u8, "m3u8") {
+            return Ok(StreamInfo {
+                url: format!("file://{}", path.display()),
+                mime_type: Some("application/x-mpegURL".into()),
+                codecs,
+                bitrate,
+                sample_rate,
+                headers,
+                expires_at_ms: None,
+                resolved_by: format!("module:{module_id}"),
+                format_hint: Some("hls".into()),
+                playback_tracking: None,
+            });
+        }
+    }
+
+    // 2) Inline DASH/HLS manifests (`inlineManifest` / `manifest` / `manifestBase64`).
+    if let Some(manifest) = inline_manifest_text(v) {
+        let is_hls = mime_lc.contains("mpegurl")
+            || mime_lc.contains("m3u")
+            || stream_type.contains("hls")
+            || manifest.trim_start().starts_with("#EXTM3U");
+        let ext = if is_hls { "m3u8" } else { "mpd" };
+        let kind = if is_hls { "hls" } else { "dash" };
+        let direct_url = v
+            .get("url")
+            .or_else(|| v.get("streamUrl"))
+            .and_then(|u| u.as_str());
+        // When the host captured a real manifest URL (not a JSON API endpoint),
+        // let mpv fetch it directly so relative URLs and redirects resolve
+        // exactly as the provider intended.
+        if let Some(url) = direct_url.filter(|u| {
+            let clean = u.split('?').next().unwrap_or(u).to_lowercase();
+            clean.ends_with(".mpd") || clean.ends_with(".m3u8")
+        }) {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                return Ok(StreamInfo {
+                    url: url.to_string(),
+                    mime_type: Some(if is_hls {
+                        "application/x-mpegURL".into()
+                    } else {
+                        "application/dash+xml".into()
+                    }),
+                    codecs,
+                    bitrate,
+                    sample_rate,
+                    headers,
+                    expires_at_ms: None,
+                    resolved_by: format!("module:{module_id}"),
+                    format_hint: Some(kind.into()),
+                    playback_tracking: None,
+                });
             }
         }
+        let base = direct_url.unwrap_or("");
+        let manifest = absolutize_manifest(base, &manifest);
+        if let Ok(path) = write_manifest_file(module_id, &manifest, ext) {
+            return Ok(StreamInfo {
+                url: format!("file://{}", path.display()),
+                mime_type: Some(if is_hls {
+                    "application/x-mpegURL".into()
+                } else {
+                    "application/dash+xml".into()
+                }),
+                codecs,
+                bitrate,
+                sample_rate,
+                headers,
+                expires_at_ms: None,
+                resolved_by: format!("module:{module_id}"),
+                format_hint: Some(kind.into()),
+                playback_tracking: None,
+            });
+        }
+    }
+
+    let url = v
+        .get("url")
+        .or_else(|| v.get("streamUrl"))
+        .and_then(|u| u.as_str())
+        .context("stream has no url")?;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        anyhow::bail!("stream url must be http(s)");
     }
     Ok(StreamInfo {
         url: url.to_string(),
         mime_type: mime.clone(),
-        codecs: v
-            .get("codecs")
-            .or_else(|| v.get("codec"))
-            .and_then(|x| x.as_str())
-            .map(|s| s.into()),
-        bitrate: v.get("bitrate").and_then(|x| x.as_u64()).map(|x| x as u32),
-        sample_rate: v.get("sampleRate").and_then(|x| x.as_u64()).map(|x| {
-            let x = x as u32;
-            if x < 1000 {
-                x * 1000
-            } else {
-                x
-            }
-        }),
+        codecs,
+        bitrate,
+        sample_rate,
         headers,
         expires_at_ms: v
             .get("expiresAtMs")
@@ -759,4 +1054,75 @@ fn parse_lyrics(v: &serde_json::Value) -> Option<Lyrics> {
             .and_then(|u| u.as_str())
             .map(|s| s.into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_module_disable_persists_across_reloads() {
+        let dir = std::env::temp_dir().join(format!("tuitone_modules_enable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch = dir.join("example.arch");
+        super::super::package::pack_dir(std::path::Path::new("modules/example"), &arch).unwrap();
+        let mut mm = ModuleManager::new(dir.clone());
+        mm.load_from_disk().unwrap();
+        let id = mm.modules[0].id().to_string();
+        assert!(mm.is_enabled(&mm.modules[0]));
+        mm.set_enabled(&id, false).unwrap();
+        assert!(!mm.is_enabled(&mm.modules[0]));
+        let mut reloaded = ModuleManager::new(dir.clone());
+        reloaded.load_from_disk().unwrap();
+        assert!(!reloaded.is_enabled(&reloaded.modules[0]));
+        reloaded.set_enabled(&id, true).unwrap();
+        let mut again = ModuleManager::new(dir.clone());
+        again.load_from_disk().unwrap();
+        assert!(again.is_enabled(&again.modules[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hls_manifest_urls_are_absolutized() {
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key.bin\"\n#EXTINF:4,\nseg-1.aac\n";
+        let out = absolutize_manifest("https://cdn.example.com/music/list.m3u8?sig=1", text);
+        assert!(out.contains("URI=\"https://cdn.example.com/music/keys/key.bin\""));
+        assert!(out.contains("https://cdn.example.com/music/seg-1.aac"));
+    }
+
+    #[test]
+    fn dash_manifest_templates_are_absolutized() {
+        let text = "<MPD><BaseURL>audio/</BaseURL><Period><SegmentTemplate initialization=\"init.mp4\" media=\"seg-$Number$.m4s\"/></Period></MPD>";
+        let out = absolutize_manifest("https://cdn.example.com/music/manifest.mpd", text);
+        assert!(out.contains("initialization=\"https://cdn.example.com/music/init.mp4\""));
+        assert!(out.contains("media=\"https://cdn.example.com/music/seg-$Number$.m4s\""));
+    }
+
+    #[test]
+    fn inline_manifest_stream_keeps_headers() {
+        let v = serde_json::json!({
+            "url": "https://api.example.com/stream",
+            "inlineManifest": "#EXTM3U\n#EXTINF:4,\nhttps://cdn.example.com/seg.aac\n",
+            "mimeType": "application/x-mpegURL",
+            "headers": {"Authorization": "Bearer token"}
+        });
+        let info = parse_stream(&v, "test.module").unwrap();
+        assert!(info.url.starts_with("file://"));
+        assert_eq!(info.headers.get("Authorization").unwrap(), "Bearer token");
+        assert_eq!(info.format_hint.as_deref(), Some("hls"));
+    }
+
+    #[test]
+    fn direct_manifest_url_is_preferred_over_local_copy() {
+        let v = serde_json::json!({
+            "url": "https://cdn.example.com/list.m3u8?token=x",
+            "inlineManifest": "#EXTM3U\n#EXTINF:4,\nseg.aac\n",
+            "mimeType": "application/x-mpegURL",
+            "headers": {"Authorization": "Bearer token"}
+        });
+        let info = parse_stream(&v, "test.module").unwrap();
+        assert_eq!(info.url, "https://cdn.example.com/list.m3u8?token=x");
+        assert_eq!(info.headers.get("Authorization").unwrap(), "Bearer token");
+    }
 }

@@ -259,13 +259,24 @@ pub struct SpectrumConfig {
     /// a second time, in the background.
     #[serde(default = "d_spectrum_enabled")]
     pub enabled: bool,
+    /// Decoder used for HLS/DASH manifests (and as a fallback when the native
+    /// decoder cannot read a progressive container). `ffmpeg` is optional;
+    /// without it, manifests show the animated fallback bars.
+    #[serde(default = "d_ffmpeg_bin")]
+    pub ffmpeg_binary: String,
 }
 fn d_spectrum_enabled() -> bool {
     true
 }
+fn d_ffmpeg_bin() -> String {
+    "ffmpeg".into()
+}
 impl Default for SpectrumConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            ffmpeg_binary: d_ffmpeg_bin(),
+        }
     }
 }
 

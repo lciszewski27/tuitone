@@ -65,3 +65,5 @@ client_id = ""
 # Disable on metered connections — analysis re-downloads the audio.
 [spectrum]
 enabled = true
+# Optional decoder for HLS/DASH module streams (and native-decoder fallback).
+ffmpeg_binary = "ffmpeg"
