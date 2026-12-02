@@ -270,13 +270,13 @@ fn append_mono(decoded: &symphonia::core::audio::GenericAudioBufferRef, mono: &m
     {
         let nch = buf.spec().channels().count().max(1);
         let nfr = buf.frames();
-        for i in 0..nfr {
-            let mut acc = 0.0f32;
-            for ch in 0..nch {
-                acc += f32::from_sample(buf[ch][i]);
+        let mut mix = vec![0.0f32; nfr];
+        for ch in 0..nch {
+            for (i, sample) in buf[ch].iter().take(nfr).enumerate() {
+                mix[i] += f32::from_sample(*sample);
             }
-            mono.push(acc / nch as f32);
         }
+        mono.extend(mix.into_iter().map(|acc| acc / nch as f32));
     }
 
     match decoded {

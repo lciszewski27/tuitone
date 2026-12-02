@@ -228,6 +228,12 @@ pub trait MusicProvider: Send + Sync {
     fn account(&self) -> Option<AccountInfo> {
         None
     }
+    /// Resolve a YouTube Music `playbackTracking` URL for a track that was
+    /// streamed from another provider (e.g. an `.arch` module), so the listen
+    /// still lands in the YouTube Music history. Default: unavailable.
+    async fn playback_tracking_for(&self, _track: &Track) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     /// Register a listen in the account's history (pass the stream's
     /// `playback_tracking` URL). Default: no-op.
     async fn register_playback(&self, _track: &Track, _tracking_url: &str) -> anyhow::Result<()> {

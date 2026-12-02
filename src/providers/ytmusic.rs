@@ -540,9 +540,22 @@ impl YtMusic {
     /// ArchiveTune-core-style resolution: ANDROID_MUSIC, then WEB_REMIX, then yt-dlp.
     async fn player_stream(&self, video_id: &str) -> Result<StreamInfo> {
         let mut last_err = String::new();
-        for client in [ANDROID_MUSIC, WEB_REMIX] {
+        // Signed in: WEB_REMIX first, because it returns playbackTracking
+        // (history sync). Anonymous: ANDROID_MUSIC is the most reliable for
+        // direct audio URLs.
+        let clients: [InnertubeClient; 2] = if self.is_logged_in() {
+            [WEB_REMIX, ANDROID_MUSIC]
+        } else {
+            [ANDROID_MUSIC, WEB_REMIX]
+        };
+        for client in clients {
             match self.player_stream_with(video_id, client).await {
-                Ok(info) => return Ok(info),
+                Ok(mut info) => {
+                    if info.playback_tracking.is_none() && self.is_logged_in() {
+                        info.playback_tracking = self.fetch_playback_tracking(video_id).await;
+                    }
+                    return Ok(info);
+                }
                 Err(e) => {
                     last_err = format!("{e:#}");
                     tracing::debug!("InnerTube {} failed for {video_id}: {e:#}", client.name);
@@ -550,9 +563,58 @@ impl YtMusic {
             }
         }
         // Cipher-only / throttled / PO-token-gated → yt-dlp (our NewPipe equivalent).
-        self.ytdlp_stream(video_id).await.with_context(|| {
+        let mut info = self.ytdlp_stream(video_id).await.with_context(|| {
             format!("all InnerTube clients failed ({last_err}); yt-dlp fallback also failed")
-        })
+        })?;
+        if info.playback_tracking.is_none() && self.is_logged_in() {
+            info.playback_tracking = self.fetch_playback_tracking(video_id).await;
+        }
+        Ok(info)
+    }
+
+    /// Look the track up on YouTube Music and return its telemetry URL.
+    /// Used when the stream came from a module/other provider but the listen
+    /// should still be recorded in the signed-in YouTube Music history.
+    pub async fn playback_tracking_for(&self, track: &Track) -> Result<Option<String>> {
+        if !self.is_logged_in() {
+            return Ok(None);
+        }
+        let query = track.module_query();
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+        let found = self.search_filtered(&query, Some(FILTER_SONG)).await?;
+        let Some(best) = pick_best_track(&found.tracks, track) else {
+            return Ok(None);
+        };
+        Ok(self.fetch_playback_tracking(&best.id).await)
+    }
+
+    /// Authenticated WEB_REMIX player request used only to grab the
+    /// `playbackTracking.videostatsPlaybackUrl` for history sync. This is
+    /// needed when the actual stream came from ANDROID_MUSIC or yt-dlp.
+    async fn fetch_playback_tracking(&self, video_id: &str) -> Option<String> {
+        if !self.is_logged_in() {
+            return None;
+        }
+        let body = json!({
+            "context": self.context(WEB_REMIX),
+            "videoId": video_id,
+            "racyCheckOk": true,
+            "contentCheckOk": true,
+        });
+        let r: Value = self
+            .http
+            .post(PLAYER_URL)
+            .headers(self.headers_for(WEB_REMIX))
+            .json(&body)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        playback_tracking_from(&r)
     }
 
     async fn player_stream_with(
@@ -627,10 +689,7 @@ impl YtMusic {
                 .or_else(|| sd["expiresInSeconds"].as_i64())
                 .unwrap_or(300);
             let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_secs.max(60) * 1000;
-            let playback_tracking = r["playbackTracking"]["videostatsPlaybackUrl"]["baseUrl"]
-                .as_str()
-                .or_else(|| r["playbackTracking"]["videostatsPlaybackUrl"]["url"].as_str())
-                .map(str::to_string);
+            let playback_tracking = playback_tracking_from(&r);
             return Ok(StreamInfo {
                 url,
                 mime_type: b["mimeType"].as_str().map(|s| s.to_string()),
@@ -849,6 +908,9 @@ impl MusicProvider for YtMusic {
             visitor_data: self.visitor_data.clone(),
         })
     }
+    async fn playback_tracking_for(&self, track: &Track) -> Result<Option<String>> {
+        YtMusic::playback_tracking_for(self, track).await
+    }
     async fn register_playback(&self, _track: &Track, tracking_url: &str) -> Result<()> {
         self.fetch_register_playback(tracking_url).await
     }
@@ -915,6 +977,74 @@ fn parse_account_info(v: &Value) -> Option<AccountInfo> {
             .unwrap_or_default()
             .to_string(),
     })
+}
+
+/// Loose normalized form for title/artist matching.
+fn norm_loose(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Pick the YouTube Music search result that best matches a track played
+/// through another provider. Rejects weak matches so we never report the
+/// wrong listen to the account history.
+fn pick_best_track<'a>(candidates: &'a [Track], want: &Track) -> Option<&'a Track> {
+    let want_title = norm_loose(&want.title);
+    if want_title.is_empty() {
+        return None;
+    }
+    let want_artist = want
+        .artists
+        .first()
+        .map(|a| norm_loose(a))
+        .unwrap_or_default();
+    let mut best: Option<(&Track, i32)> = None;
+    for c in candidates {
+        let title = norm_loose(&c.title);
+        if title.is_empty() {
+            continue;
+        }
+        let mut score = 0i32;
+        if title == want_title {
+            score += 100;
+        } else if title.contains(&want_title) || want_title.contains(&title) {
+            score += 55;
+        }
+        if !want_artist.is_empty() {
+            let artist = c.artists.first().map(|a| norm_loose(a)).unwrap_or_default();
+            if artist == want_artist {
+                score += 60;
+            } else if !artist.is_empty()
+                && (artist.contains(&want_artist) || want_artist.contains(&artist))
+            {
+                score += 30;
+            }
+        }
+        if let (Some(w), Some(got)) = (want.duration_secs, c.duration_secs) {
+            let diff = w.abs_diff(got);
+            if diff <= 3 {
+                score += 25;
+            } else if diff <= 10 {
+                score += 10;
+            }
+        }
+        if score >= 55 && best.map(|(_, b)| score > b).unwrap_or(true) {
+            best = Some((c, score));
+        }
+    }
+    best.map(|(t, _)| t)
+}
+
+/// `playbackTracking.videostatsPlaybackUrl` (baseUrl or url) from a player
+/// response — the endpoint YouTube Music uses to record a listen.
+fn playback_tracking_from(v: &Value) -> Option<String> {
+    v["playbackTracking"]["videostatsPlaybackUrl"]["baseUrl"]
+        .as_str()
+        .or_else(|| v["playbackTracking"]["videostatsPlaybackUrl"]["url"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// First pagination token in a response (`continuationCommand.token`, plus
@@ -1446,6 +1576,67 @@ mod tests {
         assert_eq!(page_id_from_data_sync_id("page||"), None);
         assert_eq!(page_id_from_data_sync_id("plain-session"), None);
         assert_eq!(page_id_from_data_sync_id("  "), None);
+    }
+
+    #[test]
+    fn best_track_match_prefers_title_artist_duration() {
+        let want = Track {
+            id: "tidal:123".into(),
+            title: "Nothing Else Matters".into(),
+            artists: vec!["Metallica".into()],
+            duration_secs: Some(388),
+            ..Default::default()
+        };
+        let candidates = vec![
+            Track {
+                id: "wrong1".into(),
+                title: "Nothing Else Matters (Karaoke)".into(),
+                artists: vec!["Some Band".into()],
+                duration_secs: Some(390),
+                ..Default::default()
+            },
+            Track {
+                id: "good".into(),
+                title: "Nothing Else Matters".into(),
+                artists: vec!["Metallica".into()],
+                duration_secs: Some(387),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            pick_best_track(&candidates, &want).map(|t| t.id.as_str()),
+            Some("good")
+        );
+
+        // Too different: no match instead of reporting a wrong listen.
+        let unrelated = vec![Track {
+            id: "nope".into(),
+            title: "Completely Different Song".into(),
+            artists: vec!["Other".into()],
+            ..Default::default()
+        }];
+        assert!(pick_best_track(&unrelated, &want).is_none());
+    }
+
+    #[test]
+    fn playback_tracking_url_is_read_from_player_response() {
+        let base = json!({
+            "playbackTracking": {
+                "videostatsPlaybackUrl": { "baseUrl": "https://s.youtube.com/api/stats/playback?ns=yt&ver=2" }
+            }
+        });
+        assert_eq!(
+            playback_tracking_from(&base).as_deref(),
+            Some("https://s.youtube.com/api/stats/playback?ns=yt&ver=2")
+        );
+        let url = json!({
+            "playbackTracking": { "videostatsPlaybackUrl": { "url": "https://example/track" } }
+        });
+        assert_eq!(
+            playback_tracking_from(&url).as_deref(),
+            Some("https://example/track")
+        );
+        assert_eq!(playback_tracking_from(&json!({})), None);
     }
 
     #[test]

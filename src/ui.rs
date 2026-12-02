@@ -37,6 +37,22 @@ fn card(title: impl Into<String>) -> Block<'static> {
         .title_style(Style::default().fg(ACCENT))
 }
 
+/// Like [`card`], but the focused pane's border/title glows.
+fn card_state(title: impl Into<String>, focused: bool) -> Block<'static> {
+    let color = if focused { ACCENT } else { SURFACE };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color))
+        .title(Span::styled(
+            format!(" {} ", title.into()),
+            Style::default()
+                .fg(if focused { ACCENT } else { DIM })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_style(Style::default().fg(if focused { ACCENT } else { DIM }))
+}
+
 fn dim_span(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::default().fg(DIM))
 }
@@ -412,44 +428,52 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(area);
 
-    let mut recent: Vec<ListItem> = app
-        .search_history
+    // Tab switches the focused pane; ↑/↓ moves the cursor inside it.
+    let recent_focus = app.discover_pane == crate::app::DiscoverPane::Recent;
+    let foryou_focus = !recent_focus;
+    let recent_items = app.discover_recent();
+    let recent_visible = cols[0].height.saturating_sub(2) as usize;
+    let recent_start = scroll_start(recent_items.len(), app.discover_sel, recent_visible);
+    let recent: Vec<ListItem> = recent_items
         .iter()
-        .take(12)
-        .map(|q| {
+        .enumerate()
+        .skip(recent_start)
+        .take(recent_visible.max(1))
+        .map(|(i, q)| {
+            let on = recent_focus && i == app.discover_sel;
+            let style = if on {
+                Style::default().bg(SEL_BG).fg(Color::White)
+            } else {
+                Style::default().fg(TEXT)
+            };
             ListItem::new(Line::from(vec![
-                Span::styled("  ⌕  ", Style::default().fg(ACCENT2)),
-                Span::styled(q.clone(), Style::default().fg(TEXT)),
+                Span::styled(
+                    if on { " ▶  " } else { " ⌕  " },
+                    Style::default().fg(if on { ACCENT } else { ACCENT2 }),
+                ),
+                Span::styled(q.clone(), style.add_modifier(Modifier::BOLD)),
             ]))
+            .style(style)
         })
         .collect();
     let recent_title = if app.search_history.is_empty() {
-        recent.push(ListItem::new(Line::from(dim_span(
-            "Nothing yet — type above and press Enter.",
-        ))));
-        recent.push(ListItem::new(Line::from("")));
-        recent.push(ListItem::new(Line::from(Span::styled(
-            "Try one of these:",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ))));
-        for q in [
-            "lofi hip hop",
-            "daft punk",
-            "queen",
-            "miles davis",
-            "synthwave",
-            "film scores",
-        ] {
-            recent.push(ListItem::new(Line::from(vec![
-                Span::styled("  ♪  ", Style::default().fg(GOOD)),
-                Span::styled(q.to_string(), Style::default().fg(TEXT)),
-            ])));
-        }
-        "Recent searches · popular starts".to_string()
+        format!(
+            "Recent searches · popular starts ({}) · Tab switches pane",
+            recent_items.len()
+        )
     } else {
-        format!("Recent searches ({})", app.search_history.len())
+        format!(
+            "Recent searches ({}) · ↑↓ select · Enter search",
+            recent_items.len()
+        )
     };
-    f.render_widget(List::new(recent).block(card(recent_title)), cols[0]);
+    f.render_widget(
+        List::new(recent).block(card_state(
+            format!("{} {recent_title}", if recent_focus { "▸" } else { " " }),
+            recent_focus,
+        )),
+        cols[0],
+    );
 
     let logged_in =
         !app.cfg.ytmusic.cookie.trim().is_empty() || !app.cfg.ytmusic.auth_token.trim().is_empty();
@@ -477,7 +501,7 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             0
         };
         for (i, t) in app.home.iter().enumerate().skip(start).take(visible.max(1)) {
-            let on = i == app.home_sel;
+            let on = foryou_focus && i == app.home_sel;
             let style = if on {
                 Style::default().bg(SEL_BG).fg(Color::White)
             } else {
@@ -505,7 +529,13 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
         "For you · trending on YouTube Music"
     };
     f.render_widget(
-        List::new(picks).block(card(format!("{picks_title} · ↑↓ Enter"))),
+        List::new(picks).block(card_state(
+            format!(
+                "{} {picks_title} · ↑↓ select · Enter play · a queue",
+                if foryou_focus { "▸" } else { " " }
+            ),
+            foryou_focus,
+        )),
         right[0],
     );
 
@@ -675,13 +705,20 @@ fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect)
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(area);
+    let visible = parts[0].height.saturating_sub(2) as usize;
+    let start = scroll_start(app.queue.len(), app.queue_sel, visible);
     let items: Vec<ListItem> = app
         .queue
         .iter()
         .enumerate()
+        .skip(start)
+        .take(visible.max(1))
         .map(|(i, t)| {
             let is_cur = Some(i) == app.queue_pos;
-            let style = if is_cur {
+            let selected = i == app.queue_sel;
+            let style = if selected {
+                Style::default().bg(SEL_BG).fg(Color::White)
+            } else if is_cur {
                 Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(TEXT)
@@ -691,9 +728,10 @@ fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect)
                     format!("{} {:>2}  ", if is_cur { "▶" } else { " " }, i + 1),
                     Style::default().fg(if is_cur { GOOD } else { DIM }),
                 ),
-                Span::styled(t.title.clone(), style),
+                Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                 dim_span(format!("  — {}", t.artist_line())),
             ]))
+            .style(style)
         })
         .collect();
     f.render_widget(
@@ -704,7 +742,10 @@ fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect)
         } else {
             items
         })
-        .block(card("Queue  ·  n next · p previous")),
+        .block(card(format!(
+            "Queue ({})  ·  ↑↓ select · Enter play · x remove · n/p next/prev",
+            app.queue.len()
+        ))),
         parts[0],
     );
     let lyr = app
@@ -979,6 +1020,7 @@ fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::layout::Rect)
         Line::from(""),
         help_row("+/-", "volume up / down"),
         help_row("a", "add highlighted track to queue"),
+        help_row("x", "Queue: remove the selected track"),
         help_row("l", "like current track (favorites)"),
         help_row("m", "toggle QuickJS modules on/off"),
         help_row(
@@ -1267,20 +1309,23 @@ fn draw_synced_lyrics(
         return;
     }
     let view_h = inner.height as usize;
+    let max_w = inner.width as usize;
+
     if !app.lyrics_lines.is_empty() {
-        let cur = crate::lyrics::current_line(&app.lyrics_lines, pos_secs);
-        // Keep the active line around the vertical middle without also
-        // rendering `start` skipped lines on top of it (that used to push the
-        // last lines and the credit out of the card).
-        let start = cur.unwrap_or(0).saturating_sub(view_h / 2);
-        let pad = (view_h / 2).saturating_sub(start);
-        let take = view_h.saturating_sub(pad);
+        let cur = crate::lyrics::current_line(&app.lyrics_lines, pos_secs).unwrap_or(0);
+        // The active line is pinned to the vertical middle: lines before it
+        // scroll up, lines after scroll in from the bottom. When the song
+        // starts, blank padding keeps it centred instead of stuck at the top.
+        let (start, pad) = lyric_window(app.lyrics_lines.len(), cur, view_h);
         let mut rows: Vec<Line> = Vec::new();
         for _ in 0..pad {
             rows.push(Line::from(""));
         }
-        for (i, l) in app.lyrics_lines.iter().enumerate().skip(start).take(take) {
-            let is_cur = Some(i) == cur;
+        for (i, l) in app.lyrics_lines.iter().enumerate().skip(start) {
+            if rows.len() >= view_h {
+                break;
+            }
+            let is_cur = i == cur;
             if is_cur && !l.words.is_empty() {
                 let cw = crate::lyrics::current_word(l, pos_secs);
                 let mut spans = vec![Span::styled(
@@ -1306,11 +1351,11 @@ fn draw_synced_lyrics(
                     ));
                     spans.push(Span::raw(" "));
                 }
-                rows.push(Line::from(spans));
+                rows.push(Line::from(truncate_spans(spans, max_w)));
                 if let Some(b) = l.backing.as_ref() {
-                    if !b.is_empty() {
+                    if !b.is_empty() && rows.len() < view_h {
                         rows.push(Line::from(vec![Span::styled(
-                            format!("  \u{266A} {b}"),
+                            truncate_text(&format!("  \u{266A} {b}"), max_w),
                             Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
                         )]));
                     }
@@ -1322,21 +1367,21 @@ fn draw_synced_lyrics(
                         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        l.text.clone(),
+                        truncate_text(&l.text, max_w.saturating_sub(2)),
                         Style::default()
                             .fg(Color::Black)
                             .bg(ACCENT)
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]));
-            } else if cur.map(|c| i < c).unwrap_or(false) {
+            } else if cur > i {
                 rows.push(Line::from(vec![Span::styled(
-                    format!("  {}", l.text),
+                    truncate_text(&format!("  {}", l.text), max_w),
                     Style::default().fg(DIM),
                 )]));
             } else {
                 rows.push(Line::from(vec![Span::styled(
-                    format!("  {}", l.text),
+                    truncate_text(&format!("  {}", l.text), max_w),
                     Style::default().fg(TEXT),
                 )]));
             }
@@ -1352,9 +1397,11 @@ fn draw_synced_lyrics(
                 )
             })
             .unwrap_or_default();
-        rows.push(Line::from(""));
-        rows.push(Line::from(dim_span(credit)));
-        f.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), inner);
+        if rows.len() + 1 < view_h && !credit.trim().is_empty() {
+            rows.push(Line::from(""));
+            rows.push(Line::from(dim_span(truncate_text(&credit, max_w))));
+        }
+        f.render_widget(Paragraph::new(rows), inner);
     } else if let Some(l) = app.lyrics.as_ref() {
         let credit = format!(
             "via {} {}",
@@ -1385,7 +1432,71 @@ fn draw_synced_lyrics(
     }
 }
 
-// ---------- footer: one Player card, square cover, status built in ----------
+/// First lyric line to render and how many blank rows to prepend, so the
+/// active line always lands on the middle row of the card.
+fn lyric_window(len: usize, cur: usize, view_h: usize) -> (usize, usize) {
+    let mid = view_h / 2;
+    let cur = cur.min(len.saturating_sub(1));
+    (cur.saturating_sub(mid), mid.saturating_sub(cur))
+}
+
+/// Clip a plain string to `max` display columns, adding an ellipsis.
+fn truncate_text(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if textwrap::core::display_width(s) <= max {
+        return s.to_string();
+    }
+    let budget = max.saturating_sub(1);
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in s.chars() {
+        let cw = textwrap::core::display_width(&ch.to_string());
+        if width + cw > budget {
+            break;
+        }
+        out.push(ch);
+        width += cw;
+    }
+    out.push('\u{2026}');
+    out
+}
+
+/// Clip styled word spans to `max` display columns (drops the overflow).
+fn truncate_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        if used >= max {
+            break;
+        }
+        let text = span.content.into_owned();
+        let width = textwrap::core::display_width(&text);
+        if used + width <= max {
+            used += width;
+            out.push(Span::styled(text, span.style));
+        } else {
+            let budget = max - used;
+            let mut clipped = String::new();
+            let mut w = 0usize;
+            for ch in text.chars() {
+                let cw = textwrap::core::display_width(&ch.to_string());
+                if w + cw > budget {
+                    break;
+                }
+                clipped.push(ch);
+                w += cw;
+            }
+            if !clipped.is_empty() {
+                out.push(Span::styled(clipped, span.style));
+            }
+            break;
+        }
+    }
+    out
+}
+
 fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
     let block = card("Player");
     let inner = block.inner(area);
@@ -1567,6 +1678,30 @@ mod tests {
         assert_eq!(bottom.chars().next(), Some('█'));
         // 0.10 is a fifth of the bottom cell → a low partial block.
         assert_eq!(bottom.chars().nth(1), Some('▂'));
+    }
+
+    #[test]
+    fn lyric_window_pins_current_line_to_the_middle() {
+        // Beginning of the song: blank padding keeps the first line centred.
+        assert_eq!(lyric_window(100, 0, 10), (0, 5));
+        assert_eq!(lyric_window(100, 2, 10), (0, 3));
+        // Later lines scroll up; the current line stays on row `mid`.
+        let (start, pad) = lyric_window(100, 7, 10);
+        assert_eq!(start, 2);
+        assert_eq!(pad, 0);
+        assert_eq!(pad + (7 - start), 5);
+        // End of the song: start is clamped, current line still centred.
+        let len = 20;
+        let (start, pad) = lyric_window(len, len - 1, 10);
+        assert_eq!(pad + ((len - 1) - start), 5);
+    }
+
+    #[test]
+    fn truncation_respects_width() {
+        assert_eq!(truncate_text("hello", 10), "hello");
+        let t = truncate_text("hello world", 8);
+        assert_eq!(t, "hello w\u{2026}");
+        assert!(textwrap::core::display_width(&t) <= 8);
     }
 
     #[test]

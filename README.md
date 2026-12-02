@@ -21,7 +21,7 @@ and a live spectrum visualizer where the terminal supports it.
 - **Cover art in the terminal** (spotatui-style): `ratatui-image` probe at startup (Kitty / Sixel / iTerm2, halfblocks fallback), YTM thumbnails upgraded to ~500px, cached in memory. The Now Playing art is centered and **scaled up to fill the pane** (important on high-DPI terminals where a 500 px thumbnail is only a few cells); the footer uses its own small protocol so resizing it does not shrink the big cover. Real pixels where supported; on text-only terminals the cover pane hides and the spectrum takes its space.
 - **Modern TUI**: rounded cards, Catppuccin-inspired theme, search with result pills and a **single Details card (cover art on top, metadata below)** next to results, **Now Playing screen (key `1`) with big cover, synced lyrics highlight + auto-scroll and a real-time spectrum visualizer**, queue + lyrics, favorites, module manager, a **Settings screen** (`7` or `,`) and help, plus a single-line footer player bar (square 1:1 cover, progress, volume, status with hints — no empty boxes).
 - **Infinite search results**: scrolling down a result list loads the next page from YouTube Music in the background (per tab — songs, albums, artists, playlists), deduped and appended, with the active row kept in view.
-- **Synced lyrics with karaoke word highlighting**: module `getLyrics` first, then open providers in your configured order (default **unison** → **lrc.red** → **lrclib**): word-timed TTML with merged syllables and separated backing vocals, line-timed LRC, plain lyrics as fallback. Now Playing highlights the current line and the sung word, dims past lines, and auto-scrolls. Edit priority in `config.toml` under `[lyrics]` (`providers = [...]`, `timeout_secs`).
+- **Synced lyrics with karaoke word highlighting**: module `getLyrics` first, then open providers in your configured order (default **unison** → **lrc.red** → **lrclib**): word-timed TTML with merged syllables and separated backing vocals, line-timed LRC, plain lyrics as fallback. Now Playing **pins the current line to the vertical middle** (the rest scrolls around it), highlights the sung word and dims past lines. Edit priority in `config.toml` under `[lyrics]` (`providers = [...]`, `timeout_secs`).
 - **Discord Rich Presence** (optional): shows as *Listening to* with the track, artist, album art (streamed straight from the thumbnail URL — no portal uploads needed), live progress bar and an "Open in YouTube Music" button. Needs a free Client ID from the [Discord Developer Portal](https://discord.com/developers) (`[discord]` in `config.toml`), plus the Discord desktop client running. Off by default; never blocks the TUI. `tuitone discord` diagnoses the setup end-to-end (socket, process, handshake, test activity) and spots config typos like `[Discord]`/`clientID`.
 - **Real-time spectrum** (no mpv involvement): a background thread re-downloads the playing stream and decodes it with Symphonia (+ pure-Rust Opus), runs a Hann-windowed FFT over ~43 ms windows into 24 log-spaced bands (60 Hz–16 kHz). The Now Playing visualizer shows real bands once decoded as a compact multi-row strip (partial block glyphs, so even 2 rows look like an equalizer; text-only terminals get a big multi-row view). DASH/HLS manifests are skipped with a bass-shaped animated fallback that still reads as a spectrum. The UI redraws at ~20 fps and extrapolates the playback position between the 200 ms mpv polls, so the bars and progress move smoothly. Toggle with `[spectrum] enabled`. `tuitone spectrum <url>` debugs a URL.
 
@@ -107,7 +107,7 @@ What login unlocks:
 
 - **For you** picks when the search box is empty (personalized; anonymous tuitone shows trending picks instead). `↑/↓` selects, `Enter` plays.
 - **Search suggestions**: query completions plus recommended tracks under the search box while typing.
-- **History sync**: after 30 s of playback the listen is registered with YouTube Music (`[ytmusic] save_history = true`, `history_threshold_secs = 30`). Local history is always kept.
+- **History sync**: after 30 s of playback the listen is registered with YouTube Music (`[ytmusic] save_history = true`, `history_threshold_secs = 30`). Local history is always kept. This also works when the stream comes from an `.arch` module / another provider: tuitone looks the track up on YouTube Music (title + artist + duration match) and reports that listen, so Tidal/Qobuz-style playback still shows up in your YT Music history.
 
 ### Why is it playing via YTM instead of my module?
 
@@ -127,9 +127,9 @@ title/artist agreement and live/remix/cover mismatches on purpose.
 
 | Key | Action |
 |---|---|
-| `/` then `Enter` | Search mode (type query, Enter searches; `↑/↓` picks a suggestion) |
-| `Enter` | Play highlighted entry — **works on every tab**: track plays directly, album/playlist loads its tracks into the queue, artist loads top songs. With an empty search box, plays the highlighted **For you** pick |
-| `j/k` or `↑/↓`, `Tab` | Navigate / switch result tab (tabs show counts). Reaching the end of a list loads the next page of results |
+| `/` then `Enter` | Search mode (type query, Enter searches; `↑/↓` picks a suggestion). `Backspace` outside typing clears the whole query and starts typing immediately |
+| `Enter` | Play highlighted entry — **works on every tab**: track plays directly, album/playlist loads its tracks into the queue, artist loads top songs. On **Queue** it plays the selected row; with an empty search box it plays the highlighted **For you** pick |
+| `j/k` or `↑/↓`, `Tab` | Navigate / switch result tab (tabs show counts). Reaching the end of a list loads the next page of results. On the empty-search **Discover** screen `Tab` switches between *Recent searches* and *For you*, `↑/↓` selects and `Enter` searches/plays |
 | `1-7`, `,` | Screens: **Now Playing** / Search / Queue / Library / Modules / Help / **Settings** |
 | `Space` | Play/pause (**resumes** the restored session after a restart) |
 | `n` / `p` (`N`) | Next / previous |
@@ -137,6 +137,7 @@ title/artist agreement and live/remix/cover mismatches on purpose.
 | `+` / `-` | Volume (step configurable in Settings) |
 | `←/→` | Seek (step configurable in Settings) |
 | `a` | Add highlighted entry to queue (whole album/playlist/artist on those tabs) |
+| `x` | Queue: remove the selected track (stops playback if it was the current one) |
 | `l` | Like current track (favorites) |
 | `m` | Toggle modules on/off |
 | `s` / `q` | Stop / quit |
@@ -185,7 +186,7 @@ src/
 
 ## Playback flow (ArchiveTune core model)
 
-1. User picks a track → `App::play_track` (also fetches thumbnail → cover art).
+1. User picks a track → `App::play_track` (also fetches thumbnail → cover art). Stream resolution and lyrics fetching run in background tasks, so the TUI keeps responding while a module/provider is queried.
 2. If modules are enabled: each enabled module runs `searchTracks(query, 10, ctx)` → best match (title/artist agreement, live/remix/cover markers) → `getTrackStreamUrl(id, quality, ctx)` → headless `mpv loadfile`. Module lyrics via `getLyrics`.
 3. Otherwise (or on module failure): `YtMusic::player_stream` tries `ANDROID_MUSIC`, then `WEB_REMIX` (direct audio URLs, `playabilityStatus` check, highest-bitrate audio). Ciphered-only responses fall through to `yt-dlp -g` (signatureCipher/`n` handling, like NewPipe in ArchiveTune) → headless `mpv loadfile`.
 4. When a track ends, **Autoplay next** starts the next queue item (Settings → toggle). With **Autoplay similar** enabled the queue is extended from the *For you* feed instead of stopping at the end.
