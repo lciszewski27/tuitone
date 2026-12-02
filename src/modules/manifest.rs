@@ -26,7 +26,11 @@ pub struct Manifest {
     #[serde(default, rename = "signedSession")]
     pub signed_session: Option<serde_json::Value>,
     /// Some extension packages put runtime requirements at the root.
-    #[serde(default, rename = "requiredRuntimeFeatures", deserialize_with = "str_or_list")]
+    #[serde(
+        default,
+        rename = "requiredRuntimeFeatures",
+        deserialize_with = "str_or_list"
+    )]
     pub required_runtime_features: Vec<String>,
     pub module: ModuleMeta,
 }
@@ -52,7 +56,11 @@ pub struct ModuleMeta {
     #[serde(default, deserialize_with = "str_or_list")]
     #[serde(rename = "type")]
     pub kind: Vec<String>,
-    #[serde(default, rename = "requiredRuntimeFeatures", deserialize_with = "str_or_list")]
+    #[serde(
+        default,
+        rename = "requiredRuntimeFeatures",
+        deserialize_with = "str_or_list"
+    )]
     pub required_runtime_features: Vec<String>,
     #[serde(default)]
     pub labels: Vec<String>,
@@ -145,8 +153,7 @@ where
         serde_json::Value::Object(map) => {
             let mut out = HashMap::new();
             for (key, field) in map {
-                let def: SettingDef =
-                    serde_json::from_value(field).map_err(D::Error::custom)?;
+                let def: SettingDef = serde_json::from_value(field).map_err(D::Error::custom)?;
                 out.insert(key, def);
             }
             Ok(out)
@@ -161,10 +168,11 @@ where
                 let key = obj
                     .remove("key")
                     .and_then(|k| k.as_str().map(|s| s.to_string()))
-                    .ok_or_else(|| D::Error::custom("settings array entry is missing a string key"))?;
-                let def: SettingDef =
-                    serde_json::from_value(serde_json::Value::Object(obj))
-                        .map_err(D::Error::custom)?;
+                    .ok_or_else(|| {
+                        D::Error::custom("settings array entry is missing a string key")
+                    })?;
+                let def: SettingDef = serde_json::from_value(serde_json::Value::Object(obj))
+                    .map_err(D::Error::custom)?;
                 out.insert(key, def);
             }
             Ok(out)
@@ -408,7 +416,10 @@ mod tests {
         }))
         .unwrap();
         assert!(m.module.settings.contains_key("refreshToken"));
-        assert_eq!(m.module.settings["quality"].effective_default().unwrap(), "lossless");
+        assert_eq!(
+            m.module.settings["quality"].effective_default().unwrap(),
+            "lossless"
+        );
         m.validate().unwrap();
     }
 

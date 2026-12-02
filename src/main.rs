@@ -416,7 +416,11 @@ async fn main() -> Result<()> {
                     "== {} v{} [{}]",
                     m.id(),
                     m.manifest.module.version,
-                    if mm.is_enabled(m) { "enabled" } else { "disabled" }
+                    if mm.is_enabled(m) {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
                 );
                 match attempts.iter().find(|a| a.module_id == m.id()) {
                     Some(a) if a.ok => println!(

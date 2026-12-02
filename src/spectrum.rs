@@ -71,9 +71,7 @@ impl SpectrumAnalyzer {
         }
         let hint = format_hint.unwrap_or("").to_lowercase();
         let path_end = u.split(['?', '#']).next().unwrap_or("");
-        let is_dash = hint.contains("dash")
-            || hint.contains("mpd")
-            || path_end.ends_with(".mpd");
+        let is_dash = hint.contains("dash") || hint.contains("mpd") || path_end.ends_with(".mpd");
         let is_hls = hint.contains("hls")
             || hint.contains("m3u")
             || hint.contains("mpegurl")
@@ -124,7 +122,11 @@ impl SpectrumAnalyzer {
                 );
             }
         });
-        Some(Self { frames, stop, child })
+        Some(Self {
+            frames,
+            stop,
+            child,
+        })
     }
 
     /// Spectrum for a playback position (linearly interpolated between the

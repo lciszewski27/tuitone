@@ -382,17 +382,17 @@ impl App {
             });
         }
         // Also pull YouTube Music account history in the background when signed in.
-        let history_syncing = if !no_player && provider.account().is_some() && cfg.ytmusic.save_history
-        {
-            let p = provider.clone();
-            let tx = history_tx.clone();
-            tokio::spawn(async move {
-                let _ = tx.send(p.account_history().await);
-            });
-            true
-        } else {
-            false
-        };
+        let history_syncing =
+            if !no_player && provider.account().is_some() && cfg.ytmusic.save_history {
+                let p = provider.clone();
+                let tx = history_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(p.account_history().await);
+                });
+                true
+            } else {
+                false
+            };
         let discord_tx = if cfg.discord.enabled && !cfg.discord.client_id.trim().is_empty() {
             match crate::discord::validate_client_id(cfg.discord.client_id.trim()) {
                 Ok(()) => Some(crate::discord::start(
@@ -1719,7 +1719,9 @@ impl App {
                         SettingsFocus::Modules => SettingsFocus::Options,
                     };
                     self.status = match self.settings_focus {
-                        SettingsFocus::Options => "Settings: options — ↑↓ move, Enter toggle".into(),
+                        SettingsFocus::Options => {
+                            "Settings: options — ↑↓ move, Enter toggle".into()
+                        }
                         SettingsFocus::Modules => {
                             "Settings: modules — ↑↓ select, Enter enable/disable".into()
                         }
@@ -1996,8 +1998,7 @@ impl App {
                 if n == 0 {
                     self.module_sel = 0;
                 } else {
-                    self.module_sel =
-                        ((self.module_sel as i32 + d).rem_euclid(n as i32)) as usize;
+                    self.module_sel = ((self.module_sel as i32 + d).rem_euclid(n as i32)) as usize;
                 }
                 return;
             }

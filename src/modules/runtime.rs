@@ -759,7 +759,10 @@ impl JsModule {
 
     /// List exports (used to verify capabilities at install time).
     pub fn exports(&self) -> Result<Vec<String>> {
-        let v = self.run("globalThis.__result = Object.keys(globalThis.__mod);", false)?;
+        let v = self.run(
+            "globalThis.__result = Object.keys(globalThis.__mod);",
+            false,
+        )?;
         let arr = v.as_array().context("no exports")?;
         Ok(arr
             .iter()
@@ -1291,7 +1294,12 @@ mod tests {
         let found = m.search_tracks("Song", 5, &song).unwrap();
         assert_eq!(found[0]["title"], "Song:secret123");
         let stream = m
-            .stream_url("tidal:track:1", &serde_json::json!("lossless"), &song, &found[0])
+            .stream_url(
+                "tidal:track:1",
+                &serde_json::json!("lossless"),
+                &song,
+                &found[0],
+            )
             .unwrap();
         assert_eq!(stream["url"], "https://example.com/tidal:track:1");
         assert_eq!(stream["headers"]["Authorization"], "Bearer secret123");
@@ -1325,7 +1333,10 @@ mod tests {
                         "delivered": {"codec": "aac", "container": "mp4"}
                     }).to_string())
                 } else if path.starts_with("/list.m3u8") {
-                    ("application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:4,\nseg.ts\n".to_string())
+                    (
+                        "application/vnd.apple.mpegurl",
+                        "#EXTM3U\n#EXTINF:4,\nseg.ts\n".to_string(),
+                    )
                 } else {
                     ("text/plain", "not found".to_string())
                 };
@@ -1342,7 +1353,8 @@ mod tests {
     #[test]
     fn extension_fetch_stream_and_hls_manifest_capture() {
         let (base, _server) = stub_http_server();
-        let js = format!(r#"
+        let js = format!(
+            r#"
             registerExtension({{
                 initialize(values) {{ return true; }},
                 async searchTracks(q) {{
@@ -1365,22 +1377,36 @@ mod tests {
                     file.downloadSegments([segment], '/resolved/audio.m4a', {{headers: {{Authorization: 'Bearer test'}}}});
                 }}
             }});
-        "#);
+        "#
+        );
         let m = JsModule::new(js, HashMap::new());
         let song = SongContext {
-            id: "1".into(), title: "Song".into(), artists: vec!["Artist".into()], artist: "Artist".into(),
-            album: Some("Album".into()), duration: Some(120), query: "Song - Artist".into(),
+            id: "1".into(),
+            title: "Song".into(),
+            artists: vec!["Artist".into()],
+            artist: "Artist".into(),
+            album: Some("Album".into()),
+            duration: Some(120),
+            query: "Song - Artist".into(),
         };
         let found = m.search_tracks("Song", 5, &song).unwrap();
         assert_eq!(found[0]["title"], "Song");
         assert_eq!(found[0]["duration"], 120);
         let stream = m
-            .stream_url("tidal:track:1", &serde_json::json!("lossless"), &song, &found[0])
+            .stream_url(
+                "tidal:track:1",
+                &serde_json::json!("lossless"),
+                &song,
+                &found[0],
+            )
             .unwrap();
         assert_eq!(stream["url"], format!("{base}/list.m3u8"));
         assert_eq!(stream["mimeType"], "application/x-mpegURL");
         assert_eq!(stream["headers"]["Authorization"], "Bearer test");
-        assert!(stream["inlineManifest"].as_str().unwrap().contains("#EXTM3U"));
+        assert!(stream["inlineManifest"]
+            .as_str()
+            .unwrap()
+            .contains("#EXTM3U"));
     }
 
     #[test]
@@ -1402,8 +1428,13 @@ mod tests {
         settings.insert("token".into(), serde_json::json!("abc"));
         let m = JsModule::new(js.into(), settings);
         let song = SongContext {
-            id: "1".into(), title: "S".into(), artists: vec!["A".into()], artist: "A".into(),
-            album: None, duration: None, query: "S - A".into(),
+            id: "1".into(),
+            title: "S".into(),
+            artists: vec!["A".into()],
+            artist: "A".into(),
+            album: None,
+            duration: None,
+            query: "S - A".into(),
         };
         let found = m.search_tracks("S", 5, &song).unwrap();
         assert_eq!(found[0]["title"], "user1:2");

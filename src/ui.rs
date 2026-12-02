@@ -138,10 +138,7 @@ fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect
                 .add_modifier(Modifier::BOLD),
         ));
     } else if app.history_syncing {
-        spans.push(Span::styled(
-            " ↻ syncing ",
-            Style::default().fg(ACCENT),
-        ));
+        spans.push(Span::styled(" ↻ syncing ", Style::default().fg(ACCENT)));
     }
     let p = Paragraph::new(Line::from(spans)).block(
         Block::default()
@@ -830,10 +827,7 @@ fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
                 Style::default().fg(TEXT)
             };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    if cur { "▶ " } else { "♪ " },
-                    Style::default().fg(GOOD),
-                ),
+                Span::styled(if cur { "▶ " } else { "♪ " }, Style::default().fg(GOOD)),
                 Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
                 Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                 dim_span(format!("  — {}", t.artist_line())),
@@ -983,9 +977,7 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from(dim_span(
-            "Dir: ~/.local/share/tuitone/modules/ (<id>.arch)",
-        )),
+        Line::from(dim_span("Dir: ~/.local/share/tuitone/modules/ (<id>.arch)")),
         Line::from(dim_span(if focus {
             "↑↓ select · Enter enable/disable · ←/→ off/on · Tab options"
         } else {
@@ -1075,7 +1067,10 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
         for a in &app.module_attempts {
             let (mark, col) = if a.ok { ("✓", GOOD) } else { ("✗", PINK) };
             lines.push(Line::from(vec![
-                Span::styled(format!("  {mark} {} ", a.module_id), Style::default().fg(col)),
+                Span::styled(
+                    format!("  {mark} {} ", a.module_id),
+                    Style::default().fg(col),
+                ),
                 dim_span(a.detail.clone()),
             ]));
         }
@@ -1108,7 +1103,10 @@ fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::layout::Rect)
         help_row("j/k · ↑/↓", "move selection"),
         help_row("g/G · Home/End", "jump to top / bottom of list"),
         help_row("Tab / Shift+Tab", "switch tab or pane"),
-        help_row("1–6 · ,", "Now · Search · Queue · Library · Settings · Help"),
+        help_row(
+            "1–6 · ,",
+            "Now · Search · Queue · Library · Settings · Help",
+        ),
         help_row("1", "Now Playing: cover + synced lyrics + visualizer"),
         Line::from(""),
         help_row("Space", "pause / resume"),
@@ -1128,7 +1126,10 @@ fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::layout::Rect)
         help_row("r", "Library: sync YouTube Music history"),
         help_row("l", "like / unlike current track"),
         help_row("5 · ,", "Settings & Modules status"),
-        help_row("Tab (Settings)", "focus modules · Enter enables/disables one"),
+        help_row(
+            "Tab (Settings)",
+            "focus modules · Enter enables/disables one",
+        ),
         help_row("q · Ctrl+C", "quit"),
         Line::from(""),
         Line::from(dim_span("Files:")),
@@ -1339,7 +1340,11 @@ fn big_spectrum(app: &crate::app::App, width: usize, height: usize) -> Vec<Line<
             if spaced && i % 2 == 1 {
                 return 0.0;
             }
-            let norm_x = if w <= 1 { 0.0 } else { i as f64 / (w - 1) as f64 };
+            let norm_x = if w <= 1 {
+                0.0
+            } else {
+                i as f64 / (w - 1) as f64
+            };
             if let Some(bands) = bands_opt.as_ref() {
                 sample_band(bands, norm_x)
             } else if playing {
@@ -1732,7 +1737,10 @@ fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(title, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            title,
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!("  —  {artist}"), Style::default().fg(SUBTEXT)),
     ];
     if is_liked {
@@ -1762,7 +1770,9 @@ fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect
         ));
     }
     if meta_parts.is_empty() {
-        meta_parts.push(dim_span("Space play/pause · / search · 1-7 screens · ? help"));
+        meta_parts.push(dim_span(
+            "Space play/pause · / search · 1-7 screens · ? help",
+        ));
     }
 
     let status_text = if app.status.trim().is_empty() {

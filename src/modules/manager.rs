@@ -129,7 +129,7 @@ impl ModuleManager {
     }
 
     /// Whether a module participates in resolution. Combines the package default
-/// with the per-module `<id>.disabled` marker.
+    /// with the per-module `<id>.disabled` marker.
     pub fn is_enabled(&self, m: &InstalledModule) -> bool {
         if !m.enabled {
             return false;
@@ -373,9 +373,7 @@ pub fn verify_capabilities(m: &InstalledModule, exports: &[String]) -> Result<()
             && !exports.iter().any(|e| e == "getTrackStreamUrl"));
     for cap in &m.manifest.module.capabilities {
         let ok = exports.contains(cap)
-            || (extension
-                && cap == "getTrackStreamUrl"
-                && exports.iter().any(|e| e == "download"));
+            || (extension && cap == "getTrackStreamUrl" && exports.iter().any(|e| e == "download"));
         if !ok {
             anyhow::bail!(
                 "provider.js does not export declared capability `{cap}` (exports: {})",
@@ -745,12 +743,14 @@ fn absolutize_hls_manifest(base: &str, text: &str) -> String {
             continue;
         }
         if trimmed.starts_with('#') {
-            let rewritten = uri_re.replace_all(line, |caps: &regex::Captures| {
-                match absolutize_manifest_url(base, &caps[1]) {
-                    Some(url) => format!("URI=\"{url}\""),
-                    None => caps[0].to_string(),
-                }
-            });
+            let rewritten =
+                uri_re.replace_all(
+                    line,
+                    |caps: &regex::Captures| match absolutize_manifest_url(base, &caps[1]) {
+                        Some(url) => format!("URI=\"{url}\""),
+                        None => caps[0].to_string(),
+                    },
+                );
             out.push_str(&rewritten);
         } else {
             match absolutize_manifest_url(base, trimmed) {
@@ -766,25 +766,25 @@ fn absolutize_hls_manifest(base: &str, text: &str) -> String {
 /// Best-effort DASH rewrite for manifests delivered inline by an API endpoint
 /// (where the original response URL is not itself a DASH document).
 fn absolutize_dash_manifest(base: &str, text: &str) -> String {
-    let attr_re = regex::Regex::new(
-        r#"(?i)(initialization|media|sourceURL|href)\s*=\s*"([^"]+)""#,
-    )
-    .expect("valid regex");
-    let out = attr_re.replace_all(text, |caps: &regex::Captures| {
-        match absolutize_manifest_url(base, &caps[2]) {
+    let attr_re = regex::Regex::new(r#"(?i)(initialization|media|sourceURL|href)\s*=\s*"([^"]+)""#)
+        .expect("valid regex");
+    let out = attr_re.replace_all(
+        text,
+        |caps: &regex::Captures| match absolutize_manifest_url(base, &caps[2]) {
             Some(url) => format!("{}=\"{url}\"", &caps[1]),
             None => caps[0].to_string(),
-        }
-    });
+        },
+    );
     let base_re =
         regex::Regex::new(r"(?is)<BaseURL([^>]*)>([^<]+)</BaseURL>").expect("valid regex");
     base_re
-        .replace_all(&out, |caps: &regex::Captures| {
-            match absolutize_manifest_url(base, caps[2].trim()) {
+        .replace_all(
+            &out,
+            |caps: &regex::Captures| match absolutize_manifest_url(base, caps[2].trim()) {
                 Some(url) => format!("<BaseURL{}>{}</BaseURL>", &caps[1], url),
                 None => caps[0].to_string(),
-            }
-        })
+            },
+        )
         .to_string()
 }
 
@@ -830,10 +830,7 @@ fn segments_to_m3u8(v: &serde_json::Value) -> Option<String> {
     if let Some(init) = v
         .get("initSegment")
         .or_else(|| v.get("initialization"))
-        .and_then(|x| {
-            x.as_str()
-                .or_else(|| x.get("url").and_then(|u| u.as_str()))
-        })
+        .and_then(|x| x.as_str().or_else(|| x.get("url").and_then(|u| u.as_str())))
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
     {
         out.push_str(&format!("#EXT-X-MAP:URI=\"{init}\"\n"));
@@ -1062,7 +1059,8 @@ mod tests {
 
     #[test]
     fn per_module_disable_persists_across_reloads() {
-        let dir = std::env::temp_dir().join(format!("tuitone_modules_enable_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tuitone_modules_enable_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let arch = dir.join("example.arch");
@@ -1085,7 +1083,8 @@ mod tests {
 
     #[test]
     fn hls_manifest_urls_are_absolutized() {
-        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key.bin\"\n#EXTINF:4,\nseg-1.aac\n";
+        let text =
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key.bin\"\n#EXTINF:4,\nseg-1.aac\n";
         let out = absolutize_manifest("https://cdn.example.com/music/list.m3u8?sig=1", text);
         assert!(out.contains("URI=\"https://cdn.example.com/music/keys/key.bin\""));
         assert!(out.contains("https://cdn.example.com/music/seg-1.aac"));
