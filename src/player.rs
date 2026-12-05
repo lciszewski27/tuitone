@@ -186,12 +186,16 @@ impl Player {
 
     /// Map a module/provider format hint to an ffmpeg demuxer name.
     /// Extensionless DASH/HLS URLs need this — probing alone often fails.
+    /// A FLAC label is also honoured so a lossless module stream is opened by
+    /// the FLAC demuxer even when the URL has no suffix.
     fn lavf_format(format_hint: Option<&str>) -> Option<&'static str> {
         let h = format_hint.unwrap_or("").to_lowercase();
         if h.contains("dash") || h.contains("mpd") {
             Some("dash")
         } else if h.contains("hls") || h.contains("m3u") || h.contains("mpegurl") {
             Some("hls")
+        } else if h.contains("flac") {
+            Some("flac")
         } else {
             None
         }
@@ -456,5 +460,26 @@ impl Drop for Player {
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lavf_format_maps_lossless_and_manifests() {
+        assert_eq!(Player::lavf_format(Some("flac")), Some("flac"));
+        assert_eq!(Player::lavf_format(Some("audio/flac")), Some("flac"));
+        assert_eq!(Player::lavf_format(Some("FLAC")), Some("flac"));
+        assert_eq!(Player::lavf_format(Some("hls")), Some("hls"));
+        assert_eq!(
+            Player::lavf_format(Some("application/dash+xml")),
+            Some("dash")
+        );
+        // Progressive codecs mpv probes on its own: never force a demuxer.
+        assert_eq!(Player::lavf_format(Some("audio/mpeg")), None);
+        assert_eq!(Player::lavf_format(Some("audio/mp4")), None);
+        assert_eq!(Player::lavf_format(None), None);
     }
 }

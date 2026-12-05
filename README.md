@@ -23,7 +23,7 @@ and a live spectrum visualizer where the terminal supports it.
 - **Infinite search results**: scrolling down a result list loads the next page from YouTube Music in the background (per tab — songs, albums, artists, playlists), deduped and appended, with the active row kept in view.
 - **Synced lyrics with karaoke word highlighting**: module `getLyrics` first, then open providers in your configured order (default **unison** → **lrc.red** → **lrclib**): word-timed TTML with merged syllables and separated backing vocals, line-timed LRC, plain lyrics as fallback. Now Playing **pins the current line to the vertical middle** (the rest scrolls around it), highlights the sung word and dims past lines. Edit priority in `config.toml` under `[lyrics]` (`providers = [...]`, `timeout_secs`).
 - **Discord Rich Presence** (optional): shows as *Listening to* with the track, artist, album art (streamed straight from the thumbnail URL — no portal uploads needed), live progress bar and an "Open in YouTube Music" button. Needs a free Client ID from the [Discord Developer Portal](https://discord.com/developers) (`[discord]` in `config.toml`), plus the Discord desktop client running. Off by default; never blocks the TUI. `tuitone discord` diagnoses the setup end-to-end (IPC endpoint, process, handshake, test activity) and spots config typos like `[Discord]`/`clientID`.
-- **Real-time spectrum** (no mpv involvement): a background thread re-downloads the playing stream and decodes it with Symphonia (+ pure-Rust Opus), runs a Hann-windowed FFT over ~43 ms windows into 24 log-spaced bands (60 Hz–16 kHz). Progressive streams are decoded natively; DASH/HLS module manifests (local cached manifests included) are decoded with `ffmpeg` when available, so module tracks get real bands too. The Now Playing visualizer shows real bands once decoded as a compact multi-row strip (partial block glyphs, so even 2 rows look like an equalizer; text-only terminals get a big multi-row view). Without ffmpeg, manifests fall back to the bass-shaped animated strip. The UI redraws at ~20 fps and extrapolates the playback position between the 200 ms mpv polls, so the bars and progress move smoothly. Toggle with `[spectrum] enabled`; override the decoder with `[spectrum] ffmpeg_binary`. `tuitone spectrum <url>` debugs a URL.
+- **Real-time spectrum** (no mpv involvement): a background thread re-downloads the playing stream and decodes it with Symphonia (+ pure-Rust Opus), runs an FFT over ~43 ms windows into 24 log-spaced bands (60 Hz–16 kHz). **FLAC works on every path**: HTTP streams, `file://` media, module streams materialized as local manifests, and extensionless CDN URLs (each FFT bin is split between the two neighbouring bands, so bars read as a continuous equalizer rather than stepping). DASH/HLS manifests are decoded with `ffmpeg` when available. The card label states what is actually drawn — `live FFT`, `decoding…`, `paused`, `off`, or `idle` — and a paused/stopped player shows flat silence instead of a fake animated spectrum. The UI redraws at ~20 fps and extrapolates the playback position between the 200 ms mpv polls. Toggle with `[spectrum] enabled`; override the decoder with `[spectrum] ffmpeg_binary`. `tuitone spectrum <url>` debugs a URL.
 
 ## Installation
 
@@ -116,7 +116,7 @@ What login unlocks:
 
 - **For you** picks when the search box is empty (personalized; anonymous tuitone shows trending picks instead). `↑/↓` selects, `Enter` plays.
 - **Search suggestions**: query completions plus recommended tracks under the search box while typing.
-- **History sync**: after 30 s of playback the listen is registered with YouTube Music (`[ytmusic] save_history = true`, `history_threshold_secs = 30`). Local history is always kept. This also works when the stream comes from an `.arch` module / another provider: tuitone looks the track up on YouTube Music (title + artist + duration match) and reports that listen, so Tidal/Qobuz-style playback still shows up in your YT Music history.
+- **History sync**: after 30 s of playback the listen is registered with YouTube Music (`[ytmusic] save_history = true`, `history_threshold_secs = 30`). Local history is always kept. This also works when the stream comes from an `.arch` module / another provider: tuitone looks the track up on YouTube Music (title + artist + duration match) and reports that listen, so Tidal/Qobuz-style playback still shows up in your YT Music history. Reporting follows ArchiveTune's `YouTube.registerPlayback`: the `playbackTracking.videostatsPlaybackUrl` is taken from a WEB_REMIX player response (which needs the player-JS `signatureTimestamp`, resolved automatically) and is kept even when the audio itself is fetched through `yt-dlp`.
 
 ### Why is it playing via YTM instead of my module?
 
@@ -191,15 +191,30 @@ src/
                  manager.rs (install/order/resolve/matcher)
   player.rs      Headless mpv daemon (never opens a window; Unix socket / Windows named pipe) + demo mode
   bundled.rs     Windows-only: extract the embedded mpv.exe on first launch
-  spectrum.rs    Background decode (Symphonia+Opus) + FFT into 24 bands
-  ui.rs          Modern rounded-card ratatui screens + now-playing cover art
+  spectrum.rs    Background decode (Symphonia + Opus, local file:// included) + FFT into 24 bands
+  ui/            Repaint layer, one module per concern:
+    mod.rs         `draw` + the screen dispatch, responsive root layout
+    theme.rs       palette, card blocks, width-aware title fitting, text truncation
+    header.rs      brand, screen tabs, transient status chip
+    search.rs      prompt, autocomplete, result tabs, discover page, detail pane
+    queue.rs       queue list + lyrics pane
+    library.rs     liked tracks + listening history
+    settings.rs    options list, module panel, help screen
+    now.rs         Now Playing: cover art, lyrics, visualizer
+    visualizer.rs  spectrum bars/labels/colors + synced-lyrics rendering
+    player.rs      now-playing footer: thumbnail, progress/volume bar, status
 ```
+
+UI conventions: every screen is a set of rounded cards; a card title never
+truncates a key hint mid-word (`theme::fit_title` drops the hint first); panes
+wider than ~96 cells sit side by side, narrower ones stack vertically. Each
+screen is snapshot-tested with ratatui's `TestBackend` at 110 and 70 columns.
 
 ## Playback flow (ArchiveTune core model)
 
 1. User picks a track → `App::play_track` (also fetches thumbnail → cover art). Stream resolution and lyrics fetching run in background tasks, so the TUI keeps responding while a module/provider is queried.
 2. If modules are enabled: each enabled module runs `searchTracks(query, 10, ctx)` → best match (title/artist agreement, live/remix/cover markers) → `getTrackStreamUrl(id, quality, ctx)` → headless `mpv loadfile`. Module lyrics via `getLyrics`.
-3. Otherwise (or on module failure): `YtMusic::player_stream` tries `ANDROID_MUSIC`, then `WEB_REMIX` (direct audio URLs, `playabilityStatus` check, highest-bitrate audio). Ciphered-only responses fall through to `yt-dlp -g` (signatureCipher/`n` handling, like NewPipe in ArchiveTune) → headless `mpv loadfile`.
+3. Otherwise (or on module failure): `YtMusic::player_stream` tries `ANDROID_MUSIC`, then `WEB_REMIX` (direct audio URLs, `playabilityStatus` check, highest-bitrate audio). WEB_REMIX requests include the player-JS `signatureTimestamp` (ArchiveTune `useSignatureTimestamp`) — without it YouTube answers `UNPLAYABLE` and returns no `playbackTracking`. Ciphered-only responses fall through to `yt-dlp -g` (signatureCipher/`n` handling, like NewPipe in ArchiveTune) → headless `mpv loadfile`; the `playbackTracking` URL from the same player response is carried over so history sync still works.
 4. When a track ends, **Autoplay next** starts the next queue item (Settings → toggle). With **Autoplay similar** enabled the queue is extended from the *For you* feed instead of stopping at the end.
 5. Searching runs five parallel InnerTube queries; each tab keeps its continuation token, so scrolling near the end of a list fetches and appends the next page (`SearchResults::continuations` + `MusicProvider::search_more`). When signed in, `WEB_REMIX` returns `playbackTracking.videostatsPlaybackUrl`; after the threshold the listen is reported (GET with `ver=2`, `c=WEB_REMIX`, random `cpn`, auth headers), exactly like ArchiveTune's history registration.
 

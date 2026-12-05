@@ -354,13 +354,13 @@ impl App {
             .unwrap_or(0)
             .min(session.queue.len().saturating_sub(1));
         let has_last = session.current.is_some();
+        // The footer's first line already shows the title, so the resume note
+        // carries only the action and the saved position.
         let mut resume_note = match (&session.current, session.position_secs) {
-            (Some(t), pos) if pos > 5.0 => format!(
-                "Restored: {} — Space resumes from {}",
-                t.title,
-                fmt_dur(pos)
-            ),
-            (Some(t), _) => format!("Restored: {} — Space resumes", t.title),
+            (Some(_), pos) if pos > 5.0 => {
+                format!("Session restored · Space resumes from {}", fmt_dur(pos))
+            }
+            (Some(_), _) => "Session restored · Space resumes".to_string(),
             _ => "Press / to search • ? for help • 1-7 screens".into(),
         };
         // Validate the Discord Application ID up front: the IPC library
@@ -521,6 +521,19 @@ impl App {
         use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
         use ratatui::Terminal;
 
+        // A panic in raw mode otherwise leaves the user with an unusable
+        // terminal (no echo, no line breaks). Restore first, then report.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let _ = crossterm::execute!(
+                std::io::stderr(),
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            default_hook(info);
+        }));
+
         enable_raw_mode()?;
         let mut stdout = std::io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
@@ -593,6 +606,9 @@ impl App {
             }
         }
 
+        // Never leave the cursor hidden behind a restored terminal (some cover
+        // protocols hide it; the panic hook already shows it on crashes).
+        let _ = execute!(term.backend_mut(), crossterm::cursor::Show);
         disable_raw_mode()?;
         execute!(term.backend_mut(), LeaveAlternateScreen)?;
         // Persist session (track, queue, position, volume) + config (only when
@@ -799,12 +815,7 @@ impl App {
                                 let _ = self.player.seek(pos).await;
                                 self.player.position_secs = pos.max(0.0);
                                 self.last_listen_pos = pos.max(0.0);
-                                self.status = format!(
-                                    "Resumed: {} from {} ({})",
-                                    msg.track.title,
-                                    fmt_dur(pos),
-                                    note
-                                );
+                                self.status = format!("Resumed from {} ({note})", fmt_dur(pos));
                             } else {
                                 self.status = format!("Playing: {} ({})", msg.track.title, note);
                             }
@@ -816,7 +827,13 @@ impl App {
                             self.current_tracking = info.playback_tracking.clone();
                             self.history_registered = false;
                             self.last_history_attempt = None;
-                            if self.current_tracking.is_none() && self.cfg.ytmusic.save_history {
+                            // Reporting the listen writes to the account
+                            // history, so it needs a login; without one the
+                            // lookup/retry would just fail every 30 s.
+                            if self.current_tracking.is_none()
+                                && self.cfg.ytmusic.save_history
+                                && self.provider.account().is_some()
+                            {
                                 self.request_tracking_lookup(&msg.track);
                             }
                             self.record_history(&msg.track);
@@ -970,7 +987,8 @@ impl App {
         let Some(url) = self.current_tracking.clone() else {
             return;
         };
-        let threshold = self.cfg.ytmusic.history_threshold_secs.clamp(5, 60) as f64;
+        // ArchiveTune HISTORY_DURATION_MIN/MAX: 1..=60 s.
+        let threshold = self.cfg.ytmusic.history_threshold_secs.clamp(1, 60) as f64;
         if self.history_listen_secs < threshold {
             return;
         }
@@ -1097,6 +1115,11 @@ impl App {
         let tx = self.tracking_tx.clone();
         tokio::spawn(async move {
             let url = provider.playback_tracking_for(&track).await.ok().flatten();
+            tracing::debug!(
+                "history tracking lookup for {}: {}",
+                track.id,
+                if url.is_some() { "found" } else { "none" }
+            );
             let _ = tx.send(TrackingMsg {
                 track_id: track.id,
                 url,
@@ -2329,7 +2352,7 @@ impl App {
         match self.settings_sel {
             4 => {
                 let v = self.cfg.ytmusic.history_threshold_secs as i64 + delta as i64 * 5;
-                self.cfg.ytmusic.history_threshold_secs = v.clamp(5, 60) as u64;
+                self.cfg.ytmusic.history_threshold_secs = v.clamp(1, 60) as u64;
                 self.status = format!(
                     "History threshold: {} s",
                     self.cfg.ytmusic.history_threshold_secs
@@ -2374,6 +2397,23 @@ impl App {
 
     pub fn progress(&self) -> (f64, Option<f64>) {
         (self.playback_position(), self.player.duration_secs)
+    }
+
+    /// Whether the visualizer is fed by decoded audio right now. The UI uses
+    /// this one source of truth for both the card label and which bars to
+    /// draw, so "live FFT" can never be shown over fake bars (or vice versa).
+    pub fn spectrum_is_live(&self) -> bool {
+        self.spectrum
+            .as_ref()
+            .map(|s| s.spectrum_at(self.playback_position()).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Real spectral bands at the current position, if decoded yet.
+    pub fn live_spectrum(&self) -> Option<crate::spectrum::BandLevels> {
+        self.spectrum
+            .as_ref()
+            .and_then(|s| s.spectrum_at(self.playback_position()))
     }
 
     #[allow(dead_code)]
@@ -2549,7 +2589,11 @@ mod tests {
         assert_eq!(app2.cfg.player.volume, 66);
         assert!(!app2.use_modules);
         assert_eq!(app2.queue.len(), 1);
-        assert!(app2.status.contains("Restored"));
+        assert!(
+            app2.status.contains("Session restored"),
+            "status: {}",
+            app2.status
+        );
 
         // 3) out-of-range queue_pos is clamped away, empty session → Search
         let _ = std::fs::remove_file(&p);

@@ -1,0 +1,206 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository. Read this before making
+changes; it records the conventions and invariants that are easy to break and
+expensive to discover later.
+
+## Orientation (60 seconds)
+
+```sh
+cargo build                 # debug binary at target/debug/tuitone
+./target/debug/tuitone --help
+./target/debug/tuitone --no-player          # TUI without mpv (safe UI work)
+./target/debug/tuitone search "queen" -n 5  # provider smoke test
+cargo test                  # hermetic suite
+```
+
+Prefer `--no-player` when iterating on the UI: it needs no audio device and no
+`mpv`. `RUST_LOG=debug` (or `--log debug`) surfaces provider/module decisions
+without changing code.
+
+## What this project is
+
+`tuitone` is a cross-platform music TUI in Rust: YouTube Music is the default
+provider, and `.arch` QuickJS modules (the ArchiveTune module format) are first
+class audio sources. Playback is delegated to a headless `mpv` daemon; the app
+itself never opens a window.
+
+Reference implementations for behaviour we mirror live on this machine (not in
+this repo) under `Projects/Active/archivetune_tidal/` and
+`Projects/Active/semitonearchivetune/`. When a feature claims to follow
+"ArchiveTune", read the Kotlin source there rather than guessing.
+
+## Required checks before you finish
+
+CI runs these and fails the build otherwise:
+
+```sh
+cargo fmt --all
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+`clippy` is deny-by-default for warnings: never leave a warning behind, and do
+not `#[allow]` one to make it pass unless the lint is genuinely wrong here.
+
+Network-dependent tests are `#[ignore]`d so CI stays hermetic. Run them when you
+touch the provider or the spectrum analyzer:
+
+```sh
+cargo test -- --ignored
+```
+
+Some ignored tests need fixtures under `/tmp/spec_test/` (a FLAC at
+`tone.flac`, an extensionless copy at `audio_no_ext`). Generate them with:
+
+```sh
+mkdir -p /tmp/spec_test
+ffmpeg -hide_banner -loglevel error -f lavfi \
+  -i "sine=frequency=440:sample_rate=48000:duration=6" -ac 2 \
+  /tmp/spec_test/tone.flac
+cp /tmp/spec_test/tone.flac /tmp/spec_test/audio_no_ext
+```
+
+## Layout
+
+```
+src/
+  main.rs          clap CLI: tui, login, account, history, suggest, search,
+                   package, check, inspect, modules, module-test,
+                   module-resolve, browse, module-config, lyrics, spectrum
+  app.rs           App state, event loop, key handling, background message
+                   channels, queue/play flow, persistence
+  config.rs        TOML config + XDG/AppData paths, defaults (`d_*` fns)
+  core.rs          Track/Album/Artist/Playlist/StreamInfo/Lyrics +
+                   the `MusicProvider` trait every source implements
+  providers/       ytmusic.rs (InnerTube clients, auth, history sync,
+                   yt-dlp fallback), local stub
+  modules/         manifest.rs (validation) / package.rs (.arch ZIP+sha256)
+                   runtime.rs (QuickJS + host APIs) / manager.rs
+                   (install/order/resolve/matcher)
+  player.rs        headless mpv daemon over JSON IPC (Unix socket /
+                   Windows named pipe) + demo mode
+  cover.rs         ratatui-image picker + thumbnail cache
+  spectrum.rs      background decode + FFT into 24 bands
+  lyrics.rs        lyrics provider chain
+  discord.rs       Rich Presence
+  ui/              one module per screen (see below)
+```
+
+`ui/` is split by concern, and the split is load-bearing:
+
+- `theme.rs` — palette consts (`pub(super)`), `card`, `card_state`,
+  `fit_title`, `truncate_text`, `truncate_spans`. **All styling lives here.**
+- `header.rs`, `search.rs`, `queue.rs`, `library.rs`, `settings.rs`, `now.rs` —
+  one screen each, exporting a single `pub(super) fn draw_*`.
+- `visualizer.rs` — spectrum bars/labels/colors **and** synced-lyrics rendering.
+- `player.rs` — the now-playing footer.
+- `mod.rs` — `draw()`, the screen dispatch, and the cross-screen snapshot tests.
+
+Add a new screen as a new module + one dispatch arm; do not grow `mod.rs`.
+
+## UI rules
+
+These were fixed after they caused real bugs; keep them.
+
+1. **Never clip a hint mid-word.** Card titles built from a label plus key
+   hints must go through `theme::fit_title(&label, Some(hint), width)`. It
+   drops the hint entirely before truncating `label`, because
+   `n/p next/p╮` is worse than no hint. `card(format!(...))` with a hint is a
+   smell.
+2. **Responsive panes.** Side-by-side splits need room for their columns: 96
+   cells for Settings/Library, 90 for the two-column Help. Below the threshold
+   they stack vertically (see `draw_settings`, `draw_library`, `draw_help`).
+   Two half panes at 70 columns truncate every label to ~8 cells, so
+   `test narrow_screens_stack_and_stay_readable` guards this.
+3. **Say what is actually drawn.** The visualizer label comes from
+   `App::spectrum_is_live()` and the same predicate drives `big_spectrum`; a
+   paused or stopped player renders flat silence, not a fake animated
+   spectrum. Do not reintroduce a decorative fallback that is indistinguishable
+   from real bars while paused.
+4. **Do not repeat the track title.** It owns the footer's first line. Status
+   strings carry the action, not the title again.
+5. **Avoid terminal-specific glyphs.** Nerd Font icons (e.g. `U+F17B`) render as
+   boxes on stock fonts; prefer plain ASCII or well-supported box-drawing.
+6. **Text-only terminals** get the full pane for the spectrum; cover art only
+   renders under Kitty/Sixel/iTerm2. Halfblocks are enabled for the big cover
+   but not for the small footer thumbnail, which degenerates into noise at that
+   size.
+7. Every screen must survive the `TestBackend` snapshots in `ui/mod.rs` at both
+   110 and 70 columns. Add an assertion there when you add a screen.
+
+## Spectrum / visualizer (FLAC and friends)
+
+The analyzer must work for every source, and previously did not:
+
+- `file://` URLs are supported (`spectrum::local_path`) — module streams are
+  materialized as local manifests, and local media hits this path.
+- Extensionless CDN URLs and mismatched hints are fine: `decode_buffer_to_bands`
+  tries the URL suffix, then the caller's `format_hint`, then no hint.
+- `file://` is read once (bounded by `MAX_BYTES`); HTTP is streamed first and
+  only re-fetched if the container needs seeking.
+- FFT bins are split between neighbouring bands (bilinear), not snapped, so the
+  bars stay continuous.
+
+When you touch decode, run `cargo test -- --ignored spectrum::`. The live tests
+cover HTTP FLAC, `file://` FLAC, and extensionless-without-hint.
+
+`player::lavf_format` maps DASH/HLS and an explicit FLAC label to an ffmpeg
+demuxer. Progressive codecs are deliberately left to mpv's own probing; do not
+add forced demuxers for them without a failing case in hand.
+
+## Provider invariants (YouTube Music)
+
+- Every InnerTube player request must send `signatureTimestamp` on WEB clients
+  (`InnertubeClient::use_signature_timestamp`, resolved from the player JS and
+  cached). Without it YouTube answers `UNPLAYABLE` and omits
+  `playbackTracking`, which silently disables history sync.
+- `playbackTracking` is extracted from the player response **independently** of
+  whether a direct format exists; a ciphered-only response still yields the
+  telemetry URL, and it must survive the `yt-dlp` fallback.
+- History reporting is an account feature: only attach the tracking URL when
+  signed in, and keep the app from retrying it when logged out.
+
+## Modules
+
+`.arch` packaging, the manifest schema, host APIs and limits are documented in
+[MODULES.md](MODULES.md). That file is the contract; update it and the tests
+together if you change runtime behaviour. Modules are untrusted JavaScript:
+never weaken the ZIP/size/checksum validation, and keep credentials in
+`<id>.settings.json`, never in the package.
+
+## State, persistence and I/O
+
+- Config lives in `config.toml` and is only rewritten on exit when
+  `config_dirty` is set, so hand edits and typos are preserved. Preserve that.
+- Credentials are written `0600` on Unix (`protect_config`) and are never
+  printed or logged; secret helpers must keep showing `(set, hidden)`.
+- Session, history, liked and search-history files live under
+  `config::data_dir()`; adding a new one means adding it to the Help screen's
+  file list.
+- Anything that can block (network, module JS, yt-dlp, cover decode, spectrum
+  download) must run off the event loop and report back through an `mpsc`
+  channel polled in `App::run`. The UI must never stall on I/O.
+
+## Error handling
+
+- Library code returns `anyhow::Result`; propagate context with
+  `.with_context(...)` where the message will reach a user.
+- User-facing failures belong in `app.status` (short, actionable). Do not let a
+  background failure panic the TUI.
+- The terminal is restored by a panic hook and on normal exit; keep both paths
+  intact when touching `App::run`.
+
+## Git and scope
+
+- Do not commit unless asked. When asked, follow the repository's existing
+  history style and the attribution footer provided in the session.
+- Keep changes focused: this repo values a small diff over opportunistic
+  refactors. If a refactor is warranted, do it as its own change with tests.
+
+## Windows
+
+Native support is a real target: mpv IPC and Discord use named pipes, and the
+release embeds `mpv.exe`. Anything using `std::os::unix::*`, raw Unix sockets,
+`0700`/`0600` semantics, or `/`-rooted paths needs a `#[cfg(windows)]` branch
+and a `cargo check --all-targets` that still passes.

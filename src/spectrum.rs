@@ -82,7 +82,10 @@ impl SpectrumAnalyzer {
         if looks_manifest && !can_ffmpeg {
             return None;
         }
-        if !is_http && !looks_manifest {
+        // Local files (`file://…`) are first-class: module streams that were
+        // materialized as a local manifest, and local media, both need the
+        // analyzer. Only require ffmpeg when the URL is a manifest.
+        if !is_http && !is_file && !looks_manifest {
             return None;
         }
         let frames = Arc::new(Mutex::new(VecDeque::<TimedFrame>::new()));
@@ -100,6 +103,9 @@ impl SpectrumAnalyzer {
         } else {
             None
         };
+        let hint_owned = format_hint
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
         std::thread::spawn(move || {
             if looks_manifest {
                 analyze_ffmpeg(
@@ -116,6 +122,7 @@ impl SpectrumAnalyzer {
                     &url,
                     &headers,
                     &ffmpeg,
+                    hint_owned.as_deref(),
                     &worker_frames,
                     &worker_stop,
                     &worker_child,
@@ -217,6 +224,7 @@ fn analyze_stream(
     url: &str,
     headers: &HashMap<String, String>,
     ffmpeg: &str,
+    format_hint: Option<&str>,
     out: &Arc<Mutex<VecDeque<TimedFrame>>>,
     stop: &Arc<AtomicBool>,
     child: &Arc<Mutex<Option<std::process::Child>>>,
@@ -224,42 +232,48 @@ fn analyze_stream(
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    let Some(client) = build_http_client() else {
-        return;
-    };
-    // 1) Stream-first: decode frames as audio arrives (< 0.5 s startup).
-    if let Some(resp) = open_response(&client, url, headers) {
-        let reader = StoppableReader {
-            inner: resp,
-            stop: stop.clone(),
-            read_bytes: 0,
-        };
-        let mss = symphonia::core::io::MediaSourceStream::new(
-            Box::new(symphonia::core::io::ReadOnlySource::new(reader))
-                as Box<dyn symphonia::core::io::MediaSource>,
-            symphonia::core::io::MediaSourceStreamOptions::default(),
-        );
-        if decode_mss_to_bands(mss, url, out, stop) {
-            return;
+    let is_file = url.trim().to_lowercase().starts_with("file://");
+    // A local file is already on disk: read it once and reuse the buffer for
+    // both attempts. Remote media is streamed first, then fetched a second
+    // time only if the container needs seeking.
+    if is_file {
+        if let Some(buf) = read_local_bounded(url) {
+            if !stop.load(Ordering::Relaxed)
+                && decode_buffer_to_bands(buf, url, format_hint, out, stop)
+            {
+                return;
+            }
         }
-    }
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-    // 2) Fallback for containers that require seeking (e.g. non-faststart MP4).
-    if let Some(resp) = open_response(&client, url, headers) {
-        let mut limited = std::io::Read::take(resp, MAX_BYTES as u64 + 1);
-        let mut buf = Vec::new();
-        if std::io::Read::read_to_end(&mut limited, &mut buf).is_ok()
-            && buf.len() <= MAX_BYTES
-            && !buf.is_empty()
-            && !stop.load(Ordering::Relaxed)
-        {
+    } else if let Some(client) = build_http_client() {
+        // 1) Stream-first: decode frames as audio arrives (< 0.5 s startup).
+        if let Some(resp) = open_response(&client, url, headers) {
+            let reader = StoppableReader {
+                inner: resp,
+                stop: stop.clone(),
+                read_bytes: 0,
+            };
             let mss = symphonia::core::io::MediaSourceStream::new(
-                Box::new(std::io::Cursor::new(buf)) as Box<dyn symphonia::core::io::MediaSource>,
+                Box::new(symphonia::core::io::ReadOnlySource::new(reader))
+                    as Box<dyn symphonia::core::io::MediaSource>,
                 symphonia::core::io::MediaSourceStreamOptions::default(),
             );
-            if decode_mss_to_bands(mss, url, out, stop) {
+            if decode_mss_to_bands(mss, extension_hint(url).or(format_hint), out, stop) {
+                return;
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // 2) Fallback for containers that require seeking (e.g. non-faststart MP4).
+        if let Some(resp) = open_response(&client, url, headers) {
+            let mut limited = std::io::Read::take(resp, MAX_BYTES as u64 + 1);
+            let mut buf = Vec::new();
+            if std::io::Read::read_to_end(&mut limited, &mut buf).is_ok()
+                && buf.len() <= MAX_BYTES
+                && !buf.is_empty()
+                && !stop.load(Ordering::Relaxed)
+                && decode_buffer_to_bands(buf, url, format_hint, out, stop)
+            {
                 return;
             }
         }
@@ -271,6 +285,114 @@ fn analyze_stream(
     if !ffmpeg.trim().is_empty() {
         analyze_ffmpeg(ffmpeg, url, headers, None, out, stop, child);
     }
+}
+
+/// Read a `file://` URL into memory, capped at [`MAX_BYTES`].
+fn read_local_bounded(url: &str) -> Option<Vec<u8>> {
+    let path = local_path(url)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > MAX_BYTES as u64 || meta.len() == 0 {
+        return None;
+    }
+    let mut f = std::fs::File::open(&path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    use std::io::Read as _;
+    (&mut f)
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() <= MAX_BYTES && !buf.is_empty()).then_some(buf)
+}
+
+/// `file:///a/b.flac` (and the `file:/a/b.flac` variant) → `/a/b.flac`.
+/// Only local paths are accepted — never a URL that could reach the network.
+fn local_path(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url
+        .trim()
+        .strip_prefix("file://")
+        .or_else(|| url.trim().strip_prefix("file:"))?;
+    // Drop a `localhost` authority if present, keep absolute/relative paths.
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let rest = percent_decode(rest);
+    if rest.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        // `file:///C:/x` → `C:/x`
+        let p = rest.strip_prefix('/').unwrap_or(&rest);
+        Some(std::path::PathBuf::from(p))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(std::path::PathBuf::from(rest))
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Probe + decode an in-memory buffer. Tries the URL suffix hint first, then
+/// the caller's format hint, then no hint at all — a mismatched extension (or
+/// an extensionless CDN URL) must not lose a perfectly decodable FLAC.
+fn decode_buffer_to_bands(
+    buf: Vec<u8>,
+    url: &str,
+    format_hint: Option<&str>,
+    out: &Arc<Mutex<VecDeque<TimedFrame>>>,
+    stop: &Arc<AtomicBool>,
+) -> bool {
+    let mut hints: Vec<Option<String>> = Vec::new();
+    if let Some(ext) = extension_hint(url) {
+        hints.push(Some(ext.to_string()));
+    }
+    if let Some(h) = format_hint.map(str::trim).filter(|h| !h.is_empty()) {
+        let h = h.to_lowercase();
+        if hints.iter().all(|x| x.as_deref() != Some(h.as_str())) {
+            hints.push(Some(h));
+        }
+    }
+    // The last entry is always the no-hint fallback; run it last and let it take
+    // ownership of the buffer so earlier attempts can borrow (no 200 MiB clone).
+    let last = hints.pop().unwrap_or(None);
+    for hint in hints {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mss = symphonia::core::io::MediaSourceStream::new(
+            Box::new(std::io::Cursor::new(buf.clone()))
+                as Box<dyn symphonia::core::io::MediaSource>,
+            symphonia::core::io::MediaSourceStreamOptions::default(),
+        );
+        if decode_mss_to_bands(mss, hint.as_deref(), out, stop) {
+            return true;
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mss = symphonia::core::io::MediaSourceStream::new(
+        Box::new(std::io::Cursor::new(buf)) as Box<dyn symphonia::core::io::MediaSource>,
+        symphonia::core::io::MediaSourceStreamOptions::default(),
+    );
+    decode_mss_to_bands(mss, last.as_deref(), out, stop)
 }
 
 /// Decode any URL/manifest ffmpeg understands into mono f32 PCM and feed the
@@ -390,7 +512,7 @@ fn analyze_ffmpeg(
 
 fn decode_mss_to_bands(
     mss: symphonia::core::io::MediaSourceStream,
-    url: &str,
+    hint_ext: Option<&str>,
     out: &Arc<Mutex<VecDeque<TimedFrame>>>,
     stop: &Arc<AtomicBool>,
 ) -> bool {
@@ -404,7 +526,7 @@ fn decode_mss_to_bands(
     codecs.register_audio_decoder::<symphonia_opus::OpusDecoder>();
 
     let mut hint = Hint::new();
-    if let Some(ext) = extension_hint(url) {
+    if let Some(ext) = hint_ext {
         hint.with_extension(ext);
     }
     let mut format = match symphonia::default::get_probe().probe(
@@ -532,29 +654,40 @@ pub fn spectrum_bands(mono: &[f32], sample_rate: u32) -> BandLevels {
         re[i] = *s as f64 * w;
     }
     fft_in_place(&mut re, &mut im);
-    // Power per band (log-spaced).
+    // Power per band (log-spaced), distributing each FFT bin between the two
+    // neighbouring bands instead of snapping to one. Snapping made narrow
+    // bars jump by whole bands between adjacent pixels; this keeps the
+    // spectrum continuous, which is what makes it read as an equalizer.
     let mut power = [0.0f64; BANDS];
-    let mut count = [0u32; BANDS];
+    let mut weight = [0.0f64; BANDS];
     let sr = sample_rate.max(8000) as f64;
     let log_lo = FMIN.log2();
     let log_span = FMAX.log2() - log_lo;
+    let last = (BANDS - 1) as f64;
     for k in 1..FFT_SIZE / 2 {
         let freq = k as f64 * sr / FFT_SIZE as f64;
         if freq < FMIN || freq > FMAX {
             continue;
         }
-        let b = (((freq.log2() - log_lo) / log_span) * BANDS as f64).floor() as usize;
-        let b = b.min(BANDS - 1);
-        power[b] += re[k] * re[k] + im[k] * im[k];
-        count[b] += 1;
+        let pos = (((freq.log2() - log_lo) / log_span) * last).clamp(0.0, last);
+        let lo = pos.floor() as usize;
+        let hi = (lo + 1).min(BANDS - 1);
+        let frac = pos - lo as f64;
+        let p = re[k] * re[k] + im[k] * im[k];
+        power[lo] += p * (1.0 - frac);
+        weight[lo] += 1.0 - frac;
+        if hi != lo {
+            power[hi] += p * frac;
+            weight[hi] += frac;
+        }
     }
     // Normalize by Hann-windowed full-scale sine power (N/4)^2 so 0 dBFS
     // lands at 0 dB instead of clipping every band to 1.0.
     let full_scale_power = (FFT_SIZE as f64 * 0.25).powi(2);
     let mut out = [0.0f32; BANDS];
     for b in 0..BANDS {
-        let avg = if count[b] > 0 {
-            power[b] / (count[b] as f64 * full_scale_power)
+        let avg = if weight[b] > 0.0 {
+            power[b] / (weight[b] * full_scale_power)
         } else {
             0.0
         };
@@ -659,5 +792,93 @@ mod tests {
     fn silence_maps_to_zero() {
         let bands = spectrum_bands(&vec![0.0; FFT_SIZE], 48_000);
         assert!(bands.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn local_path_handles_file_urls() {
+        assert_eq!(
+            local_path("file:///tmp/a b.flac").as_deref(),
+            Some(std::path::Path::new("/tmp/a b.flac"))
+        );
+        assert_eq!(
+            local_path("file:///tmp/a%20b.flac").as_deref(),
+            Some(std::path::Path::new("/tmp/a b.flac"))
+        );
+        assert_eq!(
+            local_path("file:/tmp/x.flac").as_deref(),
+            Some(std::path::Path::new("/tmp/x.flac"))
+        );
+        assert!(local_path("https://example.com/x.flac").is_none());
+        assert!(local_path("").is_none());
+    }
+
+    /// FLAC over HTTP: the common case for a lossless module stream.
+    #[tokio::test]
+    #[ignore = "network test; run with --ignored"]
+    async fn http_flac_yields_bands() {
+        let a = SpectrumAnalyzer::start(
+            "https://filesamples.com/samples/audio/flac/sample1.flac",
+            &HashMap::new(),
+            Some("flac"),
+            "ffmpeg",
+        )
+        .expect("analyzer starts");
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(250));
+            if a.spectrum_at(1.0).is_some() {
+                return;
+            }
+        }
+        panic!("no bands decoded after 10 s");
+    }
+
+    /// A local FLAC (module streams are materialized as `file://`): 6 s of a
+    /// 440 Hz sine must decode and land in band 8.
+    #[tokio::test]
+    #[ignore = "local file test; needs /tmp/spec_test/tone.flac"]
+    async fn file_url_flac_yields_bands() {
+        let a = SpectrumAnalyzer::start(
+            "file:///tmp/spec_test/tone.flac",
+            &HashMap::new(),
+            Some("flac"),
+            "ffmpeg",
+        )
+        .expect("file:// FLAC must be analyzable");
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(b) = a.spectrum_at(1.0) {
+                let peak = b
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                    .map(|(i, _)| i)
+                    .unwrap();
+                assert_eq!(peak, 8, "440 Hz lands in band 8: {b:?}");
+                assert!(b[8] > 0.3, "audible tone decoded: {b:?}");
+                return;
+            }
+        }
+        panic!("no bands decoded from a local FLAC");
+    }
+
+    /// TIDAL-style CDN URLs have no suffix: decoding must not depend on it.
+    #[tokio::test]
+    #[ignore = "local file test; needs /tmp/spec_test/audio_no_ext"]
+    async fn extensionless_file_without_hint_still_decodes() {
+        let a = SpectrumAnalyzer::start(
+            "file:///tmp/spec_test/audio_no_ext",
+            &HashMap::new(),
+            None,
+            "ffmpeg",
+        )
+        .expect("extensionless local audio must be analyzable");
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(b) = a.spectrum_at(1.0) {
+                assert!(b.iter().any(|v| *v > 0.3), "decoded without a hint: {b:?}");
+                return;
+            }
+        }
+        panic!("no bands decoded without an extension hint");
     }
 }

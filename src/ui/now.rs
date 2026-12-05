@@ -1,0 +1,91 @@
+//! Now Playing: cover art, synced lyrics, and the spectrum visualizer.
+
+use ratatui::{
+    layout::{Constraint, Direction, Layout},
+    style::Style,
+    widgets::{Block, Paragraph},
+    Frame,
+};
+
+use super::theme::*;
+use super::visualizer::{
+    big_spectrum, draw_lyrics_off, draw_synced_lyrics, spectrum_title, square_placeholder,
+};
+
+pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(area);
+
+    let cover_title = match &app.current {
+        Some(t) => format!("♪ {} — {}", t.title, t.artist_line()),
+        None => "♪ Nothing playing".to_string(),
+    };
+    let (pos, _) = app.progress();
+    let spec_title = spectrum_title(app);
+
+    // Text-only terminals (no Kitty/Sixel/iTerm2): hide the cover pane
+    // entirely and give all left-column space to a big multi-row spectrum.
+    if !crate::cover::full_image_support() {
+        let block = card(spec_title);
+        let inner = block.inner(cols[0]);
+        f.render_widget(block, cols[0]);
+        if inner.width >= 8 && inner.height >= 3 {
+            let rows = big_spectrum(app, inner.width as usize, inner.height as usize);
+            f.render_widget(Paragraph::new(rows), inner);
+        }
+        if app.cfg.ui.show_lyrics_pane {
+            draw_synced_lyrics(f, app, cols[1], pos);
+        } else {
+            draw_lyrics_off(f, cols[1]);
+        }
+        return;
+    }
+
+    // Left: big cover (all remaining space, min 6 rows) + EQ strip.
+    let spec_h = if cols[0].height >= 24 { 6 } else { 5 };
+    let left = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(spec_h)])
+        .split(cols[0]);
+
+    let has_cover = app.cover.lock().map(|s| s.proto.is_some()).unwrap_or(false);
+    if has_cover {
+        let block = card(cover_title.as_str());
+        let inner = block.inner(left[0]);
+        f.render_widget(block, left[0]);
+        // Pixel protocols write graphics outside ratatui's cell diff, so a
+        // previous frame's image is not cleared by the next one. Erase the
+        // area explicitly before drawing the current image.
+        f.render_widget(Block::default().style(Style::default().bg(BG)), inner);
+        if let Ok(mut slot) = app.cover.lock() {
+            crate::cover::render_cover(f, inner, slot.proto.as_mut());
+        }
+    } else {
+        let block = card(cover_title.as_str());
+        let inner = block.inner(left[0]);
+        f.render_widget(block, left[0]);
+        if inner.width >= 8 && inner.height >= 5 {
+            let rows = square_placeholder(inner.width as usize, inner.height as usize, "no cover");
+            f.render_widget(Paragraph::new(rows), inner);
+        }
+    }
+
+    // Compact multi-row spectrum. It used to be a 5-row card with a single
+    // line of glyphs inside, so it took space without looking like a spectrum.
+    let block = card(spec_title);
+    let inner = block.inner(left[1]);
+    f.render_widget(block, left[1]);
+    if inner.width >= 8 && inner.height >= 1 {
+        let rows = big_spectrum(app, inner.width as usize, inner.height as usize);
+        f.render_widget(Paragraph::new(rows), inner);
+    }
+
+    // Right: synced lyrics with current-line highlight, auto-scrolled.
+    if app.cfg.ui.show_lyrics_pane {
+        draw_synced_lyrics(f, app, cols[1], pos);
+    } else {
+        draw_lyrics_off(f, cols[1]);
+    }
+}

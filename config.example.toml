@@ -21,7 +21,8 @@ account_name = ""
 account_email = ""
 # Write listens into the YouTube Music account history (needs login).
 save_history = true
-# Seconds of playback before a listen is registered (ArchiveTune default: 30).
+# Seconds of playback before a listen is registered (ArchiveTune default: 30,
+# allowed range 1..=60).
 history_threshold_secs = 30
 visitor_data = ""
 

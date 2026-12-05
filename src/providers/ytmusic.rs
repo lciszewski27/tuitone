@@ -61,6 +61,10 @@ struct InnertubeClient {
     /// Supports cookie / SAPISIDHASH authentication (ArchiveTune
     /// `supportsCookieAuthentication`; only WEB_* clients do).
     cookie_auth: bool,
+    /// Sends `playbackContext.contentPlaybackContext.signatureTimestamp`
+    /// (ArchiveTune `useSignatureTimestamp`). YouTube's WEB_REMIX rejects
+    /// player requests that omit it with `UNPLAYABLE`.
+    use_signature_timestamp: bool,
 }
 
 const ANDROID_MUSIC: InnertubeClient = InnertubeClient {
@@ -70,6 +74,7 @@ const ANDROID_MUSIC: InnertubeClient = InnertubeClient {
     user_agent: ANDROID_MUSIC_UA,
     android: true,
     cookie_auth: false,
+    use_signature_timestamp: false,
 };
 const WEB_REMIX: InnertubeClient = InnertubeClient {
     name: "WEB_REMIX",
@@ -78,6 +83,7 @@ const WEB_REMIX: InnertubeClient = InnertubeClient {
     user_agent: WEB_REMIX_UA,
     android: false,
     cookie_auth: true,
+    use_signature_timestamp: true,
 };
 
 /// First non-empty value of a cookie by name (case-insensitive).
@@ -176,6 +182,70 @@ fn sapisid_hash(sapisid: &str, ts: u64) -> String {
     hex::encode(sha.finalize())
 }
 
+/// Resolve the YouTube player-JS `signatureTimestamp` the way ArchiveTune's
+/// NewPipe helper does: load the watch page, find the `base.js` player URL,
+/// then read `signatureTimestamp` out of that script.
+async fn fetch_signature_timestamp(http: &reqwest::Client) -> Option<u32> {
+    let page = http
+        .get("https://music.youtube.com/")
+        .header(reqwest::header::USER_AGENT, WEB_REMIX_UA)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let js_path = find_player_js_url(&page)?;
+    let js_url = if js_path.starts_with("http") {
+        js_path
+    } else if js_path.starts_with("//") {
+        format!("https:{js_path}")
+    } else {
+        format!(
+            "https://music.youtube.com{}",
+            ensure_leading_slash(&js_path)
+        )
+    };
+    let js = http
+        .get(&js_url)
+        .header(reqwest::header::USER_AGENT, WEB_REMIX_UA)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    parse_signature_timestamp(&js)
+}
+
+/// Pull the player JS URL out of the YouTube Music page HTML
+/// (`"jsUrl":"/s/player/…/base.js"`).
+fn find_player_js_url(html: &str) -> Option<String> {
+    const RE: &str = r#""jsUrl"\s*:\s*"([^"]+)""#;
+    let re = regex::Regex::new(RE).ok()?;
+    re.captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn ensure_leading_slash(p: &str) -> String {
+    if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("/{p}")
+    }
+}
+
+/// Extract `signatureTimestamp` from the player JS. `base.js` embeds it as
+/// `signatureTimestamp:NNNN` (also seen with `=` and with escaped quotes).
+fn parse_signature_timestamp(js: &str) -> Option<u32> {
+    const RE: &str = r#"signatureTimestamp\\?["']?\s*[:=]\s*\\?["']?(\d{4,8})"#;
+    let re = regex::Regex::new(RE).ok()?;
+    re.captures(js)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+}
+
 fn client_context(client: InnertubeClient, hl: &str, gl: &str) -> Value {
     let mut c = json!({
         "clientName": client.name,
@@ -208,6 +278,11 @@ pub struct YtMusic {
     account_name: String,
     account_email: String,
     ytdlp: String,
+    /// Player JS `signatureTimestamp`, resolved lazily and cached.
+    /// ArchiveTune (`NewPipe.signatureTimestamp`) always sends this on
+    /// WEB_REMIX player requests; without it YouTube replies `UNPLAYABLE`
+    /// with no `playbackTracking`, so history sync could never fire.
+    signature_timestamp: tokio::sync::OnceCell<Option<u32>>,
 }
 
 impl YtMusic {
@@ -241,6 +316,7 @@ impl YtMusic {
             account_name,
             account_email,
             ytdlp,
+            signature_timestamp: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -268,6 +344,46 @@ impl YtMusic {
             }
         }
         c
+    }
+
+    /// `signatureTimestamp` of the current YouTube player JS, resolved once
+    /// and cached. ArchiveTune gets the same value from
+    /// `YoutubeJavaScriptPlayerManager.getSignatureTimestamp` (NewPipe); it is
+    /// required by WEB_REMIX, and omitting it yields `UNPLAYABLE` responses
+    /// with no `playbackTracking` (i.e. no way to report history).
+    async fn signature_timestamp(&self) -> Option<u32> {
+        if let Some(sts) = self.signature_timestamp.get() {
+            return *sts;
+        }
+        // Never cache a transient failure; a later call retries the lookup.
+        // Racing initializations are harmless (the value is the same player).
+        let sts = fetch_signature_timestamp(&self.http).await?;
+        let _ = self.signature_timestamp.set(Some(sts));
+        Some(sts)
+    }
+
+    /// InnerTube player request body for `client` (ArchiveTune `PlayerBody`).
+    /// WEB clients additionally need the player-JS `signatureTimestamp`; the
+    /// Android client ignores it.
+    fn player_body(
+        &self,
+        video_id: &str,
+        client: InnertubeClient,
+        signature_timestamp: Option<u32>,
+    ) -> Value {
+        let mut cpc = json!({"html5Preference": "HTML5_PREF_WANTS"});
+        if client.use_signature_timestamp {
+            if let Some(sts) = signature_timestamp {
+                cpc["signatureTimestamp"] = json!(sts);
+            }
+        }
+        json!({
+            "context": self.context(client),
+            "videoId": video_id,
+            "racyCheckOk": true,
+            "contentCheckOk": true,
+            "playbackContext": {"contentPlaybackContext": cpc},
+        })
     }
 
     /// ArchiveTune `ytClient`: cookie + SAPISIDHASH / Bearer, auth user,
@@ -493,13 +609,8 @@ impl YtMusic {
     /// Related / "Up Next" radio tracks for a seed track (`RDAMVM<videoId>`
     /// via InnerTube `/youtubei/v1/next`, ArchiveTune `YouTube.next`).
     pub async fn fetch_related(&self, track: &Track) -> Result<Vec<Track>> {
-        let id = track.id.trim();
-        let is_video_id = id.len() == 11
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        let video_id = if is_video_id {
-            id.to_string()
+        let video_id = if let Some(vid) = video_id_like(&track.id) {
+            vid
         } else {
             let query = track.module_query();
             if query.trim().is_empty() {
@@ -568,7 +679,10 @@ impl YtMusic {
         let url = build_register_playback_url(tracking_url, &make_cpn())?;
         let mut h = self.headers_for(WEB_REMIX);
         h.remove(reqwest::header::CONTENT_TYPE);
-        h.insert("Accept", "*/*".parse().unwrap());
+        // ArchiveTune `ytPlaybackTrackingClient`: Accept json, the telemetry
+        // Accept-Language/Cache-Control pair, and `prettyPrint=false`.
+        h.insert(reqwest::header::ACCEPT, "application/json".parse().unwrap());
+        h.insert("Accept-Language", "en-US,en;q=0.9".parse().unwrap());
         h.insert("Cache-Control", "no-cache".parse().unwrap());
         let resp = self
             .http
@@ -595,13 +709,33 @@ impl YtMusic {
         } else {
             [ANDROID_MUSIC, WEB_REMIX]
         };
+        // ArchiveTune resolves the telemetry URL from the player response even
+        // when the playable format has to come from NewPipe/yt-dlp (Web
+        // clients return ciphered-only formats). Keep it across the fallback
+        // instead of dropping the listen just because the stream path differs.
+        let mut playback_tracking: Option<String> = None;
         for client in clients {
-            match self.player_stream_with(video_id, client).await {
-                Ok(mut info) => {
+            match self.player_response_with(video_id, client).await {
+                Ok((Some(mut info), tracking)) => {
+                    playback_tracking = playback_tracking.or(tracking);
+                    // History is an account feature: only attach the telemetry
+                    // URL when signed in, otherwise the report would just fail
+                    // with "not signed in" on every retry.
                     if info.playback_tracking.is_none() && self.is_logged_in() {
-                        info.playback_tracking = self.fetch_playback_tracking(video_id).await;
+                        info.playback_tracking = match playback_tracking.take() {
+                            Some(url) => Some(url),
+                            None => self.fetch_playback_tracking(video_id).await,
+                        };
                     }
                     return Ok(info);
+                }
+                Ok((None, tracking)) => {
+                    playback_tracking = playback_tracking.or(tracking);
+                    last_err = format!("{}: ciphered formats need decipher", client.name);
+                    tracing::debug!(
+                        "InnerTube {} for {video_id}: ciphered formats need decipher",
+                        client.name
+                    );
                 }
                 Err(e) => {
                     last_err = format!("{e:#}");
@@ -614,7 +748,10 @@ impl YtMusic {
             format!("all InnerTube clients failed ({last_err}); yt-dlp fallback also failed")
         })?;
         if info.playback_tracking.is_none() && self.is_logged_in() {
-            info.playback_tracking = self.fetch_playback_tracking(video_id).await;
+            info.playback_tracking = match playback_tracking {
+                Some(url) => Some(url),
+                None => self.fetch_playback_tracking(video_id).await,
+            };
         }
         Ok(info)
     }
@@ -622,19 +759,44 @@ impl YtMusic {
     /// Look the track up on YouTube Music and return its telemetry URL.
     /// Used when the stream came from a module/other provider but the listen
     /// should still be recorded in the signed-in YouTube Music history.
+    ///
+    /// ArchiveTune reports history for any source "keyed off the YouTube
+    /// video id", so a track that already carries an 11-char video id (e.g. a
+    /// reused YouTube id) is asked for directly; everything else goes through
+    /// a title/artist/duration search+match to find the equivalent video.
     pub async fn playback_tracking_for(&self, track: &Track) -> Result<Option<String>> {
         if !self.is_logged_in() {
             return Ok(None);
+        }
+        if let Some(vid) = video_id_like(&track.id) {
+            if let Some(url) = self.fetch_playback_tracking(&vid).await {
+                return Ok(Some(url));
+            }
         }
         let query = track.module_query();
         if query.trim().is_empty() {
             return Ok(None);
         }
-        let found = self.search_filtered(&query, Some(FILTER_SONG)).await?;
-        let Some(best) = pick_best_track(&found.tracks, track) else {
+        // Song-filtered first; if that misses, retry unfiltered, exactly like
+        // ArchiveTune's `playerResponseForMetadata` fallback in practice.
+        let mut best = None;
+        for params in [Some(FILTER_SONG), None] {
+            let found = match self.search_filtered(&query, params).await {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::debug!("history lookup search failed: {e:#}");
+                    continue;
+                }
+            };
+            if let Some(m) = pick_best_track(&found.tracks, track) {
+                best = Some(m.id.clone());
+                break;
+            }
+        }
+        let Some(video_id) = best else {
             return Ok(None);
         };
-        Ok(self.fetch_playback_tracking(&best.id).await)
+        Ok(self.fetch_playback_tracking(&video_id).await)
     }
 
     /// Authenticated WEB_REMIX player request used only to grab the
@@ -644,13 +806,8 @@ impl YtMusic {
         if !self.is_logged_in() {
             return None;
         }
-        let body = json!({
-            "context": self.context(WEB_REMIX),
-            "videoId": video_id,
-            "racyCheckOk": true,
-            "contentCheckOk": true,
-            "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
-        });
+        let sts = self.signature_timestamp().await;
+        let body = self.player_body(video_id, WEB_REMIX, sts);
         let r: Value = self
             .http
             .post(PLAYER_URL)
@@ -665,18 +822,22 @@ impl YtMusic {
         playback_tracking_from(&r)
     }
 
-    async fn player_stream_with(
+    /// POST a player request for `client` and parse it into
+    /// `(playable direct format?, playbackTracking URL)`. The tracking URL is
+    /// returned independently of whether a direct format exists, because
+    /// history sync only needs the id (the stream itself may come from
+    /// yt-dlp).
+    async fn player_response_with(
         &self,
         video_id: &str,
         client: InnertubeClient,
-    ) -> Result<StreamInfo> {
-        let body = json!({
-            "context": self.context(client),
-            "videoId": video_id,
-            "racyCheckOk": true,
-            "contentCheckOk": true,
-            "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
-        });
+    ) -> Result<(Option<StreamInfo>, Option<String>)> {
+        let sts = if client.use_signature_timestamp {
+            self.signature_timestamp().await
+        } else {
+            None
+        };
+        let body = self.player_body(video_id, client, sts);
         let r: Value = self
             .http
             .post(PLAYER_URL)
@@ -738,7 +899,7 @@ impl YtMusic {
                 .unwrap_or(300);
             let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_secs.max(60) * 1000;
             let playback_tracking = playback_tracking_from(&r);
-            return Ok(StreamInfo {
+            let info = StreamInfo {
                 url,
                 mime_type: b["mimeType"].as_str().map(|s| s.to_string()),
                 codecs: b["audioQuality"]
@@ -754,18 +915,18 @@ impl YtMusic {
                 expires_at_ms: Some(expires_at_ms),
                 resolved_by: format!("ytmusic:{}", client.name),
                 format_hint: None,
-                playback_tracking,
-            });
+                playback_tracking: None,
+            };
+            return Ok((Some(info), playback_tracking));
         }
-        if ciphered > 0 {
-            // Like NewPipeUtils.getStreamUrl: would decipher `s` + `n` here.
-            // tuitone delegates that to yt-dlp instead of embedding player JS.
-            anyhow::bail!(
-                "{}: only ciphered formats ({ciphered}), needs decipher",
-                client.name
-            );
+        // No direct URL: the stream will have to come from yt-dlp (our NewPipe
+        // equivalent, which deciphers `s`/`n`). Return the tracking URL anyway —
+        // ArchiveTune reports the listen from the player response regardless of
+        // which path actually produced the audio.
+        if ciphered == 0 {
+            anyhow::bail!("{}: no audio formats", client.name);
         }
-        anyhow::bail!("{}: no audio formats", client.name)
+        Ok((None, playback_tracking_from(&r)))
     }
 
     /// Fallback: `yt-dlp -f bestaudio/best -g "https://music.youtube.com/watch?v=ID"`.
@@ -1110,6 +1271,17 @@ fn collect_panel_videos(v: &Value, acc: &mut Vec<Value>) {
     }
 }
 
+/// A YouTube video id if `id` already looks like one (11 URL-safe chars),
+/// so history/radio lookups can skip the search+match round trip.
+fn video_id_like(id: &str) -> Option<String> {
+    let id = id.trim();
+    (id.len() == 11
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then(|| id.to_string())
+}
+
 /// Extract unique playable tracks from an `FEmusic_history` browse response.
 fn parse_history(v: &Value) -> Vec<Track> {
     let mut tracks: Vec<Track> = Vec::new();
@@ -1216,6 +1388,7 @@ fn build_register_playback_url(tracking_url: &str, cpn: &str) -> Result<reqwest:
         qp.append_pair("ver", "2");
         qp.append_pair("c", WEB_REMIX.name);
         qp.append_pair("cpn", cpn);
+        qp.append_pair("prettyPrint", "false");
     }
     Ok(url)
 }
@@ -1843,6 +2016,51 @@ mod tests {
         assert!(pairs.contains(&("c".into(), "WEB_REMIX".into())));
         assert!(pairs.contains(&("cpn".into(), "AbCdEfGhIjKlMnOp".into())));
         assert!(pairs.contains(&("docid".into(), "abc".into())));
+        assert!(pairs.contains(&("prettyPrint".into(), "false".into())));
+    }
+
+    #[test]
+    fn signature_timestamp_parses_from_player_js() {
+        // Shapes seen in base.js across player builds.
+        assert_eq!(
+            parse_signature_timestamp("signatureTimestamp:20788"),
+            Some(20788)
+        );
+        assert_eq!(
+            parse_signature_timestamp(r#"signatureTimestamp\:20788"#),
+            Some(20788)
+        );
+        assert_eq!(
+            parse_signature_timestamp(r#""signatureTimestamp":20788"#),
+            Some(20788)
+        );
+        assert_eq!(
+            parse_signature_timestamp(r#"signatureTimestamp="20788""#),
+            Some(20788)
+        );
+        assert_eq!(parse_signature_timestamp("no marker here"), None);
+        assert_eq!(parse_signature_timestamp("signatureTimestamp:12"), None);
+    }
+
+    #[test]
+    fn player_js_url_is_extracted_from_page() {
+        let html = r#"{"jsUrl":"/s/player/05692067/player_es6.vflset/en_US/base.js"}"#;
+        assert_eq!(
+            find_player_js_url(html).as_deref(),
+            Some("/s/player/05692067/player_es6.vflset/en_US/base.js")
+        );
+        assert_eq!(find_player_js_url("<html></html>"), None);
+        assert_eq!(ensure_leading_slash("s/player/x.js"), "/s/player/x.js");
+        assert_eq!(ensure_leading_slash("/s/player/x.js"), "/s/player/x.js");
+    }
+
+    #[test]
+    fn video_id_like_accepts_only_playable_ids() {
+        assert_eq!(video_id_like("pTYIf2pkxzQ").as_deref(), Some("pTYIf2pkxzQ"));
+        assert_eq!(video_id_like("dQw4w9WgXcQ"), Some("dQw4w9WgXcQ".into()));
+        assert_eq!(video_id_like("123456789012"), None);
+        assert_eq!(video_id_like("tidal:12345"), None);
+        assert_eq!(video_id_like("short"), None);
     }
 
     #[test]
@@ -2023,6 +2241,110 @@ mod tests {
             .await
             .expect("more albums");
         assert!(!more_albums.albums.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "network test; run manually with --ignored (needs yt-dlp)"]
+    async fn live_stream_fallback_keeps_history_tracking() {
+        // The real playback resolution: WEB_REMIX player responses are
+        // ciphered-only here, so the audio URL comes from yt-dlp — but the
+        // history-tracking URL from the player response must survive.
+        //
+        // Anonymous accounts have no history to write to, so the tracking URL
+        // is intentionally only attached when signed in; this test asserts the
+        // URL itself is present in the player response (independent of auth)
+        // and that the playback resolution carries it through when it is.
+        let y = YtMusic::new(
+            "en".into(),
+            "US",
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+            "yt-dlp".into(),
+            20,
+        )
+        .unwrap();
+        let tracks = y
+            .search_filtered("Nothing Else Matters - Metallica", Some(FILTER_SONG))
+            .await
+            .expect("search")
+            .tracks;
+        let video_id = tracks.first().expect("a song result").id.clone();
+        let info = y.player_stream(&video_id).await.expect("stream");
+        assert!(info.url.starts_with("http"), "playable URL: {}", info.url);
+        assert_eq!(
+            info.playback_tracking, None,
+            "anonymous playback must not attach a history URL"
+        );
+        let (_, tracking) = y
+            .player_response_with(&video_id, WEB_REMIX)
+            .await
+            .expect("WEB_REMIX response");
+        assert!(
+            tracking.is_some(),
+            "player response still carries the telemetry URL"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "network test; run manually with --ignored (ArchiveTune history sync)"]
+    async fn live_player_returns_history_tracking_url() {
+        // The whole ArchiveTune history-sync chain with the real provider:
+        // player JS signatureTimestamp → WEB_REMIX player request → a
+        // playbackTracking.videostatsPlaybackUrl to report the listen with.
+        let y = YtMusic::new(
+            "en".into(),
+            "US",
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+            "yt-dlp".into(),
+            20,
+        )
+        .unwrap();
+        let sts = y
+            .signature_timestamp()
+            .await
+            .expect("player JS signatureTimestamp");
+        assert!((1000..=999_999).contains(&sts));
+
+        let tracks = y
+            .search_filtered("Nothing Else Matters - Metallica", Some(FILTER_SONG))
+            .await
+            .expect("search")
+            .tracks;
+        let video_id = tracks.first().expect("a song result").id.clone();
+        // WEB_REMIX usually returns ciphered-only formats (the stream falls
+        // back to yt-dlp), but its player response must still carry the
+        // playbackTracking URL — that is what history sync is keyed on.
+        let (stream, tracking) = y
+            .player_response_with(&video_id, WEB_REMIX)
+            .await
+            .expect("WEB_REMIX player response");
+        let tracking = tracking.expect("player response must carry playbackTracking");
+        if let Some(info) = stream {
+            assert_eq!(
+                info.playback_tracking, None,
+                "tracking is returned separately"
+            );
+        }
+        let url = build_register_playback_url(&tracking, "AbCdEfGhIjKlMnOp").expect("tracking URL");
+        assert_eq!(url.host_str(), Some("music.youtube.com"));
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(pairs.contains(&("c".into(), "WEB_REMIX".into())));
+        assert!(pairs.contains(&("cpn".into(), "AbCdEfGhIjKlMnOp".into())));
+        assert!(pairs.contains(&("prettyPrint".into(), "false".into())));
     }
 
     #[test]

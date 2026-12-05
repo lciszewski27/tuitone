@@ -654,8 +654,8 @@ async fn main() -> Result<()> {
                 &cfg.spectrum.ffmpeg_binary,
             ) {
                 None => {
-                    println!("skipped: unsupported/non-HTTP URL, or a manifest without an ffmpeg decoder configured");
-                    println!("hint: pass a direct audio URL, set [spectrum] ffmpeg_binary, or check the format hint");
+                    println!("skipped: unsupported URL, or a manifest without an ffmpeg decoder configured");
+                    println!("hint: pass an http(s):// or file:// audio URL, set [spectrum] ffmpeg_binary, or check the format hint");
                 }
                 Some(a) => {
                     println!("analyzing (10s max, Ctrl-C to stop)…");
