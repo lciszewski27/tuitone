@@ -47,7 +47,9 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                     .bg(ACCENT2)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(DIM)
+                // SUBTEXT (not DIM) for inactive tabs: readable at a
+                // glance without competing with the active pill.
+                Style::default().fg(SUBTEXT)
             },
         ));
         spans.push(Span::raw(" "));
@@ -64,7 +66,13 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .add_modifier(Modifier::BOLD),
         ));
     } else if app.history_syncing {
-        right.push(Span::styled(" ↻ syncing ", Style::default().fg(ACCENT)));
+        right.push(Span::styled(
+            " ↻ syncing ",
+            Style::default()
+                .fg(ACCENT)
+                .bg(SURFACE)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();

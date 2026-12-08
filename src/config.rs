@@ -44,6 +44,8 @@ pub struct Config {
     pub lyrics: LyricsConfig,
     #[serde(default)]
     pub spectrum: SpectrumConfig,
+    #[serde(default)]
+    pub mpris: MprisConfig,
 }
 
 fn d_provider() -> String {
@@ -280,6 +282,21 @@ impl Default for SpectrumConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MprisConfig {
+    /// Publish playback on the D-Bus session bus as
+    /// `org.mpris.MediaPlayer2.tuitone` (GNOME/KDE media controls, media
+    /// keys, `playerctl`). Linux only; ignored on other platforms and
+    /// when running with `--no-player`.
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+}
+impl Default for MprisConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -291,6 +308,7 @@ impl Default for Config {
             discord: DiscordConfig::default(),
             lyrics: LyricsConfig::default(),
             spectrum: SpectrumConfig::default(),
+            mpris: MprisConfig::default(),
         }
     }
 }

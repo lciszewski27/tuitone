@@ -13,9 +13,21 @@ use super::visualizer::{
 };
 
 pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
+    // Side-by-side cover+lyrics needs ~90 cells; below that the panes
+    // stack (cover/spectrum on top, lyrics below) instead of squeezing
+    // both columns — same rule as Settings/Library (AGENTS.md UI rule 2).
+    let wide = area.width >= 90;
     let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .direction(if wide {
+            Direction::Horizontal
+        } else {
+            Direction::Vertical
+        })
+        .constraints(if wide {
+            [Constraint::Percentage(45), Constraint::Percentage(55)]
+        } else {
+            [Constraint::Percentage(52), Constraint::Min(5)]
+        })
         .split(area);
 
     let cover_title = match &app.current {
@@ -43,16 +55,30 @@ pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratat
         return;
     }
 
-    // Left: big cover (all remaining space, min 6 rows) + EQ strip.
-    let spec_h = if cols[0].height >= 24 { 6 } else { 5 };
+    // Left: big cover (all remaining space) + EQ strip. The strip shrinks
+    // on short panes (stacked layout) so the cover keeps ≥3 rows; on very
+    // short panes the cover card is dropped entirely and the spectrum
+    // takes the whole left pane instead of an empty bordered box.
+    let show_cover = cols[0].height >= 10;
+    let spec_h = if cols[0].height >= 24 {
+        6
+    } else if cols[0].height >= 14 {
+        5
+    } else {
+        3
+    };
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(spec_h)])
+        .constraints(if show_cover {
+            [Constraint::Min(4), Constraint::Length(spec_h)]
+        } else {
+            [Constraint::Length(0), Constraint::Min(3)]
+        })
         .split(cols[0]);
 
     let has_cover = app.cover.lock().map(|s| s.proto.is_some()).unwrap_or(false);
     if has_cover {
-        let block = card(cover_title.as_str());
+        let block = card(fit_title(&cover_title, None, left[0].width));
         let inner = block.inner(left[0]);
         f.render_widget(block, left[0]);
         // Pixel protocols write graphics outside ratatui's cell diff, so a
@@ -63,7 +89,7 @@ pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratat
             crate::cover::render_cover(f, inner, slot.proto.as_mut());
         }
     } else {
-        let block = card(cover_title.as_str());
+        let block = card(fit_title(&cover_title, None, left[0].width));
         let inner = block.inner(left[0]);
         f.render_widget(block, left[0]);
         if inner.width >= 8 && inner.height >= 5 {

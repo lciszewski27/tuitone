@@ -97,11 +97,10 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         format!(" · {}", account_name.trim())
     };
     f.render_widget(
-        Paragraph::new(search_prompt(app, cols[0].width)).block(card(fit_title(
-            &format!("YouTube Music{account}"),
-            None,
-            cols[0].width,
-        ))),
+        Paragraph::new(search_prompt(app, cols[0].width)).block(card_state(
+            fit_title(&format!("YouTube Music{account}"), None, cols[0].width),
+            app.input_mode,
+        )),
         cols[0],
     );
 
@@ -182,26 +181,33 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .map(|(i, t)| {
                     let cur = app.current.as_ref().map(|c| c.id == t.id).unwrap_or(false);
                     let sel = i == app.sel_track;
-                    let marker = if cur { "▶" } else { " " };
+                    let glyph = playing_glyph(app, cur);
                     let style = if sel {
                         Style::default().bg(SEL_BG).fg(Color::White)
                     } else {
                         Style::default().fg(TEXT)
                     };
-                    let row = Line::from(vec![
+                    // Secondary text brightens on the selected row — DIM
+                    // on SEL_BG was hard to read.
+                    let artist_style = Style::default().fg(if sel { SUBTEXT } else { DIM });
+                    let spans = vec![
                         Span::styled(
-                            format!("{marker} {:>2}  ", i + 1),
+                            format!("{glyph} {:>2}  ", i + 1),
                             Style::default().fg(if cur { GOOD } else { DIM }),
                         ),
                         Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                         Span::raw("  "),
-                        Span::styled(t.artist_line(), Style::default().fg(DIM)),
-                        Span::raw("  "),
-                        Span::styled(
-                            format!("[{}]", t.duration_str()),
+                        Span::styled(t.artist_line(), artist_style),
+                    ];
+                    let row = match row_duration(app, t, cur) {
+                        Some(d) => Line::from(right_aligned_duration(
+                            spans,
+                            &d,
                             Style::default().fg(ACCENT2),
-                        ),
-                    ]);
+                            list_area.width.saturating_sub(2) as usize,
+                        )),
+                        None => Line::from(spans),
+                    };
                     ListItem::new(row).style(style)
                 })
                 .collect();
@@ -212,11 +218,14 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
             } else {
                 items
             })
-            .block(card(fit_title(
-                &format!("Results ({})", app.results.tracks.len()),
-                Some("Enter play · a queue · scroll loads more"),
-                list_area.width,
-            )))
+            .block(card_state(
+                fit_title(
+                    &format!("Results ({})", app.results.tracks.len()),
+                    Some("Enter play · a queue · scroll loads more"),
+                    list_area.width,
+                ),
+                !app.input_mode,
+            ))
             .highlight_style(Style::default().bg(SEL_BG));
             f.render_widget(list, list_area);
         }
@@ -230,17 +239,30 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .skip(start)
                 .take(visible.max(1))
                 .map(|(i, a)| {
-                    let style = if i == app.sel_album {
+                    let sel = i == app.sel_album;
+                    let style = if sel {
                         Style::default().bg(SEL_BG).fg(Color::White)
                     } else {
                         Style::default().fg(TEXT)
                     };
-                    ListItem::new(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
                         Span::styled(a.title.clone(), style.add_modifier(Modifier::BOLD)),
-                        dim_span(format!("  — {}", a.artists.join(", "))),
-                    ]))
-                    .style(style)
+                    ];
+                    let mut meta = a.artists.join(", ");
+                    if let Some(y) = a.year {
+                        if !meta.is_empty() {
+                            meta.push_str(" · ");
+                        }
+                        meta.push_str(&y.to_string());
+                    }
+                    if !meta.is_empty() {
+                        spans.push(Span::styled(
+                            format!("  — {meta}"),
+                            Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans)).style(style)
                 })
                 .collect();
             f.render_widget(
@@ -249,11 +271,14 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 } else {
                     items
                 })
-                .block(card(fit_title(
-                    &format!("Albums ({})", app.results.albums.len()),
-                    Some("scroll loads more"),
-                    list_area.width,
-                ))),
+                .block(card_state(
+                    fit_title(
+                        &format!("Albums ({})", app.results.albums.len()),
+                        Some("scroll loads more"),
+                        list_area.width,
+                    ),
+                    !app.input_mode,
+                )),
                 list_area,
             );
         }
@@ -285,11 +310,14 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 } else {
                     items
                 })
-                .block(card(fit_title(
-                    &format!("Artists ({})", app.results.artists.len()),
-                    Some("scroll loads more"),
-                    list_area.width,
-                ))),
+                .block(card_state(
+                    fit_title(
+                        &format!("Artists ({})", app.results.artists.len()),
+                        Some("scroll loads more"),
+                        list_area.width,
+                    ),
+                    !app.input_mode,
+                )),
                 list_area,
             );
         }
@@ -303,16 +331,31 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .skip(start)
                 .take(visible.max(1))
                 .map(|(i, p)| {
-                    let style = if i == app.sel_playlist {
+                    let sel = i == app.sel_playlist;
+                    let style = if sel {
                         Style::default().bg(SEL_BG).fg(Color::White)
                     } else {
                         Style::default().fg(TEXT)
                     };
-                    ListItem::new(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(format!("{:>2}  ▤ ", i + 1), Style::default().fg(DIM)),
                         Span::styled(p.title.clone(), style),
-                    ]))
-                    .style(style)
+                    ];
+                    // Author / track count were parsed but never shown.
+                    let mut meta: Vec<String> = Vec::new();
+                    if let Some(a) = p.author.as_ref().filter(|s| !s.trim().is_empty()) {
+                        meta.push(a.clone());
+                    }
+                    if let Some(n) = p.track_count {
+                        meta.push(format!("{n} tracks"));
+                    }
+                    if !meta.is_empty() {
+                        spans.push(Span::styled(
+                            format!("  — {}", meta.join(" · ")),
+                            Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans)).style(style)
                 })
                 .collect();
             f.render_widget(
@@ -321,11 +364,14 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 } else {
                     items
                 })
-                .block(card(fit_title(
-                    &format!("Playlists ({})", app.results.playlists.len()),
-                    Some("scroll loads more"),
-                    list_area.width,
-                ))),
+                .block(card_state(
+                    fit_title(
+                        &format!("Playlists ({})", app.results.playlists.len()),
+                        Some("scroll loads more"),
+                        list_area.width,
+                    ),
+                    !app.input_mode,
+                )),
                 list_area,
             );
         }
@@ -333,12 +379,14 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     draw_search_preview(f, app, preview_area);
 }
 
-/// Discover view shown when the search box is empty: recent searches,
-/// local listening history, and starter queries if the user is new.
+/// Discover view shown when the search box is empty: recent searches
+/// (left) and For-you picks (right, full height). Listening history
+/// deliberately does not live here — Library (`4`) is its home, and
+/// duplicating it in a third of the landing page just crowded the picks.
 fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(area);
 
     // Tab switches the focused pane; ↑/↓ moves the cursor inside it.
@@ -361,7 +409,7 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if on { " ▶  " } else { " ⌕  " },
+                    if on { " ▶  " } else { " ›  " },
                     Style::default().fg(if on { ACCENT } else { ACCENT2 }),
                 ),
                 Span::styled(q.clone(), style.add_modifier(Modifier::BOLD)),
@@ -390,12 +438,9 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
 
     let logged_in =
         !app.cfg.ytmusic.cookie.trim().is_empty() || !app.cfg.ytmusic.auth_token.trim().is_empty();
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(cols[1]);
 
     // "For you": personalized picks when signed in, trending otherwise.
+    // Full right column — no second pane competing for the height.
     let mut picks: Vec<ListItem> = Vec::new();
     if app.home.is_empty() {
         let msg = if app.home_loading {
@@ -406,30 +451,68 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             "No picks right now — sign in for personal recommendations."
         };
         picks.push(ListItem::new(Line::from(dim_span(msg))));
+        if logged_in {
+            let who = if app.cfg.ytmusic.account_name.trim().is_empty() {
+                "your account".to_string()
+            } else {
+                app.cfg.ytmusic.account_name.clone()
+            };
+            picks.push(ListItem::new(Line::from(vec![
+                dim_span("Signed in as "),
+                Span::styled(who, Style::default().fg(GOOD)),
+                dim_span(" — plays sync to YouTube Music history (Library → History)."),
+            ])));
+        }
     } else {
-        let visible = right[0].height.saturating_sub(2) as usize;
+        let visible = cols[1].height.saturating_sub(2) as usize;
         let start = scroll_start(app.home.len(), app.home_sel, visible);
         for (i, t) in app.home.iter().enumerate().skip(start).take(visible.max(1)) {
             let on = foryou_focus && i == app.home_sel;
+            let cur = app.current.as_ref().map(|c| c.id == t.id).unwrap_or(false);
             let style = if on {
                 Style::default().bg(SEL_BG).fg(Color::White)
             } else {
                 Style::default().fg(TEXT)
             };
-            picks.push(
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("{} {:>2}  ", if on { "▶" } else { " " }, i + 1),
-                        Style::default().fg(if on { ACCENT } else { DIM }),
-                    ),
-                    Span::styled(
-                        t.title.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    dim_span(format!("  — {}", t.artist_line())),
-                ]))
-                .style(style),
-            );
+            // Marker slot (3 cells): animated eq for the playing track,
+            // › for the keyboard selection, blank otherwise.
+            let marker = if cur {
+                playing_glyph(app, true)
+            } else if on {
+                "›  "
+            } else {
+                "   "
+            };
+            let spans = vec![
+                Span::styled(
+                    format!("{marker} {:>2}  ", i + 1),
+                    Style::default().fg(if cur {
+                        GOOD
+                    } else if on {
+                        ACCENT
+                    } else {
+                        DIM
+                    }),
+                ),
+                Span::styled(
+                    t.title.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  — {}", t.artist_line()),
+                    Style::default().fg(if on { SUBTEXT } else { DIM }),
+                ),
+            ];
+            let line = match row_duration(app, t, cur) {
+                Some(d) => Line::from(right_aligned_duration(
+                    spans,
+                    &d,
+                    Style::default().fg(ACCENT2),
+                    cols[1].width.saturating_sub(2) as usize,
+                )),
+                None => Line::from(spans),
+            };
+            picks.push(ListItem::new(line).style(style));
         }
     }
     let picks_title = if logged_in {
@@ -445,52 +528,7 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             ),
             foryou_focus,
         )),
-        right[0],
-    );
-
-    let mut played: Vec<ListItem> = app
-        .history
-        .iter()
-        .take(8)
-        .map(|t| {
-            ListItem::new(Line::from(vec![
-                Span::styled("  ♪  ", Style::default().fg(GOOD)),
-                Span::styled(
-                    t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                ),
-                dim_span(format!("  — {}", t.artist_line())),
-            ]))
-        })
-        .collect();
-    if played.is_empty() {
-        played.push(ListItem::new(Line::from(dim_span(
-            "Play anything and it will show up here.",
-        ))));
-        if logged_in {
-            let who = if app.cfg.ytmusic.account_name.trim().is_empty() {
-                "your account".to_string()
-            } else {
-                app.cfg.ytmusic.account_name.clone()
-            };
-            played.push(ListItem::new(Line::from(vec![
-                dim_span("Signed in as "),
-                Span::styled(who, Style::default().fg(GOOD)),
-                dim_span(" — plays sync to YouTube Music history."),
-            ])));
-        } else {
-            played.push(ListItem::new(Line::from(dim_span(
-                "Sign in to sync history: tuitone login",
-            ))));
-        }
-    }
-    f.render_widget(
-        List::new(played).block(card(if logged_in {
-            "Recently played · synced"
-        } else {
-            "Recently played · local"
-        })),
-        right[1],
+        cols[1],
     );
 }
 
@@ -523,21 +561,40 @@ fn draw_suggestions(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
         };
         let line = if i < query_count {
             Line::from(vec![
-                Span::styled("  ⌕  ", Style::default().fg(ACCENT2)),
+                Span::styled("  ›    ", Style::default().fg(ACCENT2)),
                 Span::styled(app.suggestions.queries[i].clone(), style),
             ])
         } else {
             let t = &app.suggestions.items[i - query_count];
-            Line::from(vec![
-                Span::styled("  ♪  ", Style::default().fg(GOOD)),
-                Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
-                dim_span(format!("  — {}", t.artist_line())),
-                Span::raw("  "),
-                Span::styled(
-                    format!("[{}]", t.duration_str()),
+            let cur = app.current.as_ref().map(|c| c.id == t.id).unwrap_or(false);
+            let slot = if cur {
+                playing_glyph(app, true)
+            } else {
+                "♪  "
+            };
+            match row_duration(app, t, cur) {
+                Some(d) => Line::from(right_aligned_duration(
+                    vec![
+                        Span::styled(format!("  {slot}  "), Style::default().fg(GOOD)),
+                        Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            format!("  — {}", t.artist_line()),
+                            Style::default().fg(if on { SUBTEXT } else { DIM }),
+                        ),
+                    ],
+                    &d,
                     Style::default().fg(ACCENT2),
-                ),
-            ])
+                    area.width.saturating_sub(2) as usize,
+                )),
+                None => Line::from(vec![
+                    Span::styled(format!("  {slot}  "), Style::default().fg(GOOD)),
+                    Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("  — {}", t.artist_line()),
+                        Style::default().fg(if on { SUBTEXT } else { DIM }),
+                    ),
+                ]),
+            }
         };
         rows.push(ListItem::new(line).style(style));
     }

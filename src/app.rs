@@ -11,7 +11,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 /// Rows on the Settings screen (booleans + steppers).
-pub const SETTINGS_ROWS: usize = 9;
+pub const SETTINGS_ROWS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -132,6 +132,15 @@ pub struct App {
     history_tx: tokio::sync::mpsc::UnboundedSender<Result<Vec<Track>>>,
     history_rx: tokio::sync::mpsc::UnboundedReceiver<Result<Vec<Track>>>,
     pub history_syncing: bool,
+    /// True when the in-flight history sync was triggered manually (`r`
+    /// in Library): its result then owns the status line. The automatic
+    /// startup sync stays quiet unless the session turned out dead.
+    history_sync_manual: bool,
+    /// The saved YT Music session is no longer recognized by the server
+    /// (detected via history sync, which now verifies the session). While
+    /// set, listen registration is skipped instead of retrying a dead
+    /// credential every 30 s; restart after `tuitone login` to clear it.
+    ytmusic_session_dead: bool,
     /// Remote autocomplete for the search box (debounced, stale replies dropped).
     pub suggestions: Suggestions,
     /// Highlighted autocomplete row (`queries` first, then recommended items).
@@ -189,6 +198,55 @@ pub struct App {
     /// When the player state/position was last polled. Between polls the
     /// position is extrapolated so the visualizer/progress move every frame.
     last_player_poll: std::time::Instant,
+    /// MPRIS desktop integration (Linux session bus). `None` = disabled,
+    /// demo mode, or already stopped from Settings. Commands from desktop
+    /// clients arrive on `mpris_cmd_rx` and run here on the event loop.
+    mpris: Option<crate::mpris::MprisService>,
+    mpris_cmd_tx: tokio::sync::mpsc::UnboundedSender<crate::mpris::MediaCommand>,
+    mpris_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::mpris::MediaCommand>,
+    /// Background search replies (searching used to await the provider
+    /// inline, freezing the TUI until YouTube answered).
+    search_tx: tokio::sync::mpsc::UnboundedSender<SearchMsg>,
+    search_rx: tokio::sync::mpsc::UnboundedReceiver<SearchMsg>,
+    /// Background album/playlist/artist browse replies (same freeze bug).
+    browse_tx: tokio::sync::mpsc::UnboundedSender<BrowseMsg>,
+    browse_rx: tokio::sync::mpsc::UnboundedReceiver<BrowseMsg>,
+    browse_seq: u64,
+}
+
+/// Background search reply; `gen` drops replies for superseded queries.
+struct SearchMsg {
+    gen: u64,
+    query: String,
+    result: Result<SearchResults>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowseKind {
+    Album,
+    Playlist,
+    Artist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowseMode {
+    /// Replace the queue with the fetched tracks and play the first.
+    Play,
+    /// Append the fetched tracks to the queue.
+    Queue,
+    /// "Autoplay similar" radio picks for a finished queue.
+    Similar,
+}
+
+/// Background browse reply (album/playlist/artist tracks, or radio picks
+/// for [`BrowseMode::Similar`], where `label`/`seed_id` describe the seed).
+struct BrowseMsg {
+    seq: u64,
+    kind: BrowseKind,
+    mode: BrowseMode,
+    label: String,
+    seed_id: String,
+    result: Result<Vec<Track>>,
 }
 
 /// Background autocomplete reply; `seq` discards out-of-order responses.
@@ -264,6 +322,9 @@ pub struct CoverSlot {
     /// stateful protocol at two very different sizes forces a re-encode on
     /// every frame (and made the big cover flicker / look tiny).
     pub proto_small: Option<ratatui_image::protocol::StatefulProtocol>,
+    /// Third protocol for the Queue screen's Now Playing rail — same
+    /// one-size-per-protocol rule as `proto_small`.
+    pub proto_queue: Option<ratatui_image::protocol::StatefulProtocol>,
 }
 
 /// Details + cover of the currently highlighted search result.
@@ -372,6 +433,9 @@ impl App {
         let (play_tx, play_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tracking_tx, tracking_rx) = tokio::sync::mpsc::unbounded_channel();
         let (history_tx, history_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (search_tx, search_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (browse_tx, browse_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mpris_cmd_tx, mpris_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         // Fetch the home feed once in the background: personalized when
         // signed in, trending otherwise. Startup never waits on the network.
         let (home_tx, home_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -409,7 +473,14 @@ impl App {
         } else {
             None
         };
-        Ok(Self {
+        // MPRIS on the session bus (Linux). Demo mode stays bus-free so
+        // unit tests and `--no-player` UI work never claim a bus name.
+        let mpris = if cfg.mpris.enabled && !no_player {
+            Some(crate::mpris::start(mpris_cmd_tx.clone()))
+        } else {
+            None
+        };
+        let app = Self {
             cfg,
             provider,
             modules,
@@ -462,6 +533,8 @@ impl App {
             history_tx,
             history_rx,
             history_syncing,
+            history_sync_manual: false,
+            ytmusic_session_dead: false,
             suggestions: Suggestions::default(),
             suggest_sel: None,
             suggest_tx,
@@ -494,7 +567,30 @@ impl App {
             module_attempts: Vec::new(),
             mute_prev_volume: None,
             last_player_poll: std::time::Instant::now(),
-        })
+            mpris,
+            mpris_cmd_tx,
+            mpris_cmd_rx,
+            search_tx,
+            search_rx,
+            browse_tx,
+            browse_rx,
+            browse_seq: 0,
+        };
+        // Publish the restored session (if any) right away: desktop media
+        // controls should show the last track even before space is pressed.
+        app.sync_mpris();
+        Ok(app)
+    }
+
+    /// One terminal event: keys go to the key handler, resizes just mark
+    /// the frame dirty (the caller repaints after handling).
+    async fn handle_terminal_event(&mut self) {
+        match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(k)) if is_actionable_key(k.kind) => {
+                self.on_key(k).await;
+            }
+            _ => {}
+        }
     }
 
     fn save_session(&self) {
@@ -552,37 +648,82 @@ impl App {
             self.kick_cover(&t);
         }
 
-        let mut ticks: u64 = 0;
+        // Redraw strategy: ~20 fps while playing (the spectrum/progress
+        // extrapolate between the slower mpv polls, so bars move smoothly),
+        // otherwise only when something actually changed — the old loop
+        // repainted the whole frame 20×/s even when idle/paused, burning
+        // CPU in the background for a static screen. A 1 s fallback keeps
+        // async arrivals (cover art, lyrics) appearing promptly.
+        let mut dirty = true;
+        let mut last_draw = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_checkpoint = std::time::Instant::now();
         while !self.should_quit {
-            // ~20 fps redraw: the spectrum/progress extrapolate between the
-            // (slower) mpv polls, so bars move smoothly instead of once per
-            // fifth of a second.
-            term.draw(|f| crate::ui::draw(f, self))?;
-            if crossterm::event::poll(std::time::Duration::from_millis(50))? {
-                if let crossterm::event::Event::Key(k) = crossterm::event::read()? {
-                    if is_actionable_key(k.kind) {
-                        self.on_key(k).await;
-                    }
+            let playing = self.player.state == PlayState::Playing;
+            if dirty
+                || (playing && last_draw.elapsed() >= std::time::Duration::from_millis(50))
+                || last_draw.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                term.draw(|f| crate::ui::draw(f, self))?;
+                dirty = false;
+                last_draw = std::time::Instant::now();
+            }
+            // While paused/stopped a longer wait is fine: poll() still
+            // returns the instant a key arrives, so input never lags.
+            let wait = if playing {
+                std::time::Duration::from_millis(50)
+            } else {
+                std::time::Duration::from_millis(250)
+            };
+            if crossterm::event::poll(wait)? {
+                self.handle_terminal_event().await;
+                dirty = true;
+                // Drain a burst of queued keys (fast typing/paste) before
+                // repainting, instead of one full frame per keystroke.
+                let mut handled = 0;
+                while handled < 8 && crossterm::event::poll(std::time::Duration::ZERO)? {
+                    self.handle_terminal_event().await;
+                    handled += 1;
                 }
             }
-            // mpv IPC is 5× cheaper at 200 ms; the UI interpolates in between.
+            // mpv IPC is batched now (one connection per poll); the UI
+            // interpolates position in between.
             if self.last_player_poll.elapsed() >= std::time::Duration::from_millis(200) {
+                let (prev_state, prev_pos, prev_dur) = (
+                    self.player.state.clone(),
+                    self.player.position_secs as i64,
+                    self.player.duration_secs,
+                );
                 self.player.poll().await;
                 self.last_player_poll = std::time::Instant::now();
+                if self.player.state != prev_state
+                    || self.player.position_secs as i64 != prev_pos
+                    || self.player.duration_secs != prev_dur
+                {
+                    dirty = true;
+                }
             }
-            self.poll_suggestions();
-            self.poll_home();
-            self.poll_more();
-            self.poll_lyrics();
-            self.poll_play().await;
-            self.poll_tracking();
-            self.poll_account_history();
-            self.maybe_register_history().await;
-            // Checkpoint the session (position etc.) about every 30 s.
-            ticks += 1;
-            if ticks % 600 == 0 {
+            dirty |= self.poll_suggestions();
+            dirty |= self.poll_search();
+            dirty |= self.poll_home();
+            dirty |= self.poll_more();
+            dirty |= self.poll_lyrics();
+            dirty |= self.poll_browse().await;
+            dirty |= self.poll_play().await;
+            dirty |= self.poll_tracking();
+            dirty |= self.poll_account_history();
+            dirty |= self.poll_mpris_commands().await;
+            dirty |= self.maybe_register_history().await;
+            // Publish playback state to desktop clients (MPRIS diffing
+            // suppresses signal spam; position updates stay silent).
+            self.sync_mpris();
+            // Checkpoint the session (position etc.) about every 30 s —
+            // wall-clock based, no longer tied to the repaint rate.
+            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
                 self.save_session();
                 self.send_presence();
+                last_checkpoint = std::time::Instant::now();
             }
             // Auto-advance when the track ends (Settings → Autoplay next).
             if self.cfg.player.autoplay_next
@@ -617,7 +758,9 @@ impl App {
         if self.config_dirty {
             let _ = self.cfg.save();
         }
-        // Clear Discord presence, then never leave the mpv daemon behind.
+        // Release the MPRIS bus name, clear Discord presence, then never
+        // leave the mpv daemon behind.
+        self.mpris = None;
         if let Some(tx) = self.discord_tx.take() {
             let _ = tx.send(crate::discord::PresenceMsg::Clear);
         }
@@ -682,6 +825,242 @@ impl App {
         }
     }
 
+    /// Publish the current playback state to desktop media controls
+    /// (no-op when MPRIS is off). Called every loop iteration; the
+    /// service suppresses `PropertiesChanged` spam internally.
+    fn sync_mpris(&self) {
+        let Some(svc) = &self.mpris else {
+            return;
+        };
+        use crate::mpris::{PlaybackStatus, Snapshot};
+        let status = match self.player.state {
+            PlayState::Playing => PlaybackStatus::Playing,
+            PlayState::Paused => PlaybackStatus::Paused,
+            PlayState::Stopped => PlaybackStatus::Stopped,
+        };
+        let (title, artists, album, url, art_url, track_id, length_us) = match self.current.as_ref()
+        {
+            Some(t) => {
+                let dur = self
+                    .player
+                    .duration_secs
+                    .or_else(|| t.duration_secs.map(|s| s as f64));
+                (
+                    t.title.clone(),
+                    t.artists.clone(),
+                    t.album.clone().filter(|a| !a.trim().is_empty() && a != "—"),
+                    Self::yt_watch_url(t).or_else(|| t.stream_url.clone()),
+                    t.thumbnail_url
+                        .as_deref()
+                        .map(crate::cover::hq_thumb)
+                        .filter(|u| !u.is_empty()),
+                    crate::mpris::track_object_path(if t.id.is_empty() { &t.title } else { &t.id }),
+                    dur.map(|d| (d * 1_000_000.0) as i64),
+                )
+            }
+            None => (
+                String::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                crate::mpris::no_track_path(),
+                None,
+            ),
+        };
+        // "Next" exists when the queue has a following track, when the
+        // results can seed one (mirrors `next()`), or when autoplay
+        // similar will fetch radio picks at the end of the queue.
+        let can_go_next = match self.queue_pos {
+            Some(i) => i + 1 < self.queue.len(),
+            None => !self.queue.is_empty() || !self.results.tracks.is_empty(),
+        } || (self.cfg.player.autoplay_similar && self.current.is_some());
+        let has_track = self.current.is_some();
+        svc.publish(Snapshot {
+            status,
+            title,
+            artists,
+            album,
+            url,
+            art_url,
+            track_id,
+            length_us,
+            position_us: (self.playback_position().max(0.0) * 1_000_000.0) as i64,
+            volume: (self.cfg.player.volume.min(100) as f64) / 100.0,
+            can_go_next,
+            can_go_previous: self.queue_pos.map(|i| i > 0).unwrap_or(false),
+            can_play: has_track,
+            can_pause: has_track && self.player.state != PlayState::Stopped,
+            can_seek: has_track && length_us.is_some(),
+            can_control: has_track,
+        });
+    }
+
+    /// Resume playback for a Play command: unpause normally, but reload
+    /// the (kept) current track after an MPRIS Stop unloaded it in mpv.
+    async fn mpris_play(&mut self) {
+        if self.player.state == PlayState::Stopped {
+            if let Some(t) = self.current.clone() {
+                if t.provider == "mpris" {
+                    if let Some(url) = t.stream_url.clone() {
+                        self.open_uri(url).await;
+                        return;
+                    }
+                }
+                self.play_track(t).await;
+            }
+        } else if self.player.state == PlayState::Paused {
+            let _ = self.player.set_paused(false).await;
+            self.send_presence();
+        }
+    }
+
+    /// Play a bare stream URL handed over by a desktop client
+    /// (`OpenUri`, e.g. `playerctl` file/URL handoff): loaded directly,
+    /// no provider resolution, no history/lyrics lookups.
+    async fn open_uri(&mut self, uri: String) {
+        let uri = uri.trim().to_string();
+        if !(uri.starts_with("http://")
+            || uri.starts_with("https://")
+            || uri.starts_with("file://"))
+        {
+            self.status = "MPRIS OpenUri: unsupported URI scheme".into();
+            return;
+        }
+        // Cancel any in-flight provider resolution for the previous track.
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.autoplay_guard = true;
+        let title = uri
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.split(['?', '#'])
+                    .next()
+                    .unwrap_or(s)
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| uri.clone());
+        let track = Track {
+            id: uri.clone(),
+            title,
+            artists: Vec::new(),
+            album: None,
+            album_id: None,
+            duration_secs: None,
+            explicit: None,
+            isrc: None,
+            thumbnail_url: None,
+            provider: "mpris".into(),
+            stream_url: Some(uri.clone()),
+        };
+        if !self.queue.iter().any(|x| x.id == track.id) {
+            self.queue.push(track.clone());
+        }
+        self.queue_pos = self.queue.iter().position(|x| x.id == track.id);
+        self.queue_sel = self.queue_pos.unwrap_or(0);
+        self.lyrics = None;
+        self.lyrics_lines.clear();
+        self.resume_from = None;
+        self.current_tracking = None;
+        self.history_registered = true;
+        let hint = uri.rsplit('.').next().filter(|ext| ext.len() <= 5);
+        let headers = std::collections::HashMap::new();
+        match self.player.load(&uri, &headers, hint).await {
+            Ok(()) => {
+                self.autoplay_guard = false;
+                self.current = Some(track);
+                self.current_info = Some("via MPRIS".into());
+                self.restart_spectrum(&uri, &headers, hint);
+                self.status = "Playing (via MPRIS)".into();
+                self.save_session();
+                self.send_presence();
+            }
+            Err(e) => {
+                self.status = format!("MPRIS OpenUri failed: {e:#}");
+                if self.player.state == PlayState::Playing {
+                    self.autoplay_guard = false;
+                }
+            }
+        }
+        self.sync_mpris();
+    }
+
+    /// Execute commands received from desktop media clients.
+    async fn poll_mpris_commands(&mut self) -> bool {
+        use crate::mpris::MediaCommand as Cmd;
+        let mut any = false;
+        while let Ok(cmd) = self.mpris_cmd_rx.try_recv() {
+            any = true;
+            match cmd {
+                Cmd::Play => self.mpris_play().await,
+                Cmd::Pause => {
+                    if self.player.state == PlayState::Playing {
+                        let _ = self.player.set_paused(true).await;
+                        self.send_presence();
+                    }
+                }
+                Cmd::PlayPause => {
+                    if self.player.state == PlayState::Stopped && self.current.is_some() {
+                        self.mpris_play().await;
+                    } else {
+                        let _ = self.player.toggle().await;
+                        self.send_presence();
+                    }
+                }
+                Cmd::Stop => {
+                    // Keep the track + queue position (unlike the `s` key,
+                    // which clears them): Play reloads and resumes it.
+                    let _ = self.player.stop().await;
+                    self.play_seq = self.play_seq.wrapping_add(1);
+                    self.resume_from = None;
+                    self.spectrum = None;
+                    self.current_tracking = None;
+                    self.history_registered = true;
+                    self.history_listen_secs = 0.0;
+                    self.last_listen_pos = 0.0;
+                    self.status = "Stopped".into();
+                    self.save_session();
+                    self.send_presence();
+                }
+                Cmd::Next => self.next().await,
+                Cmd::Previous => {
+                    // Standard player behaviour: well into the track,
+                    // Previous restarts it; near the start it goes back.
+                    if self.playback_position() > 3.0 {
+                        let _ = self.player.seek_to(0.0).await;
+                    } else {
+                        self.prev().await;
+                    }
+                }
+                Cmd::SeekRelativeUs(us) => {
+                    let _ = self.player.seek(us as f64 / 1_000_000.0).await;
+                }
+                Cmd::SeekToUs(us) => {
+                    let _ = self.player.seek_to(us as f64 / 1_000_000.0).await;
+                }
+                Cmd::SetVolume(v) => {
+                    let vol = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    self.cfg.player.volume = vol;
+                    self.mute_prev_volume = None;
+                    let _ = self.player.set_volume(vol).await;
+                    self.config_dirty = true;
+                    self.save_session();
+                }
+                Cmd::Quit => {
+                    self.should_quit = true;
+                }
+                Cmd::OpenUri(uri) => self.open_uri(uri).await,
+            }
+        }
+        if any {
+            self.sync_mpris();
+        }
+        any
+    }
+
     pub fn toggle_like_current(&mut self) {
         if let Some(t) = self.current.clone() {
             if self.liked.iter().any(|x| x.id == t.id) {
@@ -695,40 +1074,66 @@ impl App {
         }
     }
 
-    pub async fn do_search(&mut self) {
+    /// Kick off a search in the background. This used to `await` the
+    /// provider inline, freezing the whole TUI (not even the "Searching…"
+    /// status could paint) until YouTube answered.
+    pub fn do_search(&mut self) {
         let q = self.query.trim().to_string();
         if q.is_empty() {
             return;
         }
         self.status = format!("Searching: {q} …");
         self.search_gen = self.search_gen.wrapping_add(1);
+        let gen = self.search_gen;
         self.more_inflight = [false; 4];
-        match self.provider.search(&q, 50).await {
-            Ok(r) => {
-                let n = r.tracks.len();
-                let na = r.albums.len();
-                let nar = r.artists.len();
-                let np = r.playlists.len();
-                self.results = r;
-                self.sel_track = 0;
-                self.sel_album = 0;
-                self.sel_artist = 0;
-                self.sel_playlist = 0;
-                // Seed the queue with results (Enter plays, n/N = next)
-                self.status = format!(
-                    "Found {n} tracks · {na} albums · {nar} artists · {np} playlists for “{q}”"
-                );
-                self.record_search(&q);
-                self.suggestions = Suggestions::default();
-                self.suggest_sel = None;
-                // Invalidate any in-flight autocomplete for the previous prefix.
-                self.suggest_seq = self.suggest_seq.wrapping_add(1);
-                self.kick_preview();
+        let provider = self.provider.clone();
+        let tx = self.search_tx.clone();
+        tokio::spawn(async move {
+            let result = provider.search(&q, 50).await;
+            let _ = tx.send(SearchMsg {
+                gen,
+                query: q,
+                result,
+            });
+        });
+    }
+
+    /// Apply a finished background search (stale generations dropped).
+    fn poll_search(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.search_rx.try_recv() {
+            if msg.gen != self.search_gen {
+                continue;
             }
-            Err(e) => {
-                self.status = format!("Search error: {e:#}");
+            changed = true;
+            let q = msg.query;
+            match msg.result {
+                Ok(r) => {
+                    let n = r.tracks.len();
+                    let na = r.albums.len();
+                    let nar = r.artists.len();
+                    let np = r.playlists.len();
+                    self.results = r;
+                    self.sel_track = 0;
+                    self.sel_album = 0;
+                    self.sel_artist = 0;
+                    self.sel_playlist = 0;
+                    self.status = format!(
+                        "Found {n} tracks · {na} albums · {nar} artists · {np} playlists for “{q}”"
+                    );
+                    self.record_search(&q);
+                    self.suggestions = Suggestions::default();
+                    self.suggest_sel = None;
+                    // Invalidate any in-flight autocomplete for the previous prefix.
+                    self.suggest_seq = self.suggest_seq.wrapping_add(1);
+                    self.kick_preview();
+                }
+                Err(e) => {
+                    self.status = format!("Search error: {e:#}");
+                }
             }
         }
+        changed
     }
 
     pub fn selected_track(&self) -> Option<Track> {
@@ -793,11 +1198,13 @@ impl App {
 
     /// Apply a finished background resolution: load into mpv (fast) and
     /// update the now-playing state.
-    async fn poll_play(&mut self) {
+    async fn poll_play(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.play_rx.try_recv() {
             if msg.seq != self.play_seq {
                 continue;
             }
+            changed = true;
             self.module_attempts = msg.attempts;
             match msg.resolved {
                 Ok((info, note)) => {
@@ -832,6 +1239,7 @@ impl App {
                             // lookup/retry would just fail every 30 s.
                             if self.current_tracking.is_none()
                                 && self.cfg.ytmusic.save_history
+                                && !self.ytmusic_session_dead
                                 && self.provider.account().is_some()
                             {
                                 self.request_tracking_lookup(&msg.track);
@@ -857,6 +1265,7 @@ impl App {
                 }
             }
         }
+        changed
     }
 
     /// Remember a search (newest first, deduped, capped).
@@ -917,11 +1326,13 @@ impl App {
         });
     }
 
-    fn poll_suggestions(&mut self) {
+    fn poll_suggestions(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.suggest_rx.try_recv() {
             if msg.seq != self.suggest_seq {
                 continue;
             }
+            changed = true;
             match msg.result {
                 Ok(s) => {
                     self.suggestions = s;
@@ -938,10 +1349,13 @@ impl App {
                 }
             }
         }
+        changed
     }
 
-    fn poll_home(&mut self) {
+    fn poll_home(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(result) = self.home_rx.try_recv() {
+            changed = true;
             self.home_loading = false;
             match result {
                 Ok(tracks) => {
@@ -955,6 +1369,7 @@ impl App {
                 Err(e) => tracing::debug!("home feed failed: {e:#}"),
             }
         }
+        changed
     }
 
     fn move_suggest(&mut self, d: i32) {
@@ -972,7 +1387,7 @@ impl App {
 
     /// Send the listen to YouTube Music once enough of the track played
     /// (ArchiveTune registers history after 30 s by default).
-    async fn maybe_register_history(&mut self) {
+    async fn maybe_register_history(&mut self) -> bool {
         // Count real playback time: seeking or resuming a saved position must
         // not instantly satisfy the threshold.
         let pos = self.player.position_secs;
@@ -981,25 +1396,28 @@ impl App {
             self.history_listen_secs += delta;
         }
         self.last_listen_pos = pos;
-        if self.history_registered || !self.cfg.ytmusic.save_history {
-            return;
+        // A session the server no longer recognizes will never register a
+        // listen; skip instead of retrying every 30 s forever. The status
+        // line already told the user to run `tuitone login`.
+        if self.history_registered || !self.cfg.ytmusic.save_history || self.ytmusic_session_dead {
+            return false;
         }
         let Some(url) = self.current_tracking.clone() else {
-            return;
+            return false;
         };
         // ArchiveTune HISTORY_DURATION_MIN/MAX: 1..=60 s.
         let threshold = self.cfg.ytmusic.history_threshold_secs.clamp(1, 60) as f64;
         if self.history_listen_secs < threshold {
-            return;
+            return false;
         }
         // Retry failed reports, but at most once every 30 s.
         if let Some(at) = self.last_history_attempt {
             if at.elapsed() < std::time::Duration::from_secs(30) {
-                return;
+                return false;
             }
         }
         let Some(t) = self.current.clone() else {
-            return;
+            return false;
         };
         self.last_history_attempt = Some(std::time::Instant::now());
         let provider = self.provider.clone();
@@ -1013,6 +1431,7 @@ impl App {
                 self.status = format!("History sync failed (retrying): {e:#}");
             }
         }
+        true
     }
 
     /// Fetch YouTube Music account history (`FEmusic_history`) in the background.
@@ -1025,6 +1444,7 @@ impl App {
             return;
         }
         self.history_syncing = true;
+        self.history_sync_manual = true;
         self.status = "Syncing history from YouTube Music …".into();
         let p = self.provider.clone();
         let tx = self.history_tx.clone();
@@ -1033,11 +1453,22 @@ impl App {
         });
     }
 
-    fn poll_account_history(&mut self) {
+    fn poll_account_history(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(res) = self.history_rx.try_recv() {
             self.history_syncing = false;
+            changed = true;
+            // A manual sync (`r`) owns the status line for its result;
+            // the automatic startup sync only speaks up when the saved
+            // session turned out to be dead (see Err arm).
+            let manual = std::mem::take(&mut self.history_sync_manual);
             match res {
                 Ok(remote) => {
+                    let remote_n = remote.len();
+                    if manual {
+                        self.status =
+                            format!("Synced {remote_n} tracks from your YouTube Music history");
+                    }
                     if !remote.is_empty() {
                         // Merge remote history (newest first) with local history,
                         // keeping local-only tracks while avoiding duplicates.
@@ -1057,9 +1488,20 @@ impl App {
                         self.save_history();
                     }
                 }
-                Err(e) => tracing::debug!("account history sync failed: {e:#}"),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let session_dead = msg.contains("session expired");
+                    if session_dead {
+                        self.ytmusic_session_dead = true;
+                    }
+                    if session_dead || manual {
+                        self.status = format!("YT Music history sync failed: {msg}");
+                    }
+                    tracing::debug!("account history sync failed: {msg}");
+                }
             }
         }
+        changed
     }
 
     /// Start fetching lyrics in the background, so starting a track never
@@ -1093,7 +1535,8 @@ impl App {
         });
     }
 
-    fn poll_lyrics(&mut self) {
+    fn poll_lyrics(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.lyrics_rx.try_recv() {
             let current_matches = self
                 .current
@@ -1103,8 +1546,10 @@ impl App {
             if !current_matches {
                 continue;
             }
+            changed = true;
             self.apply_lyrics(msg.result);
         }
+        changed
     }
 
     /// Ask the provider to find this track on YouTube Music (useful when the
@@ -1127,7 +1572,8 @@ impl App {
         });
     }
 
-    fn poll_tracking(&mut self) {
+    fn poll_tracking(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.tracking_rx.try_recv() {
             let current_matches = self
                 .current
@@ -1138,10 +1584,12 @@ impl App {
                 if let Some(url) = msg.url {
                     self.current_tracking = Some(url);
                     self.last_history_attempt = None;
+                    changed = true;
                     tracing::debug!("history tracking found for {}", msg.track_id);
                 }
             }
         }
+        changed
     }
 
     fn apply_lyrics(&mut self, found: Option<Lyrics>) {
@@ -1173,6 +1621,7 @@ impl App {
                     slot.key = None;
                     slot.proto = None;
                     slot.proto_small = None;
+                    slot.proto_queue = None;
                 }
                 return;
             }
@@ -1182,6 +1631,7 @@ impl App {
             if slot.key.as_deref() == Some(&raw)
                 && slot.proto.is_some()
                 && slot.proto_small.is_some()
+                && slot.proto_queue.is_some()
             {
                 return;
             }
@@ -1190,6 +1640,7 @@ impl App {
             slot.key = Some(raw.clone());
             slot.proto = None;
             slot.proto_small = None;
+            slot.proto_queue = None;
         }
         let cache = self.cover_cache.clone();
         let slot_arc = self.cover.clone();
@@ -1201,10 +1652,12 @@ impl App {
             let Some(img) = img else { return };
             let proto = crate::cover::make_protocol(&img);
             let proto_small = crate::cover::make_protocol(&img);
+            let proto_queue = crate::cover::make_protocol(&img);
             if let Ok(mut s) = slot_arc.lock() {
                 if s.key.as_deref() == Some(&raw) {
                     s.proto = Some(proto);
                     s.proto_small = Some(proto_small);
+                    s.proto_queue = Some(proto_queue);
                 }
             }
         });
@@ -1340,7 +1793,7 @@ impl App {
                     self.query = q;
                     self.input_mode = false;
                     self.suggestions = Suggestions::default();
-                    self.do_search().await;
+                    self.do_search();
                 }
             }
         }
@@ -1378,9 +1831,9 @@ impl App {
                         self.play_track(t).await;
                     }
                 }
-                SearchTab::Albums => self.play_selected_album().await,
-                SearchTab::Artists => self.play_selected_artist().await,
-                SearchTab::Playlists => self.play_selected_playlist().await,
+                SearchTab::Albums => self.play_selected_album(),
+                SearchTab::Artists => self.play_selected_artist(),
+                SearchTab::Playlists => self.play_selected_playlist(),
             },
             Screen::Queue => self.play_queue_selected().await,
             Screen::Library => self.play_selected_liked().await,
@@ -1448,63 +1901,30 @@ impl App {
         self.send_presence();
     }
 
-    pub async fn play_selected_album(&mut self) {
+    pub fn play_selected_album(&mut self) {
         let Some(a) = self.selected_album() else {
             return;
         };
         self.status = format!("Loading album: {} …", a.title);
-        match self.provider.album_tracks(&a.id).await {
-            Ok(tracks) if !tracks.is_empty() => {
-                self.status = format!("Playing album {} ({} tracks)", a.title, tracks.len());
-                self.queue = tracks;
-                self.queue_pos = Some(0);
-                self.queue_sel = 0;
-                let t = self.queue[0].clone();
-                self.play_track(t).await;
-            }
-            Ok(_) => self.status = format!("Album {} has no playable tracks", a.title),
-            Err(e) => self.status = format!("Cannot open album: {e:#}"),
-        }
+        self.request_browse(BrowseKind::Album, BrowseMode::Play, &a.id, &a.title, "");
     }
 
     /// Play a playlist the same way.
-    pub async fn play_selected_playlist(&mut self) {
+    pub fn play_selected_playlist(&mut self) {
         let Some(p) = self.selected_playlist() else {
             return;
         };
         self.status = format!("Loading playlist: {} …", p.title);
-        match self.provider.playlist_tracks(&p.id).await {
-            Ok(tracks) if !tracks.is_empty() => {
-                self.status = format!("Playing playlist {} ({} tracks)", p.title, tracks.len());
-                self.queue = tracks;
-                self.queue_pos = Some(0);
-                self.queue_sel = 0;
-                let t = self.queue[0].clone();
-                self.play_track(t).await;
-            }
-            Ok(_) => self.status = format!("Playlist {} has no playable tracks", p.title),
-            Err(e) => self.status = format!("Cannot open playlist: {e:#}"),
-        }
+        self.request_browse(BrowseKind::Playlist, BrowseMode::Play, &p.id, &p.title, "");
     }
 
     /// Play an artist: fetch top songs, replace the queue, play the first.
-    pub async fn play_selected_artist(&mut self) {
+    pub fn play_selected_artist(&mut self) {
         let Some(a) = self.selected_artist() else {
             return;
         };
         self.status = format!("Loading top songs: {} …", a.name);
-        match self.provider.artist_tracks(&a.id).await {
-            Ok(tracks) if !tracks.is_empty() => {
-                self.status = format!("Playing top songs of {} ({} tracks)", a.name, tracks.len());
-                self.queue = tracks;
-                self.queue_pos = Some(0);
-                self.queue_sel = 0;
-                let t = self.queue[0].clone();
-                self.play_track(t).await;
-            }
-            Ok(_) => self.status = format!("No playable songs found for {}", a.name),
-            Err(e) => self.status = format!("Cannot open artist: {e:#}"),
-        }
+        self.request_browse(BrowseKind::Artist, BrowseMode::Play, &a.id, &a.name, "");
     }
 
     async fn play_selected_liked(&mut self) {
@@ -1522,7 +1942,7 @@ impl App {
     }
 
     /// Add the highlighted entry (any tab) to the queue.
-    pub async fn add_selected_to_queue(&mut self) {
+    pub fn add_selected_to_queue(&mut self) {
         if self.screen == Screen::Library {
             let track = match self.library_pane {
                 LibraryPane::Favorites => self.liked.get(self.liked_sel).cloned(),
@@ -1556,53 +1976,26 @@ impl App {
             }
             SearchTab::Albums => {
                 if let Some(a) = self.selected_album() {
-                    match self.provider.album_tracks(&a.id).await {
-                        Ok(ts) => {
-                            let n = ts.len();
-                            self.queue.extend(ts);
-                            self.status = format!(
-                                "Added album {} ({} tracks, queue: {})",
-                                a.title,
-                                n,
-                                self.queue.len()
-                            );
-                        }
-                        Err(e) => self.status = format!("Cannot open album: {e:#}"),
-                    }
+                    self.status = format!("Loading album: {} …", a.title);
+                    self.request_browse(BrowseKind::Album, BrowseMode::Queue, &a.id, &a.title, "");
                 }
             }
             SearchTab::Artists => {
                 if let Some(a) = self.selected_artist() {
-                    match self.provider.artist_tracks(&a.id).await {
-                        Ok(ts) => {
-                            let n = ts.len();
-                            self.queue.extend(ts);
-                            self.status = format!(
-                                "Added top songs of {} ({} tracks, queue: {})",
-                                a.name,
-                                n,
-                                self.queue.len()
-                            );
-                        }
-                        Err(e) => self.status = format!("Cannot open artist: {e:#}"),
-                    }
+                    self.status = format!("Loading top songs: {} …", a.name);
+                    self.request_browse(BrowseKind::Artist, BrowseMode::Queue, &a.id, &a.name, "");
                 }
             }
             SearchTab::Playlists => {
                 if let Some(p) = self.selected_playlist() {
-                    match self.provider.playlist_tracks(&p.id).await {
-                        Ok(ts) => {
-                            let n = ts.len();
-                            self.queue.extend(ts);
-                            self.status = format!(
-                                "Added playlist {} ({} tracks, queue: {})",
-                                p.title,
-                                n,
-                                self.queue.len()
-                            );
-                        }
-                        Err(e) => self.status = format!("Cannot open playlist: {e:#}"),
-                    }
+                    self.status = format!("Loading playlist: {} …", p.title);
+                    self.request_browse(
+                        BrowseKind::Playlist,
+                        BrowseMode::Queue,
+                        &p.id,
+                        &p.title,
+                        "",
+                    );
                 }
             }
         }
@@ -1629,45 +2022,34 @@ impl App {
         // "Up Next" radio tracks for the current/last track, falling back to
         // "For you" picks only if no related tracks are available.
         if self.cfg.player.autoplay_similar {
-            let mut picks: Vec<Track> = Vec::new();
-            let seed = self.current.clone().or_else(|| self.queue.last().cloned());
-            if let Some(ref s) = seed {
-                self.status = format!("Finding tracks similar to {} …", s.title);
-                if let Ok(rel) = self.provider.related_tracks(s).await {
-                    picks = rel
-                        .into_iter()
-                        .filter(|t| t.id != s.id && !self.queue.iter().any(|q| q.id == t.id))
-                        .take(15)
-                        .collect();
+            // Radio fetch runs in the background now (poll_browse applies
+            // the picks, falling back to "For you" when radio is empty).
+            // With no seed track there is nothing to fetch: fall straight
+            // through to the in-memory home picks via an empty Similar reply.
+            match self.current.clone().or_else(|| self.queue.last().cloned()) {
+                Some(seed) => {
+                    self.request_similar(&seed);
+                    return;
                 }
-            }
-            let from_radio = !picks.is_empty();
-            if picks.is_empty() {
-                picks = self
-                    .home
-                    .iter()
-                    .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
-                    .take(10)
-                    .cloned()
-                    .collect();
-            }
-            if !picks.is_empty() {
-                let n = picks.len();
-                self.queue.extend(picks);
-                self.queue_pos = Some(self.queue.len() - n);
-                self.queue_sel = self.queue.len() - n;
-                let t = self.queue[self.queue.len() - n].clone();
-                self.status = if from_radio {
-                    format!(
-                        "Autoplay: {} similar tracks (via {})",
-                        n,
-                        seed.as_ref().map(|s| s.title.as_str()).unwrap_or("radio")
-                    )
-                } else {
-                    format!("Autoplay: {} For you picks", n)
-                };
-                self.play_track(t).await;
-                return;
+                None => {
+                    let picks: Vec<Track> = self
+                        .home
+                        .iter()
+                        .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
+                        .take(10)
+                        .cloned()
+                        .collect();
+                    if !picks.is_empty() {
+                        let n = picks.len();
+                        self.queue.extend(picks);
+                        self.queue_pos = Some(self.queue.len() - n);
+                        self.queue_sel = self.queue.len() - n;
+                        let t = self.queue[self.queue.len() - n].clone();
+                        self.status = format!("Autoplay: {n} For you picks");
+                        self.play_track(t).await;
+                        return;
+                    }
+                }
             }
         }
         self.status = "End of queue".into();
@@ -1706,16 +2088,16 @@ impl App {
                         if i < query_count {
                             self.query = self.suggestions.queries[i].clone();
                             self.suggestions = Suggestions::default();
-                            self.do_search().await;
+                            self.do_search();
                         } else if let Some(t) = self.suggestions.items.get(i - query_count).cloned()
                         {
                             self.suggestions = Suggestions::default();
                             self.play_track(t).await;
                         } else {
-                            self.do_search().await;
+                            self.do_search();
                         }
                     } else {
-                        self.do_search().await;
+                        self.do_search();
                     }
                 }
                 KeyCode::Backspace => {
@@ -1966,7 +2348,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.jump_edge(true),
             KeyCode::Char('a') => {
                 // Add the highlighted entry (any tab) to the queue
-                self.add_selected_to_queue().await;
+                self.add_selected_to_queue();
             }
             _ => {}
         }
@@ -2153,13 +2535,15 @@ impl App {
         });
     }
 
-    fn poll_more(&mut self) {
+    fn poll_more(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.more_rx.try_recv() {
             let idx = kind_index(msg.kind);
             self.more_inflight[idx] = false;
             if msg.gen != self.search_gen {
                 continue;
             }
+            changed = true;
             match msg.result {
                 Ok(mut more) => {
                     let next = more.continuations.get(msg.kind).map(str::to_string);
@@ -2205,6 +2589,191 @@ impl App {
                 }
             }
         }
+        changed
+    }
+
+    /// Fetch album/playlist/artist tracks (or radio tracks for Similar)
+    /// in the background. These used to await the provider inline and
+    /// froze the TUI for the whole browse round-trip.
+    fn request_browse(
+        &mut self,
+        kind: BrowseKind,
+        mode: BrowseMode,
+        id: &str,
+        label: &str,
+        seed_id: &str,
+    ) {
+        self.browse_seq = self.browse_seq.wrapping_add(1);
+        let seq = self.browse_seq;
+        let provider = self.provider.clone();
+        let tx = self.browse_tx.clone();
+        let id = id.to_string();
+        let label = label.to_string();
+        let seed_id = seed_id.to_string();
+        tokio::spawn(async move {
+            // BrowseMode::Similar never comes through here (see
+            // request_similar); Play/Queue both browse by id.
+            let result = match kind {
+                BrowseKind::Album => provider.album_tracks(&id).await,
+                BrowseKind::Playlist => provider.playlist_tracks(&id).await,
+                BrowseKind::Artist => provider.artist_tracks(&id).await,
+            };
+            let _ = tx.send(BrowseMsg {
+                seq,
+                kind,
+                mode,
+                label,
+                seed_id,
+                result,
+            });
+        });
+    }
+
+    /// "Autoplay similar": fetch Up Next radio tracks for the seed track
+    /// in the background (previously an inline await inside `next()`).
+    fn request_similar(&mut self, seed: &Track) {
+        self.browse_seq = self.browse_seq.wrapping_add(1);
+        let seq = self.browse_seq;
+        let provider = self.provider.clone();
+        let tx = self.browse_tx.clone();
+        let seed = seed.clone();
+        self.status = format!("Finding tracks similar to {} …", seed.title);
+        tokio::spawn(async move {
+            let result = provider.related_tracks(&seed).await;
+            let _ = tx.send(BrowseMsg {
+                seq,
+                kind: BrowseKind::Album,
+                mode: BrowseMode::Similar,
+                label: seed.title.clone(),
+                seed_id: seed.id.clone(),
+                result,
+            });
+        });
+    }
+
+    /// Apply a finished background browse. Returns whether anything
+    /// visible changed (for the redraw decision).
+    async fn poll_browse(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.browse_rx.try_recv() {
+            if msg.seq != self.browse_seq {
+                continue;
+            }
+            changed = true;
+            match msg.mode {
+                BrowseMode::Play => match msg.result {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        let n = tracks.len();
+                        self.status = match msg.kind {
+                            BrowseKind::Album => {
+                                format!("Playing album {} ({n} tracks)", msg.label)
+                            }
+                            BrowseKind::Playlist => {
+                                format!("Playing playlist {} ({n} tracks)", msg.label)
+                            }
+                            BrowseKind::Artist => {
+                                format!("Playing top songs of {} ({n} tracks)", msg.label)
+                            }
+                        };
+                        self.queue = tracks;
+                        self.queue_pos = Some(0);
+                        self.queue_sel = 0;
+                        let t = self.queue[0].clone();
+                        self.play_track(t).await;
+                    }
+                    Ok(_) => {
+                        self.status = match msg.kind {
+                            BrowseKind::Album => {
+                                format!("Album {} has no playable tracks", msg.label)
+                            }
+                            BrowseKind::Playlist => {
+                                format!("Playlist {} has no playable tracks", msg.label)
+                            }
+                            BrowseKind::Artist => {
+                                format!("No playable songs found for {}", msg.label)
+                            }
+                        };
+                    }
+                    Err(e) => {
+                        self.status = match msg.kind {
+                            BrowseKind::Album => format!("Cannot open album: {e:#}"),
+                            BrowseKind::Playlist => format!("Cannot open playlist: {e:#}"),
+                            BrowseKind::Artist => format!("Cannot open artist: {e:#}"),
+                        };
+                    }
+                },
+                BrowseMode::Queue => match msg.result {
+                    Ok(ts) => {
+                        let n = ts.len();
+                        self.queue.extend(ts);
+                        self.status = match msg.kind {
+                            BrowseKind::Album => format!(
+                                "Added album {} ({n} tracks, queue: {})",
+                                msg.label,
+                                self.queue.len()
+                            ),
+                            BrowseKind::Playlist => format!(
+                                "Added playlist {} ({n} tracks, queue: {})",
+                                msg.label,
+                                self.queue.len()
+                            ),
+                            BrowseKind::Artist => format!(
+                                "Added top songs of {} ({n} tracks, queue: {})",
+                                msg.label,
+                                self.queue.len()
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        self.status = match msg.kind {
+                            BrowseKind::Album => format!("Cannot open album: {e:#}"),
+                            BrowseKind::Playlist => format!("Cannot open playlist: {e:#}"),
+                            BrowseKind::Artist => format!("Cannot open artist: {e:#}"),
+                        };
+                    }
+                },
+                BrowseMode::Similar => {
+                    let seed_id = msg.seed_id.clone();
+                    let mut picks: Vec<Track> = msg
+                        .result
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| t.id != seed_id && !self.queue.iter().any(|q| q.id == t.id))
+                        .take(15)
+                        .collect();
+                    let from_radio = !picks.is_empty();
+                    if picks.is_empty() {
+                        picks = self
+                            .home
+                            .iter()
+                            .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
+                            .take(10)
+                            .cloned()
+                            .collect();
+                    }
+                    if picks.is_empty() {
+                        self.status = "End of queue".into();
+                        // Nothing is resolving any more; the autoplay
+                        // check may run again on the next natural stop.
+                        self.autoplay_guard = false;
+                    } else {
+                        let n = picks.len();
+                        self.queue.extend(picks);
+                        let first = self.queue.len() - n;
+                        self.queue_pos = Some(first);
+                        self.queue_sel = first;
+                        self.status = if from_radio {
+                            format!("Autoplay: {n} similar tracks (via {})", msg.label)
+                        } else {
+                            format!("Autoplay: {n} For you picks")
+                        };
+                        let t = self.queue[first].clone();
+                        self.play_track(t).await;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn len_of(&self, kind: SearchKind) -> usize {
@@ -2341,6 +2910,28 @@ impl App {
                         "OFF"
                     }
                 );
+                self.config_dirty = true;
+            }
+            9 => {
+                self.cfg.mpris.enabled = !self.cfg.mpris.enabled;
+                if self.cfg.mpris.enabled {
+                    if !cfg!(target_os = "linux") {
+                        self.status =
+                            "MPRIS: ON (Linux/D-Bus only — inactive on this platform)".into();
+                    } else if self.no_player {
+                        self.status = "MPRIS: ON (inactive in --no-player demo mode)".into();
+                    } else {
+                        if self.mpris.is_none() {
+                            self.mpris = Some(crate::mpris::start(self.mpris_cmd_tx.clone()));
+                        }
+                        self.status = "MPRIS: ON (org.mpris.MediaPlayer2.tuitone)".into();
+                    }
+                } else {
+                    // Dropping the service closes its channel, which ends
+                    // the D-Bus task and releases the bus name.
+                    self.mpris = None;
+                    self.status = "MPRIS: OFF".into();
+                }
                 self.config_dirty = true;
             }
             _ => {}

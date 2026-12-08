@@ -62,6 +62,12 @@ timeout_secs = 12
 enabled = false
 client_id = ""
 
+# Desktop media integration (Linux): publishes org.mpris.MediaPlayer2.tuitone
+# on the D-Bus session bus — GNOME/KDE media controls, media keys, playerctl.
+# Toggleable in Settings → "Media keys (MPRIS)". Inactive with --no-player.
+[mpris]
+enabled = true
+
 # Real-time spectrum (own background decode of the played stream).
 # Disable on metered connections — analysis re-downloads the audio.
 [spectrum]

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Catppuccin Mocha tile matching the TUI theme (BG #1e1e2e, accent #89b4fa) -->
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#1e1e2e"/>
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="none" stroke="#313244" stroke-width="4"/>
+  <g fill="#89b4fa">
+    <!-- beam -->
+    <path d="M82 26 L46 36 L46 44 L82 34 Z"/>
+    <!-- stems -->
+    <rect x="42" y="40" width="5" height="48"/>
+    <rect x="78" y="30" width="5" height="48"/>
+    <!-- note heads -->
+    <ellipse cx="38" cy="90" rx="13" ry="9" transform="rotate(-18 38 90)"/>
+    <ellipse cx="74" cy="80" rx="13" ry="9" transform="rotate(-18 74 80)"/>
+  </g>
+</svg>

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=tuitone
+GenericName=Terminal Music Player
+Comment=Fast music TUI — YouTube Music by default, .arch (QuickJS) modules supported
+Exec=tuitone
+Icon=tuitone
+Terminal=true
+Categories=Audio;Player;
+Keywords=music;youtube;player;tui;mpris;
+StartupNotify=false

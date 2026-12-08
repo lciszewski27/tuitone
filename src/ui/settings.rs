@@ -68,6 +68,14 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             "Lyrics pane",
             on_off(app.cfg.ui.show_lyrics_pane).to_string(),
         ),
+        (
+            "Media keys (MPRIS)",
+            if cfg!(target_os = "linux") {
+                on_off(app.cfg.mpris.enabled).to_string()
+            } else {
+                "Linux only".to_string()
+            },
+        ),
     ];
     // Width-aware two-column layout: value right-aligned, long labels
     // truncated instead of pushing the value out of the card.
@@ -92,6 +100,27 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             } else {
                 Style::default().fg(DIM)
             };
+            // Boolean values render as toggle pills (filled when ON,
+            // recessed when OFF) — scannable at a glance, like a switch.
+            let value_span = if value == "ON" {
+                Span::styled(
+                    " ON ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(GOOD)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if value == "OFF" {
+                Span::styled(
+                    " OFF ",
+                    Style::default()
+                        .fg(SUBTEXT)
+                        .bg(SURFACE)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(truncate_text(value, value_col), value_style)
+            };
             let label = truncate_text(label, label_col.saturating_sub(2));
             let pad = label_col.saturating_sub(textwrap::core::display_width(&label));
             ListItem::new(Line::from(vec![
@@ -99,20 +128,23 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
                     format!("  {label}{}", " ".repeat(pad)),
                     style.add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(truncate_text(value, value_col), value_style),
+                value_span,
             ]))
             .style(style)
         })
         .collect();
-    let block = card(fit_title(
-        "Settings",
-        Some(if app.settings_focus == SettingsFocus::Options {
-            "↑↓ move · Enter toggle · Tab modules"
-        } else {
-            "Tab back to options"
-        }),
-        cols[0].width,
-    ));
+    let block = card_state(
+        fit_title(
+            "Settings",
+            Some(if app.settings_focus == SettingsFocus::Options {
+                "↑↓ move · Enter toggle · Tab modules"
+            } else {
+                "Tab back to options"
+            }),
+            cols[0].width,
+        ),
+        app.settings_focus == SettingsFocus::Options,
+    );
     f.render_widget(List::new(items).block(block), cols[0]);
 
     draw_modules_panel(f, app, cols[1]);
@@ -234,11 +266,14 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
     }
     f.render_widget(
         Paragraph::new(lines)
-            .block(card(if focus {
-                "Modules · Enter enable/disable"
-            } else {
-                "Modules & Status · Tab to focus"
-            }))
+            .block(card_state(
+                if focus {
+                    "Modules · Enter enable/disable"
+                } else {
+                    "Modules & Status · Tab to focus"
+                },
+                focus,
+            ))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -294,6 +329,7 @@ pub(super) fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::la
         help("x · c", "remove · clear queue"),
         help("r", "sync YT Music history"),
         help("l", "like / unlike current track"),
+        help("MPRIS", "media keys · desktop controls (Linux)"),
         help("5 · ,", "Settings & Modules status"),
         help("Tab (Settings)", "Settings: focus modules"),
         help("q · Ctrl+C", "quit"),
@@ -332,8 +368,9 @@ fn help_row(key: &str, desc: &str, key_w: usize, desc_w: usize) -> Line<'static>
     Line::from(vec![
         Span::styled(
             padded_key,
+            // TEXT on SURFACE: black-on-dark chips were ~2:1 contrast.
             Style::default()
-                .fg(Color::Black)
+                .fg(TEXT)
                 .bg(SURFACE)
                 .add_modifier(Modifier::BOLD),
         ),

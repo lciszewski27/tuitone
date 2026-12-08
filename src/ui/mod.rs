@@ -183,6 +183,161 @@ mod tests {
         );
     }
 
+    /// Render an app with the given setup to a TestBackend buffer grid.
+    async fn render_custom(app: &crate::app::App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn track_durations_right_align() {
+        // Durations form a right-hand column: both tracks' [m:ss] end at
+        // the same column despite very different title lengths.
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        app.screen = crate::app::Screen::Search;
+        app.query = "x".into(); // non-empty: results, not Discover
+        app.results.tracks = vec![
+            crate::core::Track {
+                id: "a".into(),
+                title: "Short".into(),
+                artists: vec!["A".into()],
+                duration_secs: Some(225),
+                ..Default::default()
+            },
+            crate::core::Track {
+                id: "b".into(),
+                title: "A much longer track title that takes more room".into(),
+                artists: vec!["Some Artist".into()],
+                duration_secs: Some(65),
+                ..Default::default()
+            },
+            crate::core::Track {
+                id: "c".into(),
+                title: "No duration known".into(),
+                artists: vec!["Someone".into()],
+                duration_secs: None,
+                ..Default::default()
+            },
+        ];
+        let text = buffer_text(&render_custom(&app, 110, 30).await, 110, 30);
+        let cols: Vec<usize> = ["[3:45]", "[1:05]"]
+            .iter()
+            .map(|d| {
+                let line = text.lines().find(|l| l.contains(d)).expect(d);
+                line.rfind(']').expect("closing bracket")
+            })
+            .collect();
+        assert_eq!(
+            cols[0], cols[1],
+            "durations must share a right column:\n{text}"
+        );
+        // Unknown durations hide the column instead of showing [--:--].
+        assert!(
+            !text.contains("[--:--]"),
+            "no placeholder durations:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_on_renders_as_filled_pill() {
+        // ON values are filled pills: black text on the GOOD green.
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        app.screen = crate::app::Screen::Settings;
+        let buf = render_custom(&app, 110, 30).await;
+        let mut found = false;
+        for y in 0..30u16 {
+            for x in 0..109u16 {
+                let c = &buf[(x, y)];
+                if c.symbol() == "O"
+                    && buf[(x + 1, y)].symbol() == "N"
+                    && c.bg == ratatui::style::Color::Rgb(166, 227, 161)
+                {
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "expected an ON pill with GOOD background");
+    }
+
+    #[tokio::test]
+    async fn queue_screen_is_list_and_now_playing_not_lyrics() {
+        // Information architecture: lyrics live only on Now Playing.
+        // Queue is the list plus a Now Playing rail, at both sizes.
+        for (w, h) in [(110, 30), (70, 24)] {
+            let text = render_screen(crate::app::Screen::Queue, w, h).await;
+            assert!(text.contains("Queue ("), "queue list title at {w}:\n{text}");
+            assert!(
+                text.contains("Now Playing"),
+                "now-playing rail at {w}:\n{text}"
+            );
+            assert!(
+                !text.contains("No lyrics for this track"),
+                "lyrics must not duplicate onto Queue at {w}:\n{text}"
+            );
+        }
+        // Wide Queue also gets the stats card; narrow drops it.
+        let wide = render_screen(crate::app::Screen::Queue, 110, 30).await;
+        assert!(wide.contains("Queue stats"), "{wide}");
+        let narrow = render_screen(crate::app::Screen::Queue, 70, 24).await;
+        assert!(!narrow.contains("Queue stats"), "{narrow}");
+    }
+
+    #[tokio::test]
+    async fn discover_has_no_history_pane() {
+        // History's home is Library; Discover is recent searches + picks.
+        let text = render_screen(crate::app::Screen::Search, 110, 30).await;
+        assert!(text.contains("For you"), "{text}");
+        assert!(
+            !text.contains("Recently played ·"),
+            "history pane must not duplicate onto Discover:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn playing_glyph_animates_only_for_the_current_track() {
+        use crate::player::PlayState;
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        let t = crate::core::Track {
+            id: "x".into(),
+            title: "T".into(),
+            ..Default::default()
+        };
+        // Non-current rows are blank in every state.
+        assert_eq!(playing_glyph(&app, false), "   ");
+        app.current = Some(t);
+        app.player.state = PlayState::Playing;
+        let g = playing_glyph(&app, true);
+        assert!(
+            ["▁▄▆", "▄▆▁", "▆▁▄", "▃▆▂"].contains(&g),
+            "animated frame expected, got {g:?}"
+        );
+        app.player.state = PlayState::Paused;
+        assert_eq!(playing_glyph(&app, true), "▂ ▂");
+        app.player.state = PlayState::Stopped;
+        assert_eq!(playing_glyph(&app, true), "───");
+    }
+
     #[test]
     fn truncation_respects_width() {
         assert_eq!(truncate_text("hello", 10), "hello");

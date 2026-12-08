@@ -127,9 +127,13 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     // Use the entire width of mid[1] for the progress bar + volume meter.
     let fixed_w = pos_s.len() + 1 + 1 + dur_s.len() + vol_text.len() + 1;
     let bar_w = (mid[1].width as usize).saturating_sub(fixed_w).max(8);
+    // The ● knob owns one of the bar_w cells (it used to be appended on
+    // top, making the line one cell wider than budgeted and clipping the
+    // volume meter at the right edge).
     let filled = ((ratio * bar_w as f64).round() as usize).min(bar_w);
-    let bar_done = "━".repeat(filled);
-    let bar_rest = "─".repeat(bar_w.saturating_sub(filled));
+    let knob_at = if filled >= bar_w { bar_w - 1 } else { filled };
+    let bar_done = "━".repeat(knob_at);
+    let bar_rest = "─".repeat(bar_w.saturating_sub(knob_at + 1));
 
     let state_label = match app.player.state {
         PlayState::Playing => format!(" {state_icon} PLAYING "),

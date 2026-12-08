@@ -1,12 +1,18 @@
 //! YouTube Music provider via InnerTube — modeled on ArchiveTune `core`.
 //!
-//! Strategy (mirrors `moe.rukamori.archivetune.innertube`):
-//! - Try `ANDROID_MUSIC` first (7.27.52): usually returns direct audio URLs,
-//!   no PO token / signatureTimestamp dance needed for most tracks.
-//! - Fall back to `WEB_REMIX` (1.20260707.12.00, Firefox UA).
-//! - `signatureCipher`/`cipher` formats are NOT deciphered in-process
-//!   (ArchiveTune uses NewPipe + Rhino JS for that); instead we fall back to
-//!   `yt-dlp -g`, which is our NewPipe equivalent for cipher + `n`-throttling.
+//! Strategy (mirrors `moe.rukamori.archivetune.innertube` +
+//! `elianiva/meiro`):
+//! - Anonymous direct-URL clients first: `VISIONOS`, then `ANDROID_VR`,
+//!   then `ANDROID_MUSIC` (ArchiveTune `ContentAwareFallbackStrategy`
+//!   order). These return `url` formats without PO tokens or ciphering
+//!   for most tracks; each candidate URL is probe-validated
+//!   (`Range: bytes=0-0`, like meiro) before it is handed to mpv.
+//! - `WEB_REMIX` next: it always answers (and carries the history
+//!   telemetry URL), but its formats are `signatureCipher`-only — those
+//!   are deciphered in-process by extracting the signature + `n`
+//!   functions from the player JS and evaluating them in QuickJS
+//!   (NewPipe-style), the same trick ArchiveTune does with Rhino.
+//! - `yt-dlp -g` remains only as the last-resort fallback.
 //! - Observe `playabilityStatus.status/reason` like the Kotlin client does.
 
 use crate::core::{
@@ -28,6 +34,8 @@ const SUGGESTIONS_URL: &str =
     "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?alt=json&key=AIzaSyC9XL3ZjWddXya6iNfkqwsYZsVmNPSssMac";
 const ACCOUNT_MENU_URL: &str =
     "https://music.youtube.com/youtubei/v1/account/account_menu?alt=json&key=AIzaSyC9XL3ZjWddXya6iNfkqwsYZsVmNPSssMac";
+const VISITOR_ID_URL: &str =
+    "https://music.youtube.com/youtubei/v1/visitor_id?alt=json&key=AIzaSyC9XL3ZjWddXya6iNfkqwsYZsVmNPSssMac";
 const NEXT_URL: &str =
     "https://music.youtube.com/youtubei/v1/next?alt=json&key=AIzaSyC9XL3ZjWddXya6iNfkqwsYZsVmNPSssMac";
 /// YouTube Music account history (Library → History in the web UI).
@@ -56,8 +64,9 @@ struct InnertubeClient {
     client_id: &'static str,
     version: &'static str,
     user_agent: &'static str,
-    /// extra client fields for the context (Android family)
-    android: bool,
+    /// Extra `client` context fields (osName, deviceMake, sdk version, …),
+    /// merged into the InnerTube context verbatim.
+    extra: &'static [(&'static str, &'static str)],
     /// Supports cookie / SAPISIDHASH authentication (ArchiveTune
     /// `supportsCookieAuthentication`; only WEB_* clients do).
     cookie_auth: bool,
@@ -72,18 +81,73 @@ const ANDROID_MUSIC: InnertubeClient = InnertubeClient {
     client_id: "21",
     version: ANDROID_MUSIC_VERSION,
     user_agent: ANDROID_MUSIC_UA,
-    android: true,
+    extra: &[
+        ("osName", "Android"),
+        ("osVersion", "15"),
+        ("deviceMake", "Google"),
+        ("deviceModel", "Pixel 9 Pro"),
+        ("androidSdkVersion", "35"),
+        ("buildId", "AP4A.250205.002"),
+        ("packageName", "com.google.android.apps.youtube.music"),
+    ],
     cookie_auth: false,
-    use_signature_timestamp: false,
+    // ArchiveTune's ANDROID_MUSIC profile sends signatureTimestamp too.
+    use_signature_timestamp: true,
 };
 const WEB_REMIX: InnertubeClient = InnertubeClient {
     name: "WEB_REMIX",
     client_id: "67",
     version: WEB_REMIX_VERSION,
     user_agent: WEB_REMIX_UA,
-    android: false,
+    extra: &[],
     cookie_auth: true,
     use_signature_timestamp: true,
+};
+/// meiro `AudioStream` resolves audio anonymously through VISIONOS: it
+/// returns direct `url` formats (no PO token, no cipher) for most tracks.
+/// Resolved without any auth headers, even when signed in.
+const VISIONOS: InnertubeClient = InnertubeClient {
+    name: "VISIONOS",
+    client_id: "101",
+    version: "1.02",
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    extra: &[
+        ("deviceMake", "Apple"),
+        ("deviceModel", "RealityDevice17,1"),
+        ("userAgent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"),
+        ("osName", "visionOS"),
+        ("osVersion", "26.5.23O471"),
+    ],
+    cookie_auth: false,
+    use_signature_timestamp: false,
+};
+/// ArchiveTune's second anonymous client (Quest 3, ANDROID_VR 1.65.10).
+const ANDROID_VR: InnertubeClient = InnertubeClient {
+    name: "ANDROID_VR",
+    client_id: "28",
+    version: "1.65.10",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    extra: &[
+        ("osName", "Android"),
+        ("osVersion", "12L"),
+        ("deviceMake", "Oculus"),
+        ("deviceModel", "Quest 3"),
+        ("androidSdkVersion", "32"),
+        ("buildId", "SQ3A.220605.009.A1"),
+        ("packageName", "com.google.android.apps.youtube.vr.oculus"),
+    ],
+    cookie_auth: false,
+    use_signature_timestamp: false,
+};
+/// Last InnerTube resort (ArchiveTune default order ends with it).
+const TVHTML5_SIMPLY: InnertubeClient = InnertubeClient {
+    name: "TVHTML5_SIMPLY",
+    client_id: "75",
+    version: "1.0",
+    user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+    extra: &[],
+    cookie_auth: false,
+    use_signature_timestamp: false,
 };
 
 /// First non-empty value of a cookie by name (case-insensitive).
@@ -182,10 +246,12 @@ fn sapisid_hash(sapisid: &str, ts: u64) -> String {
     hex::encode(sha.finalize())
 }
 
-/// Resolve the YouTube player-JS `signatureTimestamp` the way ArchiveTune's
-/// NewPipe helper does: load the watch page, find the `base.js` player URL,
-/// then read `signatureTimestamp` out of that script.
-async fn fetch_signature_timestamp(http: &reqwest::Client) -> Option<u32> {
+/// Load the YouTube player JS (`base.js`) the way ArchiveTune's NewPipe
+/// helper does: fetch the watch page, find the `base.js` URL, download it.
+/// The script yields both the `signatureTimestamp` and the signature/`n`
+/// decipher functions, so it is fetched once and cached (see
+/// `YtMusic::player_js`).
+async fn fetch_player_js(http: &reqwest::Client) -> Option<String> {
     let page = http
         .get("https://music.youtube.com/")
         .header(reqwest::header::USER_AGENT, WEB_REMIX_UA)
@@ -206,16 +272,14 @@ async fn fetch_signature_timestamp(http: &reqwest::Client) -> Option<u32> {
             ensure_leading_slash(&js_path)
         )
     };
-    let js = http
-        .get(&js_url)
+    http.get(&js_url)
         .header(reqwest::header::USER_AGENT, WEB_REMIX_UA)
         .send()
         .await
         .ok()?
         .text()
         .await
-        .ok()?;
-    parse_signature_timestamp(&js)
+        .ok()
 }
 
 /// Pull the player JS URL out of the YouTube Music page HTML
@@ -246,6 +310,256 @@ fn parse_signature_timestamp(js: &str) -> Option<u32> {
         .and_then(|m| m.as_str().parse::<u32>().ok())
 }
 
+/// Extract a balanced `{...}` / `[...]` block starting at byte `start`
+/// (which must point at the opening delimiter), skipping string literals
+/// and comments. Returns the block text and the index just past it.
+/// This is the small parser NewPipe's `YoutubeSignatureUtils` uses to cut
+/// individual functions out of the multi-megabyte player script.
+fn extract_balanced(s: &str, start: usize, open: u8, close: u8) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    let mut i = start;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' | b'`' => quote = Some(c),
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            _ if c == open => depth += 1,
+            _ if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((s[start..=i].to_string(), i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Is the byte before `idx` a non-identifier byte (or string start)?
+fn ident_boundary_before(s: &str, idx: usize) -> bool {
+    s.as_bytes()
+        .get(idx.wrapping_sub(1))
+        .map(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+        .unwrap_or(true)
+}
+
+/// Slice `function(...){...}` starting at `fn_start`; when the definition
+/// is anonymous, wrap it as `var name=function...;` so the snippet is
+/// callable by `name` in the same eval.
+fn function_text_from(js: &str, fn_start: usize, name: &str, named: bool) -> Option<String> {
+    let brace = js[fn_start..].find('{')? + fn_start;
+    let (_, end) = extract_balanced(js, brace, b'{', b'}')?;
+    let text = &js[fn_start..end];
+    if named {
+        Some(text.to_string())
+    } else {
+        Some(format!("var {name}={text};"))
+    }
+}
+
+/// Find `function NAME(...) {...}` or `NAME = function(...) {...}` in the
+/// player JS and return an evaluable snippet defining `name`.
+fn find_named_function(js: &str, name: &str) -> Option<String> {
+    let esc = regex::escape(name);
+    if let Ok(re) = regex::Regex::new(&format!(r"function\s+{esc}\s*\(")) {
+        for m in re.find_iter(js) {
+            if ident_boundary_before(js, m.start()) {
+                return function_text_from(js, m.start(), name, true);
+            }
+        }
+    }
+    if let Ok(re) = regex::Regex::new(&format!(r"{esc}\s*=\s*function\s*\(")) {
+        for m in re.find_iter(js) {
+            if ident_boundary_before(js, m.start()) {
+                let fpos = js[m.start()..m.end()].find("function")? + m.start();
+                return function_text_from(js, fpos, name, false);
+            }
+        }
+    }
+    None
+}
+
+/// Find `var NAME = {...}` / `NAME = {...}` (or `[...]`) and return an
+/// evaluable snippet defining `name`.
+fn named_block_snippet(js: &str, name: &str, open: char, close: u8) -> Option<String> {
+    let esc = regex::escape(name);
+    let re = regex::Regex::new(&format!(r"(?:var\s+)?{esc}\s*=\s*\{open}")).ok()?;
+    for m in re.find_iter(js) {
+        if !ident_boundary_before(js, m.start()) {
+            continue;
+        }
+        let brace = m.end() - 1;
+        let (_, end) = extract_balanced(js, brace, open as u8, close)?;
+        let text = &js[m.start()..end];
+        return Some(if text.starts_with("var") {
+            format!("{text};")
+        } else {
+            format!("var {text};")
+        });
+    }
+    None
+}
+
+/// Evaluate a small JS snippet in QuickJS and return its string result.
+/// Used only for the extracted signature/`n` functions (pure string
+/// transforms), never for whole-page execution.
+fn eval_js_string(code: &str) -> Option<String> {
+    let rt = rquickjs::Runtime::new().ok()?;
+    let ctx = rquickjs::Context::full(&rt).ok()?;
+    ctx.with(|ctx| ctx.eval::<String, _>(code.as_bytes()).ok())
+}
+
+/// Decipher a `signatureCipher` value the way NewPipe does: locate the
+/// signature function (`.sig||fn(`), its cipher helper object, evaluate
+/// both in QuickJS and call the function on the ciphered signature.
+fn decipher_signature(js: &str, sig: &str) -> Option<String> {
+    let re = regex::Regex::new(r"\.sig\|\|([a-zA-Z0-9_$]+)\(").ok()?;
+    let Some(name) = re
+        .captures(js)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+    else {
+        tracing::debug!("decipher: signature function name not found in player JS");
+        return None;
+    };
+    let Some(fn_snip) = find_named_function(js, &name) else {
+        tracing::debug!("decipher: definition of signature function {name} not found");
+        return None;
+    };
+    // First parameter name (skip `a.split(...)`-style calls on it when
+    // hunting for the cipher helper object).
+    let param_re =
+        regex::Regex::new(r"function\s*(?:[a-zA-Z0-9_$]+)?\s*\(\s*([a-zA-Z0-9_$]+)").ok()?;
+    let param = param_re
+        .captures(&fn_snip)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+    let mut code = String::new();
+    if let Ok(helper_re) = regex::Regex::new(r"([a-zA-Z0-9_$]+)\.[a-zA-Z0-9_$]+\(") {
+        for caps in helper_re.captures_iter(&fn_snip) {
+            let helper = caps[1].to_string();
+            if Some(&helper) != param.as_ref() && helper != name {
+                if let Some(obj) = named_block_snippet(js, &helper, '{', b'}') {
+                    code.push_str(&obj);
+                    code.push('\n');
+                    break;
+                }
+            }
+        }
+    }
+    code.push_str(&fn_snip);
+    code.push('\n');
+    code.push_str(&format!("{name}({})", serde_json::to_string(sig).ok()?));
+    let out = eval_js_string(&code);
+    if out.is_none() {
+        tracing::debug!("decipher: QuickJS eval of signature function {name} failed");
+    }
+    out
+}
+
+/// Transform the `n` throttling parameter the way yt-dlp/NewPipe do:
+/// locate the n-function (`.get("n"))&&(b=fn(` or array form
+/// `b=ARR[i](`), extract it, and evaluate it on the current value.
+fn transform_n(js: &str, n: &str) -> Option<String> {
+    let re = regex::Regex::new(r#"\.get\("n"\)\)&&\(b=([a-zA-Z0-9_$]+)(?:\[(\d+)\])?\("#).ok()?;
+    let Some(caps) = re.captures(js) else {
+        tracing::debug!("decipher: n-function reference not found in player JS");
+        return None;
+    };
+    let name = caps[1].to_string();
+    let arg = serde_json::to_string(n).ok()?;
+    let code = if let Some(idx) = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok()) {
+        format!(
+            "{}\n{name}[{idx}]({arg})",
+            named_block_snippet(js, &name, '[', b']')?
+        )
+    } else {
+        format!("{}\n{name}({arg})", find_named_function(js, &name)?)
+    };
+    let out = eval_js_string(&code);
+    if out.is_none() {
+        tracing::debug!("decipher: QuickJS eval of n-function {name} failed");
+    }
+    out
+}
+
+/// Build a playable URL from a `signatureCipher` format: decipher `s`,
+/// transform `n` (refusing throttled URLs when the transform is
+/// unavailable), and append the signature under its `sp` name.
+fn decipher_format_with_js(js: &str, f: &Value) -> Option<String> {
+    let cipher = f["signatureCipher"]
+        .as_str()
+        .or_else(|| f["cipher"].as_str())?;
+    let parsed = reqwest::Url::parse(&format!("https://invalid/?{cipher}")).ok()?;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let get = |k: &str| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.clone());
+    let sig = decipher_signature(js, &get("s")?)?;
+    let sp = get("sp").unwrap_or_else(|| "signature".to_string());
+    let base = get("url")?;
+    let mut url = reqwest::Url::parse(&base).ok()?;
+    let mut kept: Vec<(String, String)> = Vec::new();
+    let mut n_val: Option<String> = None;
+    for (k, v) in url.query_pairs() {
+        if k == "n" {
+            n_val = Some(v.into_owned());
+        } else {
+            kept.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    let transformed_n = match &n_val {
+        Some(n) => Some(transform_n(js, n)?),
+        None => None,
+    };
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in &kept {
+            qp.append_pair(k, v);
+        }
+        if let Some(t) = &transformed_n {
+            qp.append_pair("n", t);
+        }
+        qp.append_pair(&sp, &sig);
+    }
+    Some(url.to_string())
+}
+
 fn client_context(client: InnertubeClient, hl: &str, gl: &str) -> Value {
     let mut c = json!({
         "clientName": client.name,
@@ -253,12 +567,8 @@ fn client_context(client: InnertubeClient, hl: &str, gl: &str) -> Value {
         "hl": hl,
         "gl": gl,
     });
-    if client.android {
-        c["osName"] = json!("Android");
-        c["osVersion"] = json!("15");
-        c["deviceMake"] = json!("Google");
-        c["deviceModel"] = json!("Pixel 9 Pro");
-        c["androidSdkVersion"] = json!("35");
+    for (k, v) in client.extra {
+        c[k] = json!(v);
     }
     json!({
         "client": c,
@@ -283,6 +593,14 @@ pub struct YtMusic {
     /// WEB_REMIX player requests; without it YouTube replies `UNPLAYABLE`
     /// with no `playbackTracking`, so history sync could never fire.
     signature_timestamp: tokio::sync::OnceCell<Option<u32>>,
+    /// Cached player JS text (source of both the timestamp above and the
+    /// signature/`n` decipher functions). Only successful fetches stick.
+    player_js: tokio::sync::OnceCell<String>,
+    /// Anonymous visitorData from the `visitor_id` endpoint, fetched once
+    /// when no saved visitorData exists. Sending it (context + header) is
+    /// what keeps anonymous clients (VISIONOS/ANDROID_VR) from being
+    /// bot-checked — meiro does exactly this before resolving audio.
+    anon_visitor_data: tokio::sync::OnceCell<String>,
 }
 
 impl YtMusic {
@@ -317,6 +635,8 @@ impl YtMusic {
             account_email,
             ytdlp,
             signature_timestamp: tokio::sync::OnceCell::new(),
+            player_js: tokio::sync::OnceCell::new(),
+            anon_visitor_data: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -357,9 +677,56 @@ impl YtMusic {
         }
         // Never cache a transient failure; a later call retries the lookup.
         // Racing initializations are harmless (the value is the same player).
-        let sts = fetch_signature_timestamp(&self.http).await?;
+        let js = self.player_js().await?;
+        let sts = parse_signature_timestamp(&js)?;
         let _ = self.signature_timestamp.set(Some(sts));
         Some(sts)
+    }
+
+    /// Anonymous visitorData via the `visitor_id` endpoint (meiro fetches
+    /// one before resolving audio anonymously; without it the anonymous
+    /// clients get bot-checked LOGIN_REQUIRED from most IPs). Cached on
+    /// success only.
+    async fn anon_visitor_data(&self) -> Option<String> {
+        if let Some(vd) = self.anon_visitor_data.get() {
+            return Some(vd.clone());
+        }
+        let mut h = self.headers_for(WEB_REMIX);
+        // Stay anonymous even when a login cookie exists (meiro resolves
+        // audio anonymously, period).
+        h.remove(reqwest::header::AUTHORIZATION);
+        h.remove(reqwest::header::COOKIE);
+        let body = json!({"context": self.context(WEB_REMIX)});
+        let r: Value = self
+            .http
+            .post(VISITOR_ID_URL)
+            .headers(h)
+            .json(&body)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let vd = r["responseContext"]["visitorData"].as_str()?;
+        if vd.is_empty() {
+            return None;
+        }
+        let vd = vd.to_string();
+        let _ = self.anon_visitor_data.set(vd.clone());
+        Some(vd)
+    }
+
+    /// Player JS text, fetched once and cached (failures are retried on
+    /// the next call). Used for the signature timestamp and for
+    /// extracting the signature/`n` decipher functions.
+    async fn player_js(&self) -> Option<String> {
+        if let Some(js) = self.player_js.get() {
+            return Some(js.clone());
+        }
+        let js = fetch_player_js(&self.http).await?;
+        let _ = self.player_js.set(js.clone());
+        Some(js)
     }
 
     /// InnerTube player request body for `client` (ArchiveTune `PlayerBody`).
@@ -651,6 +1018,13 @@ impl YtMusic {
         if !self.is_logged_in() {
             anyhow::bail!("sign in first, e.g. `tuitone login`");
         }
+        // A dead/expired cookie still gets HTTP 200 from browse — with
+        // empty contents that looks exactly like an empty history. Verify
+        // the session is recognized first so the failure is actionable
+        // instead of silently showing nothing to sync/check.
+        self.fetch_account_info().await.context(
+            "YouTube Music session expired or invalid (run `tuitone login` for a fresh cookie)",
+        )?;
         let body = json!({
             "context": self.context(WEB_REMIX),
             "browseId": HISTORY_BROWSE_ID,
@@ -698,17 +1072,20 @@ impl YtMusic {
         Ok(())
     }
 
-    /// ArchiveTune-core-style resolution: ANDROID_MUSIC, then WEB_REMIX, then yt-dlp.
+    /// ArchiveTune/meiro-style resolution: anonymous direct-URL clients
+    /// (VISIONOS, ANDROID_VR, ANDROID_MUSIC), then WEB_REMIX with
+    /// in-process decipher, then TVHTML5_SIMPLY, then yt-dlp. Every
+    /// response's playbackTracking is kept along the way, so history
+    /// sync works no matter which client produced the audio.
     async fn player_stream(&self, video_id: &str) -> Result<StreamInfo> {
         let mut last_err = String::new();
-        // Signed in: WEB_REMIX first, because it returns playbackTracking
-        // (history sync). Anonymous: ANDROID_MUSIC is the most reliable for
-        // direct audio URLs.
-        let clients: [InnertubeClient; 2] = if self.is_logged_in() {
-            [WEB_REMIX, ANDROID_MUSIC]
-        } else {
-            [ANDROID_MUSIC, WEB_REMIX]
-        };
+        let clients: [InnertubeClient; 5] = [
+            VISIONOS,
+            ANDROID_VR,
+            ANDROID_MUSIC,
+            WEB_REMIX,
+            TVHTML5_SIMPLY,
+        ];
         // ArchiveTune resolves the telemetry URL from the player response even
         // when the playable format has to come from NewPipe/yt-dlp (Web
         // clients return ciphered-only formats). Keep it across the fallback
@@ -731,9 +1108,9 @@ impl YtMusic {
                 }
                 Ok((None, tracking)) => {
                     playback_tracking = playback_tracking.or(tracking);
-                    last_err = format!("{}: ciphered formats need decipher", client.name);
+                    last_err = format!("{}: no playable format", client.name);
                     tracing::debug!(
-                        "InnerTube {} for {video_id}: ciphered formats need decipher",
+                        "InnerTube {} for {video_id}: no playable format (direct probe failed / decipher failed)",
                         client.name
                     );
                 }
@@ -822,6 +1199,51 @@ impl YtMusic {
         playback_tracking_from(&r)
     }
 
+    fn stream_info_from(
+        &self,
+        f: &Value,
+        url: String,
+        resolved_by: String,
+        expires_at_ms: i64,
+    ) -> StreamInfo {
+        StreamInfo {
+            url,
+            mime_type: f["mimeType"].as_str().map(|s| s.to_string()),
+            codecs: f["audioQuality"]
+                .as_str()
+                .or_else(|| f["quality"].as_str())
+                .map(|s| s.to_string()),
+            bitrate: f["bitrate"].as_u64().map(|x| x as u32),
+            sample_rate: f["audioSampleRate"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .or_else(|| f["audioSampleRate"].as_u64().map(|x| x as u32)),
+            headers: Default::default(),
+            expires_at_ms: Some(expires_at_ms),
+            resolved_by,
+            format_hint: None,
+            playback_tracking: None,
+        }
+    }
+
+    /// Validate a candidate stream URL with a 1-byte range request
+    /// (meiro's probe): dead/throttled URLs answer 403 here instead of
+    /// failing mysteriously inside mpv after playback "started".
+    async fn probe_url(&self, url: &str, user_agent: &str) -> bool {
+        match self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .header("Range", "bytes=0-0")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            Ok(resp) => matches!(resp.status().as_u16(), 200 | 206),
+            Err(_) => false,
+        }
+    }
+
     /// POST a player request for `client` and parse it into
     /// `(playable direct format?, playbackTracking URL)`. The tracking URL is
     /// returned independently of whether a direct format exists, because
@@ -837,11 +1259,24 @@ impl YtMusic {
         } else {
             None
         };
-        let body = self.player_body(video_id, client, sts);
+        let mut body = self.player_body(video_id, client, sts);
+        let mut headers = self.headers_for(client);
+        // Anonymous clients need visitorData continuity or YouTube
+        // bot-checks them (LOGIN_REQUIRED "confirm you're not a bot").
+        // Saved visitorData (signed-in configs) already rides along via
+        // context()/headers_for; fetch an anonymous one otherwise.
+        if !client.cookie_auth && self.visitor_data.is_empty() {
+            if let Some(vd) = self.anon_visitor_data().await {
+                body["context"]["client"]["visitorData"] = json!(vd);
+                if let Ok(v) = vd.parse::<reqwest::header::HeaderValue>() {
+                    headers.insert("X-Goog-Visitor-Id", v);
+                }
+            }
+        }
         let r: Value = self
             .http
             .post(PLAYER_URL)
-            .headers(self.headers_for(client))
+            .headers(headers)
             .json(&body)
             .send()
             .await
@@ -863,70 +1298,97 @@ impl YtMusic {
         if sd.is_null() {
             anyhow::bail!("{}: no streamingData", client.name);
         }
-        let mut direct_best: Option<(u64, &Value)> = None;
-        let mut ciphered = 0usize;
+        let expires_secs = sd["expiresInSeconds"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| sd["expiresInSeconds"].as_i64())
+            .unwrap_or(300);
+        let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_secs.max(60) * 1000;
+        let tracking = playback_tracking_from(&r);
+
+        // Audio candidates, best bitrate first. DRC renders and
+        // non-default-language dubs are skipped (meiro does the same);
+        // the default-language track is what a music player wants.
+        let mut direct: Vec<(u64, &Value)> = Vec::new();
+        let mut ciphered: Vec<(u64, &Value)> = Vec::new();
         for key in ["adaptiveFormats", "formats"] {
             if let Some(arr) = sd[key].as_array() {
                 for f in arr {
                     let mime = f["mimeType"].as_str().unwrap_or("");
-                    // Audio only: ArchiveTune checks `width == null`; mime check is equivalent here.
-                    let is_audio = mime.contains("audio/");
-                    if !is_audio {
+                    if !mime.contains("audio/") {
                         continue;
                     }
-                    if let Some(url) = f["url"].as_str() {
-                        if url.is_empty() {
-                            continue;
-                        }
-                        let br = f["bitrate"].as_u64().unwrap_or(0);
-                        if direct_best.map(|(b, _)| br >= b).unwrap_or(true) {
-                            direct_best = Some((br, f));
-                        }
+                    if f["isDrc"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    if f["audioTrack"]["audioIsDefault"].as_bool() == Some(false) {
+                        continue;
+                    }
+                    let br = f["bitrate"].as_u64().unwrap_or(0);
+                    if f["url"].as_str().is_some_and(|u| !u.is_empty()) {
+                        direct.push((br, f));
                     } else if f["signatureCipher"].as_str().is_some()
                         || f["cipher"].as_str().is_some()
                     {
-                        ciphered += 1;
+                        ciphered.push((br, f));
                     }
                 }
             }
         }
-        if let Some((_, b)) = direct_best {
-            let url = b["url"].as_str().unwrap_or_default().to_string();
-            let expires_secs = sd["expiresInSeconds"]
-                .as_str()
-                .and_then(|s| s.parse::<i64>().ok())
-                .or_else(|| sd["expiresInSeconds"].as_i64())
-                .unwrap_or(300);
-            let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_secs.max(60) * 1000;
-            let playback_tracking = playback_tracking_from(&r);
-            let info = StreamInfo {
-                url,
-                mime_type: b["mimeType"].as_str().map(|s| s.to_string()),
-                codecs: b["audioQuality"]
-                    .as_str()
-                    .or_else(|| b["quality"].as_str())
-                    .map(|s| s.to_string()),
-                bitrate: b["bitrate"].as_u64().map(|x| x as u32),
-                sample_rate: b["audioSampleRate"]
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .or_else(|| b["audioSampleRate"].as_u64().map(|x| x as u32)),
-                headers: Default::default(),
-                expires_at_ms: Some(expires_at_ms),
-                resolved_by: format!("ytmusic:{}", client.name),
-                format_hint: None,
-                playback_tracking: None,
-            };
-            return Ok((Some(info), playback_tracking));
+        direct.sort_by_key(|a| std::cmp::Reverse(a.0));
+        ciphered.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        // Direct URLs first, each probe-validated before mpv ever sees it.
+        for (_, f) in direct.iter().take(3) {
+            let url = f["url"].as_str().unwrap_or_default();
+            if self.probe_url(url, client.user_agent).await {
+                let info = self.stream_info_from(
+                    f,
+                    url.to_string(),
+                    format!("ytmusic:{}", client.name),
+                    expires_at_ms,
+                );
+                return Ok((Some(info), tracking));
+            }
+            tracing::debug!(
+                "probe rejected direct URL from {} for {video_id}",
+                client.name
+            );
         }
-        // No direct URL: the stream will have to come from yt-dlp (our NewPipe
-        // equivalent, which deciphers `s`/`n`). Return the tracking URL anyway —
+        // Ciphered formats (WEB_REMIX): decipher in-process with QuickJS
+        // (NewPipe-style) instead of shelling out to yt-dlp.
+        if !ciphered.is_empty() {
+            if let Some(js) = self.player_js().await {
+                for (_, f) in ciphered.iter().take(2) {
+                    if let Some(url) = decipher_format_with_js(&js, f) {
+                        if self.probe_url(&url, client.user_agent).await {
+                            let info = self.stream_info_from(
+                                f,
+                                url,
+                                format!("ytmusic:{}+decipher", client.name),
+                                expires_at_ms,
+                            );
+                            return Ok((Some(info), tracking));
+                        }
+                        tracing::debug!(
+                            "deciphered URL from {} rejected by probe (PO token?)",
+                            client.name
+                        );
+                    }
+                }
+                tracing::debug!(
+                    "in-process decipher failed/probe-rejected for {video_id} via {}",
+                    client.name
+                );
+            }
+        }
+        // No usable format from this client. Return the tracking URL anyway —
         // ArchiveTune reports the listen from the player response regardless of
         // which path actually produced the audio.
-        if ciphered == 0 {
+        if direct.is_empty() && ciphered.is_empty() {
             anyhow::bail!("{}: no audio formats", client.name);
         }
-        Ok((None, playback_tracking_from(&r)))
+        Ok((None, tracking))
     }
 
     /// Fallback: `yt-dlp -f bestaudio/best -g "https://music.youtube.com/watch?v=ID"`.
@@ -2042,6 +2504,56 @@ mod tests {
         assert_eq!(parse_signature_timestamp("signatureTimestamp:12"), None);
     }
 
+    /// Synthetic player JS in the shapes base.js actually uses: cipher
+    /// helper object + signature function, and an `n` function. The
+    /// decipher pipeline (extract → QuickJS eval) must reproduce the
+    /// transforms without any network.
+    const FAKE_PLAYER_JS: &str = r#"
+        var ZZ={reverse:function(a){a.reverse()},splice:function(a,b){a.splice(0,b)}};
+        var sigFn=function(a){a=a.split("");ZZ.reverse(a);ZZ.splice(a,2);return a.join("")};
+        function nFn(a){var b=a.split("");b.reverse();return b.join("")}
+        x=c.sig||sigFn(a);
+        y=d.get("n"))&&(b=nFn(a));
+    "#;
+
+    #[test]
+    fn decipher_extracts_signature_and_n_transforms() {
+        // "abcdef" -> reverse -> "fedcba" -> splice(0,2) -> "dcba".
+        assert_eq!(
+            decipher_signature(FAKE_PLAYER_JS, "abcdef").as_deref(),
+            Some("dcba")
+        );
+        assert_eq!(
+            transform_n(FAKE_PLAYER_JS, "xyz123").as_deref(),
+            Some("321zyx")
+        );
+        // Array-form n function (b=ARR[i](a)).
+        let array_js = r#"
+            var NF=[function(a){return a+"1"},function(a){return a+"2"}];
+            z=e.get("n"))&&(b=NF[1](a));
+        "#;
+        assert_eq!(transform_n(array_js, "x").as_deref(), Some("x2"));
+        // Unknown shapes degrade to None (caller falls back cleanly).
+        assert_eq!(decipher_signature("nothing to see here", "abc"), None);
+        assert_eq!(transform_n("nothing to see here", "abc"), None);
+    }
+
+    #[test]
+    fn decipher_format_builds_playable_url() {
+        let f = json!({
+            "signatureCipher": "s=abcdef&sp=sig&url=https%3A%2F%2Fexample.com%2Fvideoplayback%3Fn%3Dxyz123%26id%3D1"
+        });
+        let url = decipher_format_with_js(FAKE_PLAYER_JS, &f).expect("deciphered URL");
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(pairs.contains(&("sig".into(), "dcba".into())), "{pairs:?}");
+        assert!(pairs.contains(&("n".into(), "321zyx".into())), "{pairs:?}");
+        assert!(pairs.contains(&("id".into(), "1".into())), "{pairs:?}");
+    }
+
     #[test]
     fn player_js_url_is_extracted_from_page() {
         let html = r#"{"jsUrl":"/s/player/05692067/player_es6.vflset/en_US/base.js"}"#;
@@ -2288,6 +2800,51 @@ mod tests {
             tracking.is_some(),
             "player response still carries the telemetry URL"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "network test; run manually with --ignored"]
+    async fn live_direct_stream_avoids_ytdlp() {
+        // At least one of the first search hits should resolve through an
+        // InnerTube client (direct URL or in-process decipher) rather
+        // than the yt-dlp subprocess. Environment-dependent: a
+        // bot-flagged IP can fail every anonymous client — that is
+        // exactly what this manual test is for surfacing.
+        let _ = tracing_subscriber::fmt::try_init();
+        let y = YtMusic::new(
+            "en".into(),
+            "US",
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+            "yt-dlp".into(),
+            20,
+        )
+        .unwrap();
+        let tracks = y
+            .search_filtered("Queen - Bohemian Rhapsody", Some(FILTER_SONG))
+            .await
+            .expect("search")
+            .tracks;
+        assert!(!tracks.is_empty(), "search returned no tracks");
+        let mut tried: Vec<String> = Vec::new();
+        for t in tracks.iter().take(3) {
+            match y.player_stream(&t.id).await {
+                Ok(info) => {
+                    eprintln!("{} resolved via {}", t.id, info.resolved_by);
+                    tried.push(format!("{} via {}", t.id, info.resolved_by));
+                    if info.resolved_by != "ytmusic:yt-dlp" {
+                        return;
+                    }
+                }
+                Err(e) => tried.push(format!("{} ERROR {e:#}", t.id)),
+            }
+        }
+        panic!("all resolutions fell back to yt-dlp or failed: {tried:?}");
     }
 
     #[tokio::test]

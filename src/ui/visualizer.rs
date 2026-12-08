@@ -122,7 +122,10 @@ pub(super) fn big_spectrum(
 /// The top partial cell uses a half-block glyph so a 1–2 row strip still
 /// reads as a spectrum instead of a binary on/off pattern.
 fn spectrum_rows(vals: &[f64], h: usize) -> Vec<Line<'static>> {
-    const GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    // Static glyphs, not String per cell: this runs every frame at up to
+    // ~160×40 cells, and a heap allocation per cell was the single biggest
+    // per-frame cost in the visualizer.
+    const GLYPHS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
     let h = h.max(1);
     let mut rows = Vec::with_capacity(h);
     for r in (0..h).rev() {
@@ -131,14 +134,14 @@ fn spectrum_rows(vals: &[f64], h: usize) -> Vec<Line<'static>> {
         let cell = 1.0 / h as f64;
         let mut spans = Vec::with_capacity(vals.len());
         for v in vals {
-            let (ch, color): (String, Color) = if *v >= upper {
-                ("█".to_string(), spectrum_color(upper))
+            let (ch, color): (&'static str, Color) = if *v >= upper {
+                ("█", spectrum_color(upper))
             } else if *v <= lower {
-                (" ".to_string(), DIM)
+                (" ", DIM)
             } else {
                 let frac = ((*v - lower) / cell).clamp(0.0, 1.0);
                 let level = (frac * 8.0).round().clamp(1.0, 7.0) as usize;
-                (GLYPHS[level - 1].to_string(), spectrum_color(*v))
+                (GLYPHS[level - 1], spectrum_color(*v))
             };
             spans.push(Span::styled(ch, Style::default().fg(color)));
         }

@@ -47,16 +47,33 @@ pub(super) fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::
             } else {
                 Style::default().fg(TEXT)
             };
-            ListItem::new(Line::from(vec![
+            let slot = if cur {
+                playing_glyph(app, true)
+            } else {
+                "♥  "
+            };
+            let spans = vec![
+                Span::styled(slot, Style::default().fg(if cur { GOOD } else { PINK })),
                 Span::styled(
-                    if cur { "▶ " } else { "♥ " },
-                    Style::default().fg(if cur { GOOD } else { PINK }),
+                    format!("{:>2}  ", i + 1),
+                    Style::default().fg(if sel { SUBTEXT } else { DIM }),
                 ),
-                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
                 Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
-                dim_span(format!("  — {}", t.artist_line())),
-            ]))
-            .style(style)
+                Span::styled(
+                    format!("  — {}", t.artist_line()),
+                    Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                ),
+            ];
+            let line = match row_duration(app, t, cur) {
+                Some(d) => Line::from(right_aligned_duration(
+                    spans,
+                    &d,
+                    Style::default().fg(ACCENT2),
+                    cols[0].width.saturating_sub(2) as usize,
+                )),
+                None => Line::from(spans),
+            };
+            ListItem::new(line).style(style)
         })
         .collect();
     f.render_widget(
@@ -100,13 +117,33 @@ pub(super) fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::
             } else {
                 Style::default().fg(TEXT)
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(if cur { "▶ " } else { "♪ " }, Style::default().fg(GOOD)),
-                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
+            let slot = if cur {
+                playing_glyph(app, true)
+            } else {
+                "♪  "
+            };
+            let spans = vec![
+                Span::styled(slot, Style::default().fg(GOOD)),
+                Span::styled(
+                    format!("{:>2}  ", i + 1),
+                    Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                ),
                 Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
-                dim_span(format!("  — {}", t.artist_line())),
-            ]))
-            .style(style)
+                Span::styled(
+                    format!("  — {}", t.artist_line()),
+                    Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                ),
+            ];
+            let line = match row_duration(app, t, cur) {
+                Some(d) => Line::from(right_aligned_duration(
+                    spans,
+                    &d,
+                    Style::default().fg(ACCENT2),
+                    cols[1].width.saturating_sub(2) as usize,
+                )),
+                None => Line::from(spans),
+            };
+            ListItem::new(line).style(style)
         })
         .collect();
     if history.is_empty() {

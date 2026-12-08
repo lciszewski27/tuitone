@@ -184,6 +184,51 @@ impl Player {
         Ok(serde_json::from_str(&line).unwrap_or(Value::Null))
     }
 
+    /// Run several commands over ONE IPC connection, matched back by
+    /// `request_id`. Polling used to open a fresh socket connection per
+    /// property (4 connections × 5/second); mpv answers pipelined
+    /// requests on the same connection in order, and the ids make the
+    /// matching robust against any stray/event lines in between.
+    /// Returns one reply per command, in order (`Null` on failure).
+    async fn cmd_batch(&self, commands: &[Value]) -> Vec<Value> {
+        let missing = vec![Value::Null; commands.len()];
+        let mut s = match self.connect().await {
+            Ok(s) => s,
+            Err(_) => return missing,
+        };
+        let mut out = String::new();
+        for (i, c) in commands.iter().enumerate() {
+            let msg = json!({"command": c, "request_id": i + 1});
+            out.push_str(&serde_json::to_string(&msg).unwrap_or_default());
+            out.push('\n');
+        }
+        if s.write_all(out.as_bytes()).await.is_err() {
+            return missing;
+        }
+        let mut r = BufReader::new(s);
+        let mut by_id: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
+        // Cap the lines read so a misbehaving daemon can never wedge us.
+        let cap = commands.len() * 4 + 16;
+        for _ in 0..cap {
+            if by_id.len() >= commands.len() {
+                break;
+            }
+            let mut line = String::new();
+            match r.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if let Some(id) = v.get("request_id").and_then(|x| x.as_u64()) {
+                    by_id.insert(id as usize, v);
+                }
+            }
+        }
+        (1..=commands.len())
+            .map(|i| by_id.remove(&i).unwrap_or(Value::Null))
+            .collect()
+    }
+
     /// Map a module/provider format hint to an ffmpeg demuxer name.
     /// Extensionless DASH/HLS URLs need this — probing alone often fails.
     /// A FLAC label is also honoured so a lossless module stream is opened by
@@ -278,38 +323,36 @@ impl Player {
         // playback continue — `poll()` will surface a later stall.
         let start = std::time::Instant::now();
         loop {
-            let advanced = self
-                .cmd(json!(["get_property", "time-pos"]))
-                .await
-                .ok()
-                .and_then(|r| r.get("data").and_then(|d| d.as_f64()))
-                .map(|p| p > 0.05)
-                .unwrap_or(false);
-            if advanced {
+            // One batched probe per iteration (was 3 connections × 4/s).
+            let probe = self
+                .cmd_batch(&[
+                    json!(["get_property", "time-pos"]),
+                    json!(["get_property", "duration"]),
+                    json!(["get_property", "eof-reached"]),
+                ])
+                .await;
+            let pos = probe
+                .first()
+                .and_then(|r| r.get("data"))
+                .and_then(|d| d.as_f64());
+            if pos.map(|p| p > 0.05).unwrap_or(false) {
                 break;
             }
             // Duration shows up as soon as the manifest is parsed, well before
             // the first audible frame — good enough to stop blocking the UI.
-            let has_duration = self
-                .cmd(json!(["get_property", "duration"]))
-                .await
-                .ok()
-                .and_then(|r| r.get("data").and_then(|d| d.as_f64()))
-                .map(|d| d > 0.0)
-                .unwrap_or(false);
-            if has_duration {
-                self.duration_secs = self
-                    .cmd(json!(["get_property", "duration"]))
-                    .await
-                    .ok()
-                    .and_then(|r| r.get("data").and_then(|d| d.as_f64()));
+            let dur = probe
+                .get(1)
+                .and_then(|r| r.get("data"))
+                .and_then(|d| d.as_f64())
+                .filter(|d| *d > 0.0);
+            if let Some(d) = dur {
+                self.duration_secs = Some(d);
                 break;
             }
-            let eof = self
-                .cmd(json!(["get_property", "eof-reached"]))
-                .await
-                .ok()
-                .and_then(|r| r.get("data").and_then(|d| d.as_bool()))
+            let eof = probe
+                .get(2)
+                .and_then(|r| r.get("data"))
+                .and_then(|d| d.as_bool())
                 .unwrap_or(false);
             if eof {
                 self.state = PlayState::Stopped;
@@ -362,7 +405,34 @@ impl Player {
         Ok(())
     }
 
+    /// Explicit pause/resume (MPRIS Play/Pause must not toggle blindly).
+    pub async fn set_paused(&mut self, paused: bool) -> Result<()> {
+        if self.demo {
+            self.state = match (paused, self.state.clone()) {
+                (true, _) => PlayState::Paused,
+                (false, PlayState::Stopped) => PlayState::Stopped,
+                (false, _) => PlayState::Playing,
+            };
+            return Ok(());
+        }
+        if self.child.is_none() {
+            return Ok(());
+        }
+        let _ = self.cmd(json!(["set_property", "pause", paused])).await?;
+        self.state = if paused {
+            PlayState::Paused
+        } else if self.state == PlayState::Stopped {
+            // Unpausing an idle (stopped) mpv does not restart the file;
+            // the caller reloads the track when it wants Play-after-Stop.
+            PlayState::Stopped
+        } else {
+            PlayState::Playing
+        };
+        Ok(())
+    }
+
     pub async fn stop(&mut self) -> Result<()> {
+        self.position_secs = 0.0;
         if self.demo {
             self.state = PlayState::Stopped;
             return Ok(());
@@ -398,6 +468,20 @@ impl Player {
         Ok(())
     }
 
+    /// Absolute seek (MPRIS `SetPosition`).
+    pub async fn seek_to(&mut self, pos_secs: f64) -> Result<()> {
+        let pos_secs = pos_secs.max(0.0);
+        if self.demo {
+            self.position_secs = match self.duration_secs {
+                Some(d) if d > 0.0 => pos_secs.min(d),
+                _ => pos_secs,
+            };
+            return Ok(());
+        }
+        let _ = self.cmd(json!(["seek", pos_secs, "absolute"])).await?;
+        Ok(())
+    }
+
     pub async fn set_volume(&mut self, v: u8) -> Result<()> {
         self.volume = v.min(130);
         if self.demo {
@@ -428,16 +512,39 @@ impl Player {
         if self.child.is_none() {
             return;
         }
-        if let Ok(r) = self.cmd(json!(["get_property", "time-pos"])).await {
-            if let Some(p) = r.get("data").and_then(|d| d.as_f64()) {
-                self.position_secs = p;
-            }
+        // All four properties over a single IPC connection (see cmd_batch).
+        let r = self
+            .cmd_batch(&[
+                json!(["get_property", "time-pos"]),
+                json!(["get_property", "duration"]),
+                json!(["get_property", "pause"]),
+                json!(["get_property", "eof-reached"]),
+            ])
+            .await;
+        if let Some(p) = r
+            .first()
+            .and_then(|x| x.get("data"))
+            .and_then(|d| d.as_f64())
+        {
+            self.position_secs = p;
         }
-        if let Ok(r) = self.cmd(json!(["get_property", "duration"])).await {
-            self.duration_secs = r.get("data").and_then(|d| d.as_f64());
+        if r.len() > 1 {
+            self.duration_secs = r[1].get("data").and_then(|d| d.as_f64());
         }
-        if let Ok(r) = self.cmd(json!(["get_property", "pause"])).await {
-            if let Some(paused) = r.get("data").and_then(|d| d.as_bool()) {
+        // `pause=false` is also mpv's answer when idle with no file
+        // loaded; only trust it while a file is actually present, or a
+        // stopped player would spuriously flip back to "Playing".
+        let file_loaded = r
+            .first()
+            .and_then(|x| x.get("data"))
+            .and_then(|d| d.as_f64())
+            .is_some();
+        if file_loaded {
+            if let Some(paused) = r
+                .get(2)
+                .and_then(|x| x.get("data"))
+                .and_then(|d| d.as_bool())
+            {
                 self.state = if paused {
                     PlayState::Paused
                 } else {
@@ -446,10 +553,12 @@ impl Player {
             }
         }
         // Detect end of file.
-        if let Ok(r) = self.cmd(json!(["get_property", "eof-reached"])).await {
-            if r.get("data").and_then(|d| d.as_bool()).unwrap_or(false) {
-                self.state = PlayState::Stopped;
-            }
+        if r.get(3)
+            .and_then(|x| x.get("data"))
+            .and_then(|d| d.as_bool())
+            .unwrap_or(false)
+        {
+            self.state = PlayState::Stopped;
         }
     }
 }
