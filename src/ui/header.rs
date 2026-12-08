@@ -16,7 +16,8 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     let tabs = ["Now", "Search", "Queue", "Library", "Settings", "Help"];
     let idx = match app.screen {
         Screen::NowPlaying => 0,
-        Screen::Search => 1,
+        // Browse is a sub-view of Search: keep its tab highlighted.
+        Screen::Search | Screen::Browse => 1,
         Screen::Queue => 2,
         Screen::Library => 3,
         Screen::Settings => 4,

@@ -274,7 +274,7 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .block(card_state(
                     fit_title(
                         &format!("Albums ({})", app.results.albums.len()),
-                        Some("scroll loads more"),
+                        Some("Enter browse · a queue · scroll loads more"),
                         list_area.width,
                     ),
                     !app.input_mode,
@@ -313,7 +313,7 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .block(card_state(
                     fit_title(
                         &format!("Artists ({})", app.results.artists.len()),
-                        Some("scroll loads more"),
+                        Some("Enter browse · a queue · scroll loads more"),
                         list_area.width,
                     ),
                     !app.input_mode,
@@ -367,7 +367,7 @@ pub(super) fn draw_search(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .block(card_state(
                     fit_title(
                         &format!("Playlists ({})", app.results.playlists.len()),
-                        Some("scroll loads more"),
+                        Some("Enter browse · a queue · scroll loads more"),
                         list_area.width,
                     ),
                     !app.input_mode,

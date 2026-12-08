@@ -4,6 +4,7 @@
 //! module per screen, [`visualizer`] the lyrics + spectrum rendering, and
 //! [`player`] the now-playing footer. [`draw`] wires them together.
 
+mod browse;
 mod header;
 mod library;
 mod now;
@@ -24,6 +25,7 @@ use ratatui::{
 use crate::app::Screen;
 use theme::*;
 
+use browse::draw_browse;
 use header::draw_header;
 use library::draw_library;
 use now::draw_now_playing;
@@ -50,6 +52,7 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
 
     match app.screen {
         Screen::Search => draw_search(f, app, root[1]),
+        Screen::Browse => draw_browse(f, app, root[1]),
         Screen::Queue => draw_queue(f, app, root[1]),
         Screen::Library => draw_library(f, app, root[1]),
         Screen::Settings => draw_settings(f, app, root[1]),
@@ -299,6 +302,102 @@ mod tests {
         assert!(wide.contains("Queue stats"), "{wide}");
         let narrow = render_screen(crate::app::Screen::Queue, 70, 24).await;
         assert!(!narrow.contains("Queue stats"), "{narrow}");
+    }
+
+    #[tokio::test]
+    async fn browse_screen_shows_opened_tracklist() {
+        // Enter on an album/artist/playlist in Search opens this screen:
+        // kind + title in the card header, tracks with durations listed.
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        app.screen = crate::app::Screen::Browse;
+        app.browse_kind_label = "Album".into();
+        app.browse_title = "Master of Puppets".into();
+        app.browse_subtitle = "Metallica".into();
+        app.browse_tracks = vec![
+            crate::core::Track {
+                id: "t1".into(),
+                title: "Battery".into(),
+                artists: vec!["Metallica".into()],
+                duration_secs: Some(313),
+                ..Default::default()
+            },
+            crate::core::Track {
+                id: "t2".into(),
+                title: "Master of Puppets".into(),
+                artists: vec!["Metallica".into()],
+                duration_secs: Some(516),
+                ..Default::default()
+            },
+        ];
+        for (w, h) in [(110, 30), (70, 24)] {
+            let text = buffer_text(&render_custom(&app, w, h).await, w, h);
+            assert!(text.contains("Album: Master of Puppets"), "{text}");
+            assert!(text.contains("Battery"), "{text}");
+            assert!(text.contains("[5:13]"), "duration shown at {w}:\n{text}");
+            // The hint fits at 110; at 70 fit_title drops it whole (by
+            // design) rather than clipping it mid-word.
+            if w >= 100 {
+                assert!(text.contains("Enter play"), "hints at {w}:\n{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn artist_browse_shows_sections_and_preview() {
+        // Artist page: logo/name header, Top tracks + Albums + EPs on
+        // the left, selected top track's details on the right.
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        let top = crate::core::Track {
+            id: "t1".into(),
+            title: "Nothing Else Matters".into(),
+            artists: vec!["Metallica".into()],
+            album: Some("Metallica".into()),
+            duration_secs: Some(388),
+            ..Default::default()
+        };
+        app.screen = crate::app::Screen::Browse;
+        app.browse_is_artist = true;
+        app.browse_kind_label = "Artist".into();
+        app.browse_title = "Metallica".into();
+        app.browse_tracks = vec![top.clone()];
+        app.browse_albums = vec![crate::core::ArtistRelease {
+            id: "MPREb_x".into(),
+            title: "Master of Puppets".into(),
+            kind: "Album".into(),
+            year: Some(1986),
+            thumbnail_url: None,
+            artists: vec![],
+        }];
+        app.browse_eps = vec![crate::core::ArtistRelease {
+            id: "MPREb_y".into(),
+            title: "Garage Days".into(),
+            kind: "EP".into(),
+            year: Some(1987),
+            thumbnail_url: None,
+            artists: vec![],
+        }];
+        app.browse_preview_track = Some(top);
+        for (w, h) in [(110, 30), (70, 24)] {
+            let text = buffer_text(&render_custom(&app, w, h).await, w, h);
+            assert!(text.contains("Artist: Metallica"), "{text}");
+            assert!(text.contains("Top tracks"), "{text}");
+            assert!(
+                text.contains("Nothing Else Matters"),
+                "right preview at {w}:\n{text}"
+            );
+            // Albums/EPs rows are below the fold at 70 cols (the list
+            // scrolls); both sections must be visible when wide.
+            if w >= 100 {
+                assert!(text.contains("Albums"), "{text}");
+                assert!(text.contains("EPs"), "{text}");
+                assert!(text.contains("Master of Puppets"), "album row:\n{text}");
+                assert!(text.contains("Garage Days"), "EP row:\n{text}");
+            }
+        }
     }
 
     #[tokio::test]

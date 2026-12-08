@@ -317,6 +317,8 @@ pub(super) fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::la
         help("n · p", "next / previous track"),
         help("←/→ · b/f", "seek back / forward"),
         help("s", "stop playback"),
+        help("A", "artist page of current track"),
+        help("B", "album page of current track"),
     ];
     let right = vec![
         Line::from(Span::styled(

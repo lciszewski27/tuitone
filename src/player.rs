@@ -42,6 +42,14 @@ pub struct Player {
     pub state: PlayState,
     pub position_secs: f64,
     pub duration_secs: Option<f64>,
+    /// mpv reported end-of-file for the loaded file (edge the autoplay
+    /// logic fires on; cleared by load/stop/seeking away from the end).
+    pub eof_reached: bool,
+    /// Whether the previous poll still saw a loaded file. mpv at EOF
+    /// either reports `eof-reached` (keep-open style) or unloads to
+    /// idle and stops answering time-pos/duration at all — the
+    /// loaded→unloaded transition at the end is EOF in that mode.
+    prev_file_loaded: bool,
     pub current_url: Option<String>,
     demo: bool,
     /// Wall-clock of the previous poll (demo mode advances in real time).
@@ -68,6 +76,8 @@ impl Player {
             state: PlayState::Stopped,
             position_secs: 0.0,
             duration_secs: None,
+            eof_reached: false,
+            prev_file_loaded: false,
             current_url: None,
             demo,
             last_tick: std::time::Instant::now(),
@@ -78,6 +88,12 @@ impl Player {
     /// Diagnostics still go to the log file (`--msg-level=all=warn`).
     fn mpv_args(&self) -> Vec<String> {
         vec![
+            // Deterministic headless backend: the user's interactive
+            // mpv.conf (uosc scripts, keep-open, loop settings, …) must
+            // not leak into the daemon — a keep-open config makes mpv
+            // loop/pause at EOF instead of ending the track, which
+            // silently breaks autoplay-next.
+            "--no-config".into(),
             "--idle=yes".into(),
             "--no-video".into(),
             "--vo=null".into(),
@@ -148,6 +164,13 @@ impl Player {
         }
         // Force audio-only just in case.
         let _ = self.cmd(json!(["set_property", "vo", "null"])).await;
+        // Belt and braces against any config still in effect: never
+        // loop, never keep the finished file open at EOF.
+        let _ = self.cmd(json!(["set_property", "loop-file", "no"])).await;
+        let _ = self
+            .cmd(json!(["set_property", "loop-playlist", "no"]))
+            .await;
+        let _ = self.cmd(json!(["set_property", "keep-open", false])).await;
         let _ = self
             .cmd(json!(["set_property", "force-window", false]))
             .await;
@@ -293,9 +316,17 @@ impl Player {
             self.state = PlayState::Playing;
             self.position_secs = 0.0;
             self.duration_secs = Some(210.0);
+            self.eof_reached = false;
+            self.prev_file_loaded = true;
             return Ok(());
         }
         self.ensure_started().await?;
+        // mpv's `pause` is a global property that survives loadfile: a
+        // track picked while paused (Space/media key) would otherwise
+        // load paused and sit at 0:00 looking stopped. Always start
+        // the new file playing — pause is a transport state for the
+        // *current* track, not an instruction for the next one.
+        let _ = self.cmd(json!(["set_property", "pause", false])).await;
         // Keep it audio-only for every load (playlists from modules/YT are audio).
         let _ = self.cmd(json!(["set_property", "vo", "null"])).await;
         let _ = self.cmd(json!(["set_property", "vid", "no"])).await;
@@ -316,6 +347,8 @@ impl Player {
         }
         self.position_secs = 0.0;
         self.duration_secs = None;
+        self.eof_reached = false;
+        self.prev_file_loaded = false;
         // Wait for first signs of life: a manifest/playlist can load fine and
         // then die on 403 segments, DRM or a wrong demuxer. Catch instant
         // death loudly (so the app can fall through to the next provider),
@@ -378,15 +411,31 @@ impl Player {
         }
         self.current_url = Some(url.to_string());
         self.state = PlayState::Playing;
+        self.prev_file_loaded = true;
         Ok(())
     }
 
     pub async fn toggle(&mut self) -> Result<()> {
         if self.demo {
+            if self.eof_reached {
+                // Space at end-of-track restarts it, like real players.
+                self.position_secs = 0.0;
+                self.eof_reached = false;
+                self.state = PlayState::Playing;
+                return Ok(());
+            }
             self.state = match self.state {
                 PlayState::Playing => PlayState::Paused,
                 _ => PlayState::Playing,
             };
+            return Ok(());
+        }
+        if self.eof_reached {
+            // Unpausing at EOF does nothing in mpv; restart the file.
+            let _ = self.cmd(json!(["seek", 0.0, "absolute"])).await;
+            let _ = self.cmd(json!(["set_property", "pause", false])).await;
+            self.eof_reached = false;
+            self.state = PlayState::Playing;
             return Ok(());
         }
         self.ensure_started().await?;
@@ -433,6 +482,9 @@ impl Player {
 
     pub async fn stop(&mut self) -> Result<()> {
         self.position_secs = 0.0;
+        self.duration_secs = None;
+        self.eof_reached = false;
+        self.prev_file_loaded = false;
         if self.demo {
             self.state = PlayState::Stopped;
             return Ok(());
@@ -462,6 +514,9 @@ impl Player {
     pub async fn seek(&mut self, delta: f64) -> Result<()> {
         if self.demo {
             self.position_secs = (self.position_secs + delta).max(0.0);
+            if self.duration_secs.is_some_and(|d| self.position_secs < d) {
+                self.eof_reached = false;
+            }
             return Ok(());
         }
         let _ = self.cmd(json!(["seek", delta, "relative"])).await?;
@@ -476,6 +531,9 @@ impl Player {
                 Some(d) if d > 0.0 => pos_secs.min(d),
                 _ => pos_secs,
             };
+            if self.duration_secs.is_some_and(|d| self.position_secs < d) {
+                self.eof_reached = false;
+            }
             return Ok(());
         }
         let _ = self.cmd(json!(["seek", pos_secs, "absolute"])).await?;
@@ -506,7 +564,15 @@ impl Player {
             self.last_tick = now;
             if self.state == PlayState::Playing {
                 self.position_secs += dt;
+                if let Some(d) = self.duration_secs {
+                    if self.position_secs >= d {
+                        self.position_secs = d;
+                        self.state = PlayState::Stopped;
+                        self.eof_reached = true;
+                    }
+                }
             }
+            self.prev_file_loaded = self.current_url.is_some();
             return;
         }
         if self.child.is_none() {
@@ -528,8 +594,15 @@ impl Player {
         {
             self.position_secs = p;
         }
-        if r.len() > 1 {
-            self.duration_secs = r[1].get("data").and_then(|d| d.as_f64());
+        // Preserve the last known duration when mpv stops reporting one
+        // (at EOF in idle it may vanish): the footer and the end-of-track
+        // logic both need it, and load()/stop() clear it explicitly.
+        if let Some(d) = r
+            .get(1)
+            .and_then(|x| x.get("data"))
+            .and_then(|d| d.as_f64())
+        {
+            self.duration_secs = Some(d);
         }
         // `pause=false` is also mpv's answer when idle with no file
         // loaded; only trust it while a file is actually present, or a
@@ -552,14 +625,30 @@ impl Player {
                 };
             }
         }
-        // Detect end of file.
-        if r.get(3)
+        // Detect end of file (the autoplay edge). Two mpv shapes:
+        // keep-open style reports eof-reached=true; plain idle style
+        // unloads the file at EOF and time-pos/duration/eof-reached
+        // all become unavailable. A loaded -> unloaded transition
+        // while playing, with the preserved position at (or near)
+        // the preserved duration, is EOF in that mode too. (Our own
+        // stop()/load() reset state/position first, so they never
+        // satisfy the near-end condition.)
+        let eof_reported = r
+            .get(3)
             .and_then(|x| x.get("data"))
             .and_then(|d| d.as_bool())
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        let unloaded_at_end = self.prev_file_loaded
+            && !file_loaded
+            && self.state != PlayState::Stopped
+            && self
+                .duration_secs
+                .is_some_and(|d| d > 0.0 && self.position_secs >= d - 2.0);
+        self.eof_reached = eof_reported || unloaded_at_end;
+        if self.eof_reached {
             self.state = PlayState::Stopped;
         }
+        self.prev_file_loaded = file_loaded;
     }
 }
 
@@ -590,5 +679,52 @@ mod tests {
         assert_eq!(Player::lavf_format(Some("audio/mpeg")), None);
         assert_eq!(Player::lavf_format(Some("audio/mp4")), None);
         assert_eq!(Player::lavf_format(None), None);
+    }
+
+    #[tokio::test]
+    async fn demo_poll_reports_eof_at_duration() {
+        let mut p = Player::new("mpv".into(), 80, true);
+        p.load("file:///tone.flac", &Default::default(), None)
+            .await
+            .unwrap();
+        assert!(!p.eof_reached);
+        p.position_secs = 210.0;
+        p.poll().await;
+        assert!(p.eof_reached);
+        assert_eq!(p.state, PlayState::Stopped);
+        // Space (toggle) at EOF restarts the track.
+        p.toggle().await.unwrap();
+        assert_eq!(p.state, PlayState::Playing);
+        assert_eq!(p.position_secs, 0.0);
+        assert!(!p.eof_reached);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs mpv and /tmp/spec_test/tone.flac fixture (6s sine)"]
+    async fn live_eof_detected_at_end_of_file() {
+        // Real daemon (with --no-config): at EOF mpv unloads to idle
+        // and time-pos/eof-reached become unavailable — poll() must
+        // still surface EOF (loaded->unloaded at the end) so autoplay
+        // can advance. This was the "next track stays stopped" bug.
+        let mut p = Player::new("mpv".into(), 80, false);
+        p.load("file:///tmp/spec_test/tone.flac", &Default::default(), None)
+            .await
+            .expect("load fixture");
+        let start = std::time::Instant::now();
+        loop {
+            p.poll().await;
+            if p.eof_reached {
+                break;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(20) {
+                panic!(
+                    "EOF not detected (state={:?}, pos={}, dur={:?}, loaded_prev={})",
+                    p.state, p.position_secs, p.duration_secs, p.prev_file_loaded
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert_eq!(p.state, PlayState::Stopped);
+        p.quit_daemon().await;
     }
 }

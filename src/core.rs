@@ -60,6 +60,19 @@ pub struct Artist {
     pub provider: String,
 }
 
+/// One album/EP/single row from an artist page (Albums / EPs / Singles
+/// carousel shelves). `kind` is the shelf label: "Album" | "EP" | "Single".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArtistRelease {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    pub year: Option<u32>,
+    pub thumbnail_url: Option<String>,
+    pub artists: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: String,
@@ -198,6 +211,13 @@ pub trait MusicProvider: Send + Sync {
     }
     /// Top songs of an artist (browseId like UC...). Default: unsupported.
     async fn artist_tracks(&self, _artist_id: &str) -> anyhow::Result<Vec<Track>> {
+        Ok(Vec::new())
+    }
+    /// Albums/EPs/Singles listed on an artist page. Default: none.
+    async fn artist_releases(
+        &self,
+        _artist_id: &str,
+    ) -> anyhow::Result<Vec<crate::core::ArtistRelease>> {
         Ok(Vec::new())
     }
     /// Fetch the next page of a search (token from `SearchResults`).

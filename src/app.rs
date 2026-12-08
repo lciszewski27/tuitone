@@ -16,6 +16,10 @@ pub const SETTINGS_ROWS: usize = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Search,
+    /// Album/artist/playlist tracklist opened from Search (Enter on a
+    /// result row). A sub-view of Search: header still highlights the
+    /// Search tab, Esc returns to the results.
+    Browse,
     Queue,
     Library,
     Settings,
@@ -191,6 +195,10 @@ pub struct App {
     /// end-of-track check from firing again against the previous track's
     /// stale mpv state (which used to skip the whole queue).
     autoplay_guard: bool,
+    /// This EOF was already consumed (autoplay fired, or the advance
+    /// failed) — do not fire again for the same EOF. Cleared when mpv
+    /// leaves EOF (new track loaded / seek back), edge-detected in `run`.
+    eof_suppressed: bool,
     /// Last module resolution attempts (shown in Settings → Modules & Status).
     pub module_attempts: Vec<crate::modules::manager::ModuleAttempt>,
     /// Previous volume before `m` (mute) was pressed.
@@ -212,6 +220,48 @@ pub struct App {
     browse_tx: tokio::sync::mpsc::UnboundedSender<BrowseMsg>,
     browse_rx: tokio::sync::mpsc::UnboundedReceiver<BrowseMsg>,
     browse_seq: u64,
+    /// Browse screen state: the opened album/artist/playlist tracklist.
+    pub browse_title: String,
+    pub browse_kind_label: String,
+    pub browse_subtitle: String,
+    pub browse_tracks: Vec<Track>,
+    pub browse_sel: usize,
+    /// Artist page state (Browse opened on an artist): left pane shows
+    /// logo + Top tracks + Albums/EPs; right pane previews the selected
+    /// release (artwork + tracklist) or the highlighted top track.
+    pub browse_is_artist: bool,
+    pub browse_albums: Vec<crate::core::ArtistRelease>,
+    pub browse_eps: Vec<crate::core::ArtistRelease>,
+    /// Keyboard focus: false = left list, true = right preview list.
+    pub browse_pane_right: bool,
+    pub browse_preview_id: String,
+    pub browse_preview_title: String,
+    pub browse_preview_kind: String,
+    pub browse_preview_year: Option<u32>,
+    pub browse_preview_tracks: Vec<Track>,
+    pub browse_preview_sel: usize,
+    pub browse_preview_loading: bool,
+    pub browse_preview_track: Option<Track>,
+    pub browse_release_cache: std::collections::HashMap<String, Vec<Track>>,
+    /// Artist logo (small) and preview artwork (large) image slots.
+    pub browse_logo: Arc<std::sync::Mutex<BrowseImageSlot>>,
+    pub browse_cover: Arc<std::sync::Mutex<BrowseImageSlot>>,
+}
+
+/// One image slot for the Browse screen (artist logo / release cover),
+/// keyed by the resolved thumbnail URL like `CoverSlot` entries.
+#[derive(Default)]
+pub struct BrowseImageSlot {
+    pub key: Option<String>,
+    pub proto: Option<ratatui_image::protocol::StatefulProtocol>,
+}
+
+/// One selectable row of the artist page's left list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowseRow {
+    Top(usize),
+    Album(usize),
+    Ep(usize),
 }
 
 /// Background search reply; `gen` drops replies for superseded queries.
@@ -230,12 +280,26 @@ enum BrowseKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrowseMode {
-    /// Replace the queue with the fetched tracks and play the first.
-    Play,
+    /// Open the fetched tracklist in the Browse screen (no playback yet).
+    View,
     /// Append the fetched tracks to the queue.
     Queue,
+    /// Fetch one release's tracklist for the artist-page preview pane
+    /// (`label` carries the release id).
+    Preview,
     /// "Autoplay similar" radio picks for a finished queue.
     Similar,
+}
+
+/// Parameters of one background browse fetch (see `request_browse`).
+struct BrowseRequest<'a> {
+    kind: BrowseKind,
+    mode: BrowseMode,
+    id: &'a str,
+    label: &'a str,
+    subtitle: &'a str,
+    seed_id: &'a str,
+    image_url: Option<String>,
 }
 
 /// Background browse reply (album/playlist/artist tracks, or radio picks
@@ -245,7 +309,14 @@ struct BrowseMsg {
     kind: BrowseKind,
     mode: BrowseMode,
     label: String,
+    /// Secondary line for the Browse header (album artists, playlist
+    /// author, "Top songs"); empty when not applicable.
+    subtitle: String,
     seed_id: String,
+    /// Artist-page releases (View on an artist only; empty otherwise).
+    releases: Vec<crate::core::ArtistRelease>,
+    /// Artist thumbnail URL for the page logo (View on an artist only).
+    image_url: Option<String>,
     result: Result<Vec<Track>>,
 }
 
@@ -279,6 +350,34 @@ async fn resolve_playback(
     Vec<crate::modules::manager::ModuleAttempt>,
     Result<(StreamInfo, String)>,
 ) {
+    // A track that already carries a direct stream URL (MPRIS OpenUri
+    // handoff, local files) plays as-is — no module search or provider
+    // resolve round-trip (which would fail on the URL-as-id).
+    if let Some(url) = track.stream_url.as_deref().filter(|u| !u.is_empty()) {
+        let hint = url
+            .rsplit('.')
+            .next()
+            .filter(|ext| ext.len() <= 5 && !ext.contains('/'))
+            .map(|ext| ext.to_string());
+        return (
+            Vec::new(),
+            Ok((
+                StreamInfo {
+                    url: url.to_string(),
+                    mime_type: None,
+                    codecs: None,
+                    bitrate: None,
+                    sample_rate: None,
+                    headers: Default::default(),
+                    expires_at_ms: None,
+                    resolved_by: "direct".into(),
+                    format_hint: hint,
+                    playback_tracking: None,
+                },
+                "direct".to_string(),
+            )),
+        );
+    }
     let mut attempts = Vec::new();
     if use_modules && !modules.modules.is_empty() {
         let (resolved, a) = modules.resolve_via_modules(track).await;
@@ -564,6 +663,7 @@ impl App {
             settings_focus: SettingsFocus::Options,
             module_sel: 0,
             autoplay_guard: false,
+            eof_suppressed: false,
             module_attempts: Vec::new(),
             mute_prev_volume: None,
             last_player_poll: std::time::Instant::now(),
@@ -575,6 +675,26 @@ impl App {
             browse_tx,
             browse_rx,
             browse_seq: 0,
+            browse_title: String::new(),
+            browse_kind_label: String::new(),
+            browse_subtitle: String::new(),
+            browse_tracks: Vec::new(),
+            browse_sel: 0,
+            browse_is_artist: false,
+            browse_albums: Vec::new(),
+            browse_eps: Vec::new(),
+            browse_pane_right: false,
+            browse_preview_id: String::new(),
+            browse_preview_title: String::new(),
+            browse_preview_kind: String::new(),
+            browse_preview_year: None,
+            browse_preview_tracks: Vec::new(),
+            browse_preview_sel: 0,
+            browse_preview_loading: false,
+            browse_preview_track: None,
+            browse_release_cache: std::collections::HashMap::new(),
+            browse_logo: Arc::new(std::sync::Mutex::new(BrowseImageSlot::default())),
+            browse_cover: Arc::new(std::sync::Mutex::new(BrowseImageSlot::default())),
         };
         // Publish the restored session (if any) right away: desktop media
         // controls should show the last track even before space is pressed.
@@ -659,6 +779,9 @@ impl App {
             .checked_sub(std::time::Duration::from_secs(1))
             .unwrap_or_else(std::time::Instant::now);
         let mut last_checkpoint = std::time::Instant::now();
+        // Previous poll's EOF flag, for edge-detecting "left EOF" (new
+        // track loaded / seeked back), which re-arms autoplay.
+        let mut prev_eof = false;
         while !self.should_quit {
             let playing = self.player.state == PlayState::Playing;
             if dirty
@@ -703,6 +826,14 @@ impl App {
                 {
                     dirty = true;
                 }
+                // Leaving EOF (new track loaded, seek back) re-arms
+                // autoplay: clear both the guard and the consumed-EOF
+                // suppression exactly on that edge.
+                if prev_eof && !self.player.eof_reached {
+                    self.autoplay_guard = false;
+                    self.eof_suppressed = false;
+                }
+                prev_eof = self.player.eof_reached;
             }
             dirty |= self.poll_suggestions();
             dirty |= self.poll_search();
@@ -726,24 +857,25 @@ impl App {
                 last_checkpoint = std::time::Instant::now();
             }
             // Auto-advance when the track ends (Settings → Autoplay next).
+            // Keyed on mpv's explicit EOF flag, not on position/duration
+            // arithmetic: at EOF mpv may drop `duration` or reset
+            // `time-pos`, which made the old check silently never fire
+            // (track ends, next track stays stopped). `autoplay_guard`
+            // covers the resolution window; `eof_suppressed` consumes
+            // this EOF so a failed advance cannot skip the whole queue.
             if self.cfg.player.autoplay_next
                 && !self.autoplay_guard
+                && !self.eof_suppressed
                 && self.player.state == PlayState::Stopped
+                && self.player.eof_reached
                 && self.current.is_some()
                 && self.queue_pos.is_some()
             {
-                if let Some(d) = self.player.duration_secs {
-                    if self.player.position_secs >= d - 0.6 && d > 0.0 {
-                        // Reset before advancing: if the next stream fails to
-                        // start, a 20 fps loop must not skip the whole queue.
-                        // `autoplay_guard` also covers stale mpv duration/EOF
-                        // values that `poll()` can repopulate during resolution.
-                        self.autoplay_guard = true;
-                        self.player.position_secs = 0.0;
-                        self.player.duration_secs = None;
-                        self.next().await;
-                    }
-                }
+                self.autoplay_guard = true;
+                self.eof_suppressed = true;
+                self.player.position_secs = 0.0;
+                self.player.duration_secs = None;
+                self.next().await;
             }
         }
 
@@ -980,9 +1112,12 @@ impl App {
             }
             Err(e) => {
                 self.status = format!("MPRIS OpenUri failed: {e:#}");
-                if self.player.state == PlayState::Playing {
-                    self.autoplay_guard = false;
-                }
+                // Resolution is over: release the guard (it used to stay
+                // set forever after a failure, killing autoplay until a
+                // manual play happened to succeed) and suppress this EOF
+                // so the loop cannot skip the queue on the stale EOF.
+                self.autoplay_guard = false;
+                self.eof_suppressed = true;
             }
         }
         self.sync_mpris();
@@ -1251,17 +1386,15 @@ impl App {
                         }
                         Err(e) => {
                             self.status = format!("Playback error: {e:#}");
-                            if self.player.state == PlayState::Playing {
-                                self.autoplay_guard = false;
-                            }
+                            self.autoplay_guard = false;
+                            self.eof_suppressed = true;
                         }
                     }
                 }
                 Err(e) => {
                     self.status = format!("No stream available: {e:#}");
-                    if self.player.state == PlayState::Playing {
-                        self.autoplay_guard = false;
-                    }
+                    self.autoplay_guard = false;
+                    self.eof_suppressed = true;
                 }
             }
         }
@@ -1683,11 +1816,8 @@ impl App {
                 None => (None, "Track".into(), "No results".into(), vec![]),
             },
             SearchTab::Albums => match self.results.albums.get(self.sel_album) {
-                Some(a) => (
-                    a.thumbnail_url.clone(),
-                    "Album".to_string(),
-                    a.title.clone(),
-                    vec![
+                Some(a) => {
+                    let mut lines = vec![
                         format!(
                             "Artist: {}",
                             if a.artists.is_empty() {
@@ -1698,9 +1828,18 @@ impl App {
                         ),
                         format!("ID: {}", a.id),
                         format!("Source: {}", a.provider),
-                        "Enter: load album tracks".into(),
-                    ],
-                ),
+                    ];
+                    if let Some(y) = a.year {
+                        lines.push(format!("Year: {y}"));
+                    }
+                    lines.push("Enter: browse album tracks".into());
+                    (
+                        a.thumbnail_url.clone(),
+                        "Album".to_string(),
+                        a.title.clone(),
+                        lines,
+                    )
+                }
                 None => (None, "Album".into(), "No results".into(), vec![]),
             },
             SearchTab::Artists => match self.results.artists.get(self.sel_artist) {
@@ -1711,22 +1850,29 @@ impl App {
                     vec![
                         format!("ID: {}", a.id),
                         format!("Source: {}", a.provider),
-                        "Enter: load top songs".into(),
+                        "Enter: browse top songs".into(),
                     ],
                 ),
                 None => (None, "Artist".into(), "No results".into(), vec![]),
             },
             SearchTab::Playlists => match self.results.playlists.get(self.sel_playlist) {
-                Some(p) => (
-                    p.thumbnail_url.clone(),
-                    "Playlist".to_string(),
-                    p.title.clone(),
-                    vec![
-                        format!("ID: {}", p.id),
-                        format!("Source: {}", p.provider),
-                        "Enter: load playlist tracks".into(),
-                    ],
-                ),
+                Some(p) => {
+                    let mut lines =
+                        vec![format!("ID: {}", p.id), format!("Source: {}", p.provider)];
+                    if let Some(author) = p.author.as_ref().filter(|s| !s.trim().is_empty()) {
+                        lines.push(format!("Author: {author}"));
+                    }
+                    if let Some(n) = p.track_count {
+                        lines.push(format!("Tracks: {n}"));
+                    }
+                    lines.push("Enter: browse playlist tracks".into());
+                    (
+                        p.thumbnail_url.clone(),
+                        "Playlist".to_string(),
+                        p.title.clone(),
+                        lines,
+                    )
+                }
                 None => (None, "Playlist".into(), "No results".into(), vec![]),
             },
         };
@@ -1835,6 +1981,7 @@ impl App {
                 SearchTab::Artists => self.play_selected_artist(),
                 SearchTab::Playlists => self.play_selected_playlist(),
             },
+            Screen::Browse => self.play_browse_selected().await,
             Screen::Queue => self.play_queue_selected().await,
             Screen::Library => self.play_selected_liked().await,
             _ => {
@@ -1906,7 +2053,15 @@ impl App {
             return;
         };
         self.status = format!("Loading album: {} …", a.title);
-        self.request_browse(BrowseKind::Album, BrowseMode::Play, &a.id, &a.title, "");
+        self.request_browse(BrowseRequest {
+            kind: BrowseKind::Album,
+            mode: BrowseMode::View,
+            id: &a.id,
+            label: &a.title,
+            subtitle: &a.artists.join(", "),
+            seed_id: "",
+            image_url: None,
+        });
     }
 
     /// Play a playlist the same way.
@@ -1915,7 +2070,15 @@ impl App {
             return;
         };
         self.status = format!("Loading playlist: {} …", p.title);
-        self.request_browse(BrowseKind::Playlist, BrowseMode::Play, &p.id, &p.title, "");
+        self.request_browse(BrowseRequest {
+            kind: BrowseKind::Playlist,
+            mode: BrowseMode::View,
+            id: &p.id,
+            label: &p.title,
+            subtitle: p.author.as_deref().unwrap_or(""),
+            seed_id: "",
+            image_url: None,
+        });
     }
 
     /// Play an artist: fetch top songs, replace the queue, play the first.
@@ -1924,7 +2087,373 @@ impl App {
             return;
         };
         self.status = format!("Loading top songs: {} …", a.name);
-        self.request_browse(BrowseKind::Artist, BrowseMode::Play, &a.id, &a.name, "");
+        self.request_browse(BrowseRequest {
+            kind: BrowseKind::Artist,
+            mode: BrowseMode::View,
+            id: &a.id,
+            label: &a.name,
+            subtitle: "Top songs",
+            seed_id: "",
+            image_url: a.thumbnail_url.clone(),
+        });
+    }
+
+    /// Selectable rows of the artist page's left list, in display order.
+    fn browse_selectable(&self) -> Vec<BrowseRow> {
+        let mut rows: Vec<BrowseRow> = (0..self.browse_tracks.len()).map(BrowseRow::Top).collect();
+        rows.extend((0..self.browse_albums.len()).map(BrowseRow::Album));
+        rows.extend((0..self.browse_eps.len()).map(BrowseRow::Ep));
+        rows
+    }
+
+    /// Fetch one browse image (logo or preview cover) into its slot.
+    fn kick_browse_image(&self, slot: &Arc<std::sync::Mutex<BrowseImageSlot>>, url: &str) {
+        let raw = crate::cover::hq_thumb(url);
+        if let Ok(s) = slot.lock() {
+            if s.key.as_deref() == Some(&raw) && s.proto.is_some() {
+                return;
+            }
+        }
+        if let Ok(mut s) = slot.lock() {
+            s.key = Some(raw.clone());
+            s.proto = None;
+        }
+        let cache = self.cover_cache.clone();
+        let slot_arc = slot.clone();
+        tokio::spawn(async move {
+            let Some(img) = cache.fetch(&raw).await else {
+                return;
+            };
+            let proto = crate::cover::make_protocol(&img);
+            if let Ok(mut s) = slot_arc.lock() {
+                if s.key.as_deref() == Some(&raw) {
+                    s.proto = Some(proto);
+                }
+            }
+        });
+    }
+
+    /// Sync the artist-page preview (right pane) with the left selection:
+    /// a top track shows its own details; an album/EP shows its artwork
+    /// and tracklist (fetched in the background, cached by release id).
+    fn refresh_browse_preview(&mut self) {
+        if !self.browse_is_artist {
+            return;
+        }
+        let Some(row) = self.browse_selectable().get(self.browse_sel).copied() else {
+            return;
+        };
+        match row {
+            BrowseRow::Top(i) => {
+                self.browse_preview_id.clear();
+                self.browse_preview_title.clear();
+                self.browse_preview_kind.clear();
+                self.browse_preview_year = None;
+                self.browse_preview_tracks.clear();
+                self.browse_preview_loading = false;
+                self.browse_preview_sel = 0;
+                self.browse_preview_track = self.browse_tracks.get(i).cloned();
+                if let Some(url) = self
+                    .browse_preview_track
+                    .as_ref()
+                    .and_then(|t| t.thumbnail_url.as_deref())
+                {
+                    let url = url.to_string();
+                    self.kick_browse_image(&self.browse_cover.clone(), &url);
+                }
+            }
+            BrowseRow::Album(i) | BrowseRow::Ep(i) => {
+                let rel = if matches!(row, BrowseRow::Album(_)) {
+                    self.browse_albums.get(i).cloned()
+                } else {
+                    self.browse_eps.get(i).cloned()
+                };
+                let Some(rel) = rel else { return };
+                if self.browse_preview_id == rel.id {
+                    return;
+                }
+                self.browse_preview_id = rel.id.clone();
+                self.browse_preview_title = rel.title.clone();
+                self.browse_preview_kind = rel.kind.clone();
+                self.browse_preview_year = rel.year;
+                self.browse_preview_track = None;
+                self.browse_preview_sel = 0;
+                if let Some(url) = rel.thumbnail_url.as_deref() {
+                    let url = url.to_string();
+                    self.kick_browse_image(&self.browse_cover.clone(), &url);
+                }
+                if let Some(cached) = self.browse_release_cache.get(&rel.id) {
+                    self.browse_preview_tracks = cached.clone();
+                    self.browse_preview_loading = false;
+                } else {
+                    self.browse_preview_tracks.clear();
+                    self.browse_preview_loading = true;
+                    self.browse_seq = self.browse_seq.wrapping_add(1);
+                    let seq = self.browse_seq;
+                    let provider = self.provider.clone();
+                    let tx = self.browse_tx.clone();
+                    let id = rel.id.clone();
+                    let title = rel.title.clone();
+                    tokio::spawn(async move {
+                        let result = provider.album_tracks(&id).await;
+                        let _ = tx.send(BrowseMsg {
+                            seq,
+                            kind: BrowseKind::Album,
+                            mode: BrowseMode::Preview,
+                            label: id,
+                            subtitle: title,
+                            seed_id: String::new(),
+                            releases: Vec::new(),
+                            image_url: None,
+                            result,
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    /// Enter inside the Browse screen: play the highlighted track with
+    /// the whole opened tracklist as the queue (starting there).
+    pub async fn play_browse_selected(&mut self) {
+        if let Some(t) = self.browse_tracks.get(self.browse_sel).cloned() {
+            self.queue = self.browse_tracks.clone();
+            self.queue_pos = Some(self.browse_sel);
+            self.queue_sel = self.browse_sel;
+            self.play_track(t).await;
+        }
+    }
+
+    /// `a` inside Browse queues the highlighted track; `A` queues the
+    /// whole opened tracklist.
+    fn add_browse_to_queue(&mut self, all: bool) {
+        if all {
+            let n = self.browse_tracks.len();
+            if n == 0 {
+                return;
+            }
+            self.queue.extend(self.browse_tracks.iter().cloned());
+            self.status = format!("Added {n} tracks to queue ({} total)", self.queue.len());
+        } else if let Some(t) = self.browse_tracks.get(self.browse_sel).cloned() {
+            self.queue.push(t);
+            self.queue_sel = self.queue.len() - 1;
+            self.status = format!("Added to queue ({} tracks)", self.queue.len());
+        }
+    }
+
+    /// Track that `A`/`B` quick-jumps operate on: the highlighted top
+    /// track when browsing an artist page, otherwise what is playing.
+    fn jump_target_track(&self) -> Option<Track> {
+        if self.screen == Screen::Browse && self.browse_is_artist && !self.browse_pane_right {
+            if let Some(BrowseRow::Top(i)) = self.browse_selectable().get(self.browse_sel) {
+                if let Some(t) = self.browse_tracks.get(*i) {
+                    return Some(t.clone());
+                }
+            }
+        }
+        self.current.clone()
+    }
+
+    /// `A`: open the artist page for a track. Artist browse ids are not
+    /// stored on tracks, so the artist is found by name in the
+    /// background (search -> pick -> fetch page data in one task).
+    fn open_artist_for_track(&mut self, t: &Track) {
+        let name = t
+            .artists
+            .first()
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| t.artist_line());
+        self.open_release_by_name(BrowseKind::Artist, &name, &name);
+    }
+
+    /// `B`: open the album page for a track, directly when the track
+    /// carries an album browse id, else via a background name search.
+    fn open_album_for_track(&mut self, t: &Track) {
+        if let Some(album_id) = t.album_id.as_deref().filter(|s| !s.is_empty()) {
+            let label = t
+                .album
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Album".to_string());
+            self.status = format!("Loading album: {label} …");
+            let subtitle = t.artist_line();
+            self.request_browse(BrowseRequest {
+                kind: BrowseKind::Album,
+                mode: BrowseMode::View,
+                id: album_id,
+                label: &label,
+                subtitle: &subtitle,
+                seed_id: "",
+                image_url: None,
+            });
+            return;
+        }
+        let Some(album) = t.album.clone().filter(|s| !s.trim().is_empty()) else {
+            self.status = "Current track has no album info".into();
+            return;
+        };
+        let query = format!("{album} {}", t.artist_line());
+        self.open_release_by_name(BrowseKind::Album, &query, &album);
+    }
+
+    /// Background name->id resolution for `A`/`B`: search, pick the
+    /// title/name match, fetch the page data, deliver it through the
+    /// normal browse channel as a View message. `match_name` is the
+    /// exact title/name to prefer when picking from search results.
+    fn open_release_by_name(&mut self, kind: BrowseKind, query: &str, match_name: &str) {
+        self.browse_seq = self.browse_seq.wrapping_add(1);
+        let seq = self.browse_seq;
+        self.status = format!(
+            "Loading {}: {} …",
+            match kind {
+                BrowseKind::Artist => "artist",
+                _ => "album",
+            },
+            match_name
+        );
+        let provider = self.provider.clone();
+        let tx = self.browse_tx.clone();
+        let query = query.to_string();
+        let match_name = match_name.to_string();
+        tokio::spawn(async move {
+            let fail = |tx: &tokio::sync::mpsc::UnboundedSender<BrowseMsg>| {
+                let _ = tx.send(BrowseMsg {
+                    seq,
+                    kind,
+                    mode: BrowseMode::View,
+                    label: match_name.clone(),
+                    subtitle: String::new(),
+                    seed_id: String::new(),
+                    releases: Vec::new(),
+                    image_url: None,
+                    result: Err(anyhow::anyhow!("no match for '{match_name}'")),
+                });
+            };
+            let Ok(found) = provider.search(&query, 30).await else {
+                fail(&tx);
+                return;
+            };
+            match kind {
+                BrowseKind::Artist => {
+                    let artists = found.artists;
+                    let picked = artists
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(match_name.trim()))
+                        .cloned()
+                        .or_else(|| artists.into_iter().next());
+                    let Some(a) = picked else {
+                        fail(&tx);
+                        return;
+                    };
+                    let result = provider.artist_tracks(&a.id).await;
+                    let releases = provider.artist_releases(&a.id).await.unwrap_or_default();
+                    let _ = tx.send(BrowseMsg {
+                        seq,
+                        kind,
+                        mode: BrowseMode::View,
+                        label: a.name.clone(),
+                        subtitle: "Top songs".to_string(),
+                        seed_id: String::new(),
+                        releases,
+                        image_url: a.thumbnail_url.clone(),
+                        result,
+                    });
+                }
+                BrowseKind::Album => {
+                    let albums = found.albums;
+                    let picked = albums
+                        .iter()
+                        .find(|a| a.title.eq_ignore_ascii_case(match_name.trim()))
+                        .cloned()
+                        .or_else(|| albums.into_iter().next());
+                    let Some(a) = picked else {
+                        fail(&tx);
+                        return;
+                    };
+                    let result = provider.album_tracks(&a.id).await;
+                    let _ = tx.send(BrowseMsg {
+                        seq,
+                        kind,
+                        mode: BrowseMode::View,
+                        label: a.title.clone(),
+                        subtitle: a.artists.join(", "),
+                        seed_id: String::new(),
+                        releases: Vec::new(),
+                        image_url: None,
+                        result,
+                    });
+                }
+                BrowseKind::Playlist => {}
+            }
+        });
+    }
+
+    /// Enter in the artist page's right pane: play the previewed track
+    /// with the previewed release's tracklist as the queue.
+    pub async fn play_preview_selected(&mut self) {
+        if let Some(t) = self
+            .browse_preview_tracks
+            .get(self.browse_preview_sel)
+            .cloned()
+        {
+            self.queue = self.browse_preview_tracks.clone();
+            self.queue_pos = Some(self.browse_preview_sel);
+            self.queue_sel = self.browse_preview_sel;
+            self.play_track(t).await;
+        }
+    }
+
+    /// `a`/`A` in the right pane: queue the previewed track / the whole
+    /// previewed release tracklist.
+    fn queue_preview(&mut self, all: bool) {
+        if all {
+            let n = self.browse_preview_tracks.len();
+            if n == 0 {
+                return;
+            }
+            self.queue
+                .extend(self.browse_preview_tracks.iter().cloned());
+            self.status = format!("Added {n} tracks to queue ({} total)", self.queue.len());
+        } else if let Some(t) = self
+            .browse_preview_tracks
+            .get(self.browse_preview_sel)
+            .cloned()
+        {
+            self.queue.push(t);
+            self.queue_sel = self.queue.len() - 1;
+            self.status = format!("Added to queue ({} tracks)", self.queue.len());
+        }
+    }
+
+    /// `a` in the artist page's left pane: on a top track, queue it; on
+    /// an album/EP row, queue the whole release (background fetch).
+    fn queue_selected_release(&mut self) {
+        let Some(row) = self.browse_selectable().get(self.browse_sel).copied() else {
+            return;
+        };
+        match row {
+            BrowseRow::Top(_) => self.add_browse_to_queue(false),
+            BrowseRow::Album(i) | BrowseRow::Ep(i) => {
+                let rel = if matches!(row, BrowseRow::Album(_)) {
+                    self.browse_albums.get(i).cloned()
+                } else {
+                    self.browse_eps.get(i).cloned()
+                };
+                if let Some(rel) = rel {
+                    self.status = format!("Loading album: {} …", rel.title);
+                    self.request_browse(BrowseRequest {
+                        kind: BrowseKind::Album,
+                        mode: BrowseMode::Queue,
+                        id: &rel.id,
+                        label: &rel.title,
+                        subtitle: "",
+                        seed_id: "",
+                        image_url: None,
+                    });
+                }
+            }
+        }
     }
 
     async fn play_selected_liked(&mut self) {
@@ -1942,7 +2471,15 @@ impl App {
     }
 
     /// Add the highlighted entry (any tab) to the queue.
+    ///
+    /// Guarded to Search/Library: from any other screen there is no
+    /// visible selection to add, and a stray `a` press (e.g. while in
+    /// Settings or on Now Playing) must not silently mutate the queue
+    /// with whatever search result happens to be highlighted.
     pub fn add_selected_to_queue(&mut self) {
+        if !matches!(self.screen, Screen::Search | Screen::Library) {
+            return;
+        }
         if self.screen == Screen::Library {
             let track = match self.library_pane {
                 LibraryPane::Favorites => self.liked.get(self.liked_sel).cloned(),
@@ -1977,25 +2514,43 @@ impl App {
             SearchTab::Albums => {
                 if let Some(a) = self.selected_album() {
                     self.status = format!("Loading album: {} …", a.title);
-                    self.request_browse(BrowseKind::Album, BrowseMode::Queue, &a.id, &a.title, "");
+                    self.request_browse(BrowseRequest {
+                        kind: BrowseKind::Album,
+                        mode: BrowseMode::Queue,
+                        id: &a.id,
+                        label: &a.title,
+                        subtitle: "",
+                        seed_id: "",
+                        image_url: None,
+                    });
                 }
             }
             SearchTab::Artists => {
                 if let Some(a) = self.selected_artist() {
                     self.status = format!("Loading top songs: {} …", a.name);
-                    self.request_browse(BrowseKind::Artist, BrowseMode::Queue, &a.id, &a.name, "");
+                    self.request_browse(BrowseRequest {
+                        kind: BrowseKind::Artist,
+                        mode: BrowseMode::Queue,
+                        id: &a.id,
+                        label: &a.name,
+                        subtitle: "",
+                        seed_id: "",
+                        image_url: None,
+                    });
                 }
             }
             SearchTab::Playlists => {
                 if let Some(p) = self.selected_playlist() {
                     self.status = format!("Loading playlist: {} …", p.title);
-                    self.request_browse(
-                        BrowseKind::Playlist,
-                        BrowseMode::Queue,
-                        &p.id,
-                        &p.title,
-                        "",
-                    );
+                    self.request_browse(BrowseRequest {
+                        kind: BrowseKind::Playlist,
+                        mode: BrowseMode::Queue,
+                        id: &p.id,
+                        label: &p.title,
+                        subtitle: "",
+                        seed_id: "",
+                        image_url: None,
+                    });
                 }
             }
         }
@@ -2053,6 +2608,9 @@ impl App {
             }
         }
         self.status = "End of queue".into();
+        // Consume the EOF (if any) so the autoplay check cannot spin
+        // on this end-of-queue state at every poll.
+        self.eof_suppressed = true;
     }
 
     pub async fn prev(&mut self) {
@@ -2113,6 +2671,104 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        // Browse screen (opened album/artist/playlist tracklist):
+        // navigate and play from here; Esc/Tab returns to the search
+        // results with their selection intact. Everything else (),
+        // numbers, q, Space, l) falls through to the global handlers.
+        if self.screen == Screen::Browse {
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.move_sel(1);
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.move_sel(-1);
+                    return;
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.jump_edge(false);
+                    return;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.jump_edge(true);
+                    return;
+                }
+                KeyCode::Enter => {
+                    if self.browse_is_artist && self.browse_pane_right {
+                        self.play_preview_selected().await;
+                    } else if self.browse_is_artist {
+                        match self.browse_selectable().get(self.browse_sel) {
+                            Some(BrowseRow::Top(_)) => self.play_browse_selected().await,
+                            // On an album/EP row, Enter steps into the
+                            // preview pane to pick a track.
+                            Some(BrowseRow::Album(_)) | Some(BrowseRow::Ep(_)) => {
+                                self.browse_pane_right = true;
+                                self.status = format!(
+                                    "Preview {} — Enter play · Tab back",
+                                    self.browse_preview_title
+                                );
+                            }
+                            None => {}
+                        }
+                    } else {
+                        self.play_browse_selected().await;
+                    }
+                    return;
+                }
+                KeyCode::Char('a') => {
+                    if self.browse_is_artist && self.browse_pane_right {
+                        self.queue_preview(false);
+                    } else if self.browse_is_artist {
+                        self.queue_selected_release();
+                    } else {
+                        self.add_browse_to_queue(false);
+                    }
+                    return;
+                }
+                KeyCode::Char('A') => {
+                    if self.browse_is_artist && self.browse_pane_right {
+                        self.queue_preview(true);
+                    } else if self.browse_is_artist {
+                        match self.browse_selectable().get(self.browse_sel) {
+                            Some(BrowseRow::Top(_)) => self.add_browse_to_queue(true),
+                            _ => self.queue_selected_release(),
+                        }
+                    } else {
+                        self.add_browse_to_queue(true);
+                    }
+                    return;
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    // Artist page: Tab switches pane focus (left list <->
+                    // right preview). Everywhere else it leaves Browse.
+                    let can_preview = self.browse_is_artist
+                        && (!self.browse_preview_tracks.is_empty()
+                            || self.browse_preview_loading
+                            || self.browse_preview_track.is_some());
+                    if can_preview {
+                        self.browse_pane_right = !self.browse_pane_right;
+                        self.status = if self.browse_pane_right {
+                            "Preview pane — Enter play · Tab back".into()
+                        } else {
+                            "Left list · Tab preview".into()
+                        };
+                    } else {
+                        self.screen = Screen::Search;
+                    }
+                    return;
+                }
+                KeyCode::Esc | KeyCode::Backspace => {
+                    if self.browse_is_artist && self.browse_pane_right {
+                        self.browse_pane_right = false;
+                        self.status = "Left list · Tab preview".into();
+                    } else {
+                        self.screen = Screen::Search;
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         // Settings screen: navigate, toggle, adjust — then fall through for
         // global keys (q, numbers, /, ?).
@@ -2347,8 +3003,24 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.jump_edge(false),
             KeyCode::End | KeyCode::Char('G') => self.jump_edge(true),
             KeyCode::Char('a') => {
-                // Add the highlighted entry (any tab) to the queue
+                // Add the highlighted entry (any tab) to the queue.
+                // add_selected_to_queue itself guards the screen, so a
+                // stray press elsewhere cannot mutate the queue.
                 self.add_selected_to_queue();
+            }
+            KeyCode::Char('A') => {
+                // Quick jump: artist page of the current track.
+                match self.jump_target_track() {
+                    Some(t) => self.open_artist_for_track(&t),
+                    None => self.status = "Nothing playing — A opens its artist page".into(),
+                }
+            }
+            KeyCode::Char('B') => {
+                // Quick jump: album page of the current track.
+                match self.jump_target_track() {
+                    Some(t) => self.open_album_for_track(&t),
+                    None => self.status = "Nothing playing — B opens its album".into(),
+                }
             }
             _ => {}
         }
@@ -2361,6 +3033,16 @@ impl App {
     fn jump_edge(&mut self, to_end: bool) {
         let edge = |len: usize| if to_end { len.saturating_sub(1) } else { 0 };
         match self.screen {
+            Screen::Browse => {
+                if self.browse_is_artist && self.browse_pane_right {
+                    self.browse_preview_sel = edge(self.browse_preview_tracks.len());
+                } else if self.browse_is_artist {
+                    self.browse_sel = edge(self.browse_selectable().len());
+                    self.refresh_browse_preview();
+                } else {
+                    self.browse_sel = edge(self.browse_tracks.len());
+                }
+            }
             Screen::Queue => self.queue_sel = edge(self.queue.len()),
             Screen::Settings => {
                 if self.settings_focus == SettingsFocus::Modules {
@@ -2388,6 +3070,33 @@ impl App {
     }
 
     fn move_sel(&mut self, d: i32) {
+        if self.screen == Screen::Browse {
+            if self.browse_is_artist && self.browse_pane_right {
+                let n = self.browse_preview_tracks.len();
+                if n == 0 {
+                    self.browse_preview_sel = 0;
+                } else {
+                    self.browse_preview_sel =
+                        ((self.browse_preview_sel as i32 + d).rem_euclid(n as i32)) as usize;
+                }
+            } else if self.browse_is_artist {
+                let n = self.browse_selectable().len();
+                if n == 0 {
+                    self.browse_sel = 0;
+                } else {
+                    self.browse_sel = ((self.browse_sel as i32 + d).rem_euclid(n as i32)) as usize;
+                    self.refresh_browse_preview();
+                }
+            } else {
+                let n = self.browse_tracks.len();
+                if n == 0 {
+                    self.browse_sel = 0;
+                } else {
+                    self.browse_sel = ((self.browse_sel as i32 + d).rem_euclid(n as i32)) as usize;
+                }
+            }
+            return;
+        }
         if self.screen == Screen::Queue {
             let n = self.queue.len();
             if n == 0 {
@@ -2595,35 +3304,48 @@ impl App {
     /// Fetch album/playlist/artist tracks (or radio tracks for Similar)
     /// in the background. These used to await the provider inline and
     /// froze the TUI for the whole browse round-trip.
-    fn request_browse(
-        &mut self,
-        kind: BrowseKind,
-        mode: BrowseMode,
-        id: &str,
-        label: &str,
-        seed_id: &str,
-    ) {
+    fn request_browse(&mut self, req: BrowseRequest<'_>) {
+        let BrowseRequest {
+            kind,
+            mode,
+            id,
+            label,
+            subtitle,
+            seed_id,
+            image_url,
+        } = req;
         self.browse_seq = self.browse_seq.wrapping_add(1);
         let seq = self.browse_seq;
         let provider = self.provider.clone();
         let tx = self.browse_tx.clone();
         let id = id.to_string();
         let label = label.to_string();
+        let subtitle = subtitle.to_string();
         let seed_id = seed_id.to_string();
         tokio::spawn(async move {
-            // BrowseMode::Similar never comes through here (see
-            // request_similar); Play/Queue both browse by id.
+            // BrowseMode::Similar/Preview never come through here (see
+            // request_similar / refresh_browse_preview); View/Queue
+            // both browse by id. An artist View also fetches the
+            // Albums/EPs shelves for the left pane.
             let result = match kind {
                 BrowseKind::Album => provider.album_tracks(&id).await,
                 BrowseKind::Playlist => provider.playlist_tracks(&id).await,
                 BrowseKind::Artist => provider.artist_tracks(&id).await,
+            };
+            let releases = if kind == BrowseKind::Artist && mode == BrowseMode::View {
+                provider.artist_releases(&id).await.unwrap_or_default()
+            } else {
+                Vec::new()
             };
             let _ = tx.send(BrowseMsg {
                 seq,
                 kind,
                 mode,
                 label,
+                subtitle,
                 seed_id,
+                releases,
+                image_url,
                 result,
             });
         });
@@ -2645,7 +3367,10 @@ impl App {
                 kind: BrowseKind::Album,
                 mode: BrowseMode::Similar,
                 label: seed.title.clone(),
+                subtitle: String::new(),
                 seed_id: seed.id.clone(),
+                releases: Vec::new(),
+                image_url: None,
                 result,
             });
         });
@@ -2661,25 +3386,68 @@ impl App {
             }
             changed = true;
             match msg.mode {
-                BrowseMode::Play => match msg.result {
+                BrowseMode::View => match msg.result {
                     Ok(tracks) if !tracks.is_empty() => {
+                        // Open the tracklist screen; playback waits for an
+                        // explicit Enter inside it (play_selected_* used
+                        // to blast the first track immediately).
                         let n = tracks.len();
-                        self.status = match msg.kind {
-                            BrowseKind::Album => {
-                                format!("Playing album {} ({n} tracks)", msg.label)
-                            }
-                            BrowseKind::Playlist => {
-                                format!("Playing playlist {} ({n} tracks)", msg.label)
-                            }
-                            BrowseKind::Artist => {
-                                format!("Playing top songs of {} ({n} tracks)", msg.label)
-                            }
+                        self.browse_kind_label = match msg.kind {
+                            BrowseKind::Album => "Album".to_string(),
+                            BrowseKind::Playlist => "Playlist".to_string(),
+                            BrowseKind::Artist => "Artist".to_string(),
                         };
-                        self.queue = tracks;
-                        self.queue_pos = Some(0);
-                        self.queue_sel = 0;
-                        let t = self.queue[0].clone();
-                        self.play_track(t).await;
+                        self.browse_title = msg.label.clone();
+                        self.browse_subtitle = msg.subtitle.clone();
+                        self.browse_sel = 0;
+                        self.browse_pane_right = false;
+                        self.browse_preview_id.clear();
+                        self.browse_preview_title.clear();
+                        self.browse_preview_kind.clear();
+                        self.browse_preview_year = None;
+                        self.browse_preview_tracks.clear();
+                        self.browse_preview_sel = 0;
+                        self.browse_preview_loading = false;
+                        self.browse_preview_track = None;
+                        if msg.kind == BrowseKind::Artist {
+                            // Artist page: Top 5 (left list head) plus the
+                            // Albums/EPs shelves; Singles join Albums.
+                            self.browse_is_artist = true;
+                            self.browse_albums = msg
+                                .releases
+                                .iter()
+                                .filter(|r| r.kind != "EP")
+                                .cloned()
+                                .collect();
+                            self.browse_eps = msg
+                                .releases
+                                .iter()
+                                .filter(|r| r.kind == "EP")
+                                .cloned()
+                                .collect();
+                            self.browse_tracks = tracks.into_iter().take(5).collect();
+                            if let Some(url) = msg.image_url.as_deref() {
+                                self.kick_browse_image(&self.browse_logo.clone(), url);
+                            }
+                            self.refresh_browse_preview();
+                            self.status = format!(
+                                "Artist {} — {} top tracks · {} albums · {} EPs · Enter play · Tab preview",
+                                msg.label,
+                                self.browse_tracks.len(),
+                                self.browse_albums.len(),
+                                self.browse_eps.len()
+                            );
+                        } else {
+                            self.browse_is_artist = false;
+                            self.browse_albums.clear();
+                            self.browse_eps.clear();
+                            self.browse_tracks = tracks;
+                            self.status = format!(
+                                "{} {} — {n} tracks · Enter play · a queue · Esc back",
+                                self.browse_kind_label, msg.label
+                            );
+                        }
+                        self.screen = Screen::Browse;
                     }
                     Ok(_) => {
                         self.status = match msg.kind {
@@ -2700,6 +3468,27 @@ impl App {
                             BrowseKind::Playlist => format!("Cannot open playlist: {e:#}"),
                             BrowseKind::Artist => format!("Cannot open artist: {e:#}"),
                         };
+                    }
+                },
+                BrowseMode::Preview => match msg.result {
+                    Ok(tracks) => {
+                        // Cache by release id even if the selection has
+                        // already moved on (re-selecting then is instant).
+                        self.browse_release_cache
+                            .insert(msg.label.clone(), tracks.clone());
+                        if msg.label == self.browse_preview_id {
+                            self.browse_preview_tracks = tracks;
+                            self.browse_preview_loading = false;
+                            if self.browse_preview_sel >= self.browse_preview_tracks.len() {
+                                self.browse_preview_sel = 0;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if msg.label == self.browse_preview_id {
+                            self.browse_preview_loading = false;
+                            self.status = format!("Cannot load {}: {e:#}", msg.subtitle);
+                        }
                     }
                 },
                 BrowseMode::Queue => match msg.result {
@@ -2753,9 +3542,11 @@ impl App {
                     }
                     if picks.is_empty() {
                         self.status = "End of queue".into();
-                        // Nothing is resolving any more; the autoplay
-                        // check may run again on the next natural stop.
+                        // Nothing is resolving any more. Release the
+                        // guard, but keep this EOF suppressed so the
+                        // autoplay check cannot re-fire on it forever.
                         self.autoplay_guard = false;
+                        self.eof_suppressed = true;
                     } else {
                         let n = picks.len();
                         self.queue.extend(picks);
@@ -3146,6 +3937,30 @@ mod tests {
         assert_eq!(added, 2);
         assert_eq!(tracks.len(), 3);
         assert_eq!(tracks[1].id, "b");
+    }
+
+    #[tokio::test]
+    async fn add_to_queue_only_from_search_or_library() {
+        // `a` pressed on an unrelated screen (Settings, Queue itself,
+        // Now Playing) must not silently queue the highlighted search
+        // result — the classic misclick this guard exists for.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.results.tracks = vec![test_track()];
+        app.query = "x".into();
+        for screen in [
+            Screen::Queue,
+            Screen::NowPlaying,
+            Screen::Settings,
+            Screen::Help,
+            Screen::Browse,
+        ] {
+            app.screen = screen;
+            app.add_selected_to_queue();
+            assert!(app.queue.is_empty(), "queue mutated from {screen:?}");
+        }
+        app.screen = Screen::Search;
+        app.add_selected_to_queue();
+        assert_eq!(app.queue.len(), 1);
     }
 
     #[tokio::test]

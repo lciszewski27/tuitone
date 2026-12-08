@@ -1556,6 +1556,24 @@ impl MusicProvider for YtMusic {
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         self.browse_tracks(artist_id).await
     }
+    async fn artist_releases(&self, artist_id: &str) -> Result<Vec<crate::core::ArtistRelease>> {
+        let body = json!({
+            "context": self.context(WEB_REMIX),
+            "browseId": artist_id,
+        });
+        let r: Value = self
+            .http
+            .post(BROWSE_URL)
+            .headers(self.headers_for(WEB_REMIX))
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("browse artist {artist_id} request failed"))?
+            .json()
+            .await
+            .context("failed to parse artist page response")?;
+        Ok(parse_artist_releases(&r))
+    }
     async fn search_more(&self, _kind: SearchKind, continuation: &str) -> Result<SearchResults> {
         self.fetch_search_more(continuation).await
     }
@@ -2266,6 +2284,82 @@ fn parse_mmss(s: &str) -> Option<u32> {
         return None;
     }
     Some(a * 60 + b)
+}
+
+/// Albums/EPs/Singles from an artist browse page: the carousel shelves
+/// headed "Albums", "EPs", "Singles" hold `musicTwoRowItemRenderer`
+/// entries (title runs, subtitle runs with the year, thumbnail,
+/// browseEndpoint). Other shelves (Playlists, Visionaries, …) are not
+/// releases and are skipped.
+fn parse_artist_releases(v: &Value) -> Vec<crate::core::ArtistRelease> {
+    fn classify(header_title: &str) -> Option<&'static str> {
+        let t = header_title.trim().to_lowercase();
+        if t == "ep" || t == "eps" || t.starts_with("ep ") {
+            Some("EP")
+        } else if t.starts_with("single") {
+            Some("Single")
+        } else if t.starts_with("album") {
+            Some("Album")
+        } else {
+            None
+        }
+    }
+    fn year_of(subtitle: &str) -> Option<u32> {
+        subtitle
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|w| w.len() == 4)
+            .find_map(|w| w.parse().ok())
+    }
+    fn collect(v: &Value, out: &mut Vec<crate::core::ArtistRelease>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(shelf) = map.get("musicCarouselShelfRenderer") {
+                    let header = runs_text(
+                        &shelf["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"],
+                    );
+                    if let Some(kind) = classify(&header) {
+                        if let Some(contents) = shelf["contents"].as_array() {
+                            for item in contents {
+                                let r = item.get("musicTwoRowItemRenderer").unwrap_or(item);
+                                let Some(id) = browse_id(r).filter(|i| i.starts_with("MPRE"))
+                                else {
+                                    continue;
+                                };
+                                let title = runs_text(&r["title"]);
+                                if title.is_empty() {
+                                    continue;
+                                }
+                                out.push(crate::core::ArtistRelease {
+                                    id,
+                                    title,
+                                    kind: kind.to_string(),
+                                    year: year_of(&runs_text(&r["subtitle"])),
+                                    thumbnail_url: thumb(r),
+                                    artists: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                for (k, val) in map {
+                    if k != "musicCarouselShelfRenderer" {
+                        collect(val, out);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    collect(v, &mut out);
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|r| seen.insert(r.id.clone()));
+    out
 }
 
 fn parse_album(item: &Value) -> Option<Album> {
@@ -2998,6 +3092,51 @@ mod tests {
         assert_eq!(track.album.as_deref(), Some("Okuman Choja"));
         assert_eq!(track.album_id.as_deref(), Some("MPREb_album"));
         assert_eq!(track.duration_secs, Some(168));
+    }
+
+    #[test]
+    fn artist_releases_parse_carousel_shelves() {
+        let item = |id: &str, title: &str, sub: &str| {
+            json!({
+                "musicTwoRowItemRenderer": {
+                    "thumbnail": { "musicThumbnailRenderer": { "thumbnail": {
+                        "thumbnails": [{ "url": "https://img.example/x.jpg" }]
+                    } } },
+                    "title": { "runs": [{ "text": title }] },
+                    "subtitle": { "runs": [{ "text": sub }] },
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": id } }
+                }
+            })
+        };
+        let shelf = |title: &str, items: Vec<Value>| {
+            json!({
+                "musicCarouselShelfRenderer": {
+                    "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                        "title": { "runs": [{ "text": title }] }
+                    } },
+                    "contents": items
+                }
+            })
+        };
+        let page = json!({
+            "contents": [
+                shelf("Albums", vec![
+                    item("MPREb_alb1", "Master of Puppets", "Album • 1986"),
+                    item("MPREb_alb1", "Master of Puppets", "Album • 1986"),
+                ]),
+                shelf("EPs", vec![item("MPREb_ep1", "Garage Days", "EP • 1987")]),
+                shelf("Singles", vec![item("MPREb_sgl1", "One", "Single • 1989")]),
+                shelf("Playlists", vec![item("VLpl1", "Metallica Radio", "Playlist")]),
+            ]
+        });
+        let rels = parse_artist_releases(&page);
+        assert_eq!(rels.len(), 3, "{rels:?}"); // deduped, playlist shelf skipped
+        assert_eq!(rels[0].title, "Master of Puppets");
+        assert_eq!(rels[0].kind, "Album");
+        assert_eq!(rels[0].year, Some(1986));
+        assert!(rels[0].thumbnail_url.is_some());
+        assert_eq!(rels[1].kind, "EP");
+        assert_eq!(rels[2].kind, "Single");
     }
 
     #[test]

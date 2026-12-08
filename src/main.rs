@@ -462,6 +462,23 @@ async fn main() -> Result<()> {
                     t.id
                 );
             }
+            if id.starts_with("UC") {
+                match p.artist_releases(&id).await {
+                    Ok(rels) => {
+                        println!("\n{} releases:", rels.len());
+                        for r in &rels {
+                            println!(
+                                "[{kind}] {title} ({year}) ({id})",
+                                kind = r.kind,
+                                title = r.title,
+                                year = r.year.map(|y| y.to_string()).unwrap_or_else(|| "?".into()),
+                                id = r.id
+                            );
+                        }
+                    }
+                    Err(e) => println!("\nreleases failed: {e:#}"),
+                }
+            }
             Ok(())
         }
         Some(Commands::ModuleConfig { id, key, value }) => {

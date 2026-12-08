@@ -193,7 +193,7 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     // title again (it already owns the first line). Key hints live on Help.
     let status_text = if app.status.trim().is_empty() {
         if app.current.is_some() {
-            "Space play/pause · n/p next · ←/→ seek · a queue · l like · ? help".to_string()
+            "Space play/pause · n/p next · ←/→ seek · a queue · A artist · B album · l like · ? help".to_string()
         } else {
             "/ search · 1-6 screens · ? help".to_string()
         }
