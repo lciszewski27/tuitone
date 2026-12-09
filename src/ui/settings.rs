@@ -76,6 +76,10 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
                 "Linux only".to_string()
             },
         ),
+        (
+            "Canvas animation",
+            on_off(app.cfg.ui.show_canvas).to_string(),
+        ),
     ];
     // Width-aware two-column layout: value right-aligned, long labels
     // truncated instead of pushing the value out of the card.

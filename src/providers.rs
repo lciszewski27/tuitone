@@ -50,6 +50,7 @@ impl MusicProvider for LocalProvider {
             resolved_by: "local".into(),
             format_hint: None,
             playback_tracking: None,
+            storyboard_spec: None,
         })
     }
     async fn lyrics(&self, _t: &Track) -> Result<Option<Lyrics>> {

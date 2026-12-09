@@ -38,8 +38,13 @@ pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratat
     let spec_title = spectrum_title(app);
 
     // Text-only terminals (no Kitty/Sixel/iTerm2): hide the cover pane
-    // entirely and give all left-column space to a big multi-row spectrum.
-    if !crate::cover::full_image_support() {
+    // entirely and give all left-column space to a big multi-row
+    // spectrum — unless the animated canvas is live, which renders
+    // fine as halfblock glyphs and takes the cover pane (ArchiveTune
+    // canvas-style motion loop: BetterLyrics/Tidal/Apple video frames,
+    // storyboard fallback).
+    let canvas_ready = app.canvas_active();
+    if !crate::cover::full_image_support() && !canvas_ready {
         let block = card(spec_title);
         let inner = block.inner(cols[0]);
         f.render_widget(block, cols[0]);
@@ -77,7 +82,16 @@ pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratat
         .split(cols[0]);
 
     let has_cover = app.cover.lock().map(|s| s.proto.is_some()).unwrap_or(false);
-    if has_cover {
+    if canvas_ready {
+        // Animated canvas replaces the static cover while it plays.
+        let block = card(fit_title(&cover_title, Some("canvas"), left[0].width));
+        let inner = block.inner(left[0]);
+        f.render_widget(block, left[0]);
+        f.render_widget(Block::default().style(Style::default().bg(BG)), inner);
+        if let Ok(mut slot) = app.canvas.lock() {
+            crate::cover::render_cover(f, inner, slot.proto.as_mut());
+        }
+    } else if has_cover {
         let block = card(fit_title(&cover_title, None, left[0].width));
         let inner = block.inner(left[0]);
         f.render_widget(block, left[0]);

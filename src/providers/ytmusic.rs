@@ -516,6 +516,53 @@ fn transform_n(js: &str, n: &str) -> Option<String> {
     out
 }
 
+/// Container hint from a format MIME type (for the spectrum analyzer
+/// and the lavf demuxer choice): googlevideo URLs carry no extension.
+fn mime_hint(mime: &str) -> Option<String> {
+    let m = mime.to_lowercase();
+    if m.contains("webm") {
+        Some("webm".into())
+    } else if m.contains("mp4") {
+        Some("m4a".into())
+    } else if m.contains("mpeg") {
+        Some("mp3".into())
+    } else if m.contains("ogg") {
+        Some("ogg".into())
+    } else if m.contains("flac") {
+        Some("flac".into())
+    } else if m.contains("opus") {
+        Some("opus".into())
+    } else {
+        None
+    }
+}
+
+/// Replace the `n` challenge parameter in a googlevideo URL with its
+/// transformed value from the player JS. `None` when the URL has no
+/// `n` or the transform is unavailable (caller keeps the original).
+fn rewrite_n(url: &str, js: &str) -> Option<String> {
+    let mut u = reqwest::Url::parse(url).ok()?;
+    let n_val = u
+        .query_pairs()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.into_owned())?;
+    let transformed = transform_n(js, &n_val)?;
+    let kept: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| k != "n")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = u.query_pairs_mut();
+        qp.clear();
+        for (k, v) in &kept {
+            qp.append_pair(k, v);
+        }
+        qp.append_pair("n", &transformed);
+    }
+    Some(u.to_string())
+}
+
 /// Build a playable URL from a `signatureCipher` format: decipher `s`,
 /// transform `n` (refusing throttled URLs when the transform is
 /// unavailable), and append the signature under its `sp` name.
@@ -910,9 +957,26 @@ impl YtMusic {
             .await
             .context("failed to parse browse response")?;
         let items = find_music_items(&r);
+        // Album/playlist pages: rows have no thumbnails — stamp the
+        // header artwork (and album identity) onto every track so
+        // Now Playing/preview never fall back to a stale cover.
+        let (header_thumb, header_title) = browse_header(&r);
+        let is_album = browse_id.starts_with("MPRE");
+        let stamp_thumb = is_album || browse_id.starts_with("VL") || browse_id.starts_with("PL");
         let mut tracks = Vec::new();
         for it in items {
-            if let Some(t) = parse_track(&it) {
+            if let Some(mut t) = parse_track(&it) {
+                if stamp_thumb && t.thumbnail_url.is_none() {
+                    t.thumbnail_url = header_thumb.clone();
+                }
+                if is_album {
+                    if t.album_id.is_none() {
+                        t.album_id = Some(browse_id.to_string());
+                    }
+                    if t.album.is_none() {
+                        t.album = header_title.clone();
+                    }
+                }
                 tracks.push(t);
             }
         }
@@ -1205,10 +1269,12 @@ impl YtMusic {
         url: String,
         resolved_by: String,
         expires_at_ms: i64,
+        storyboard_spec: Option<String>,
     ) -> StreamInfo {
+        let mime_type = f["mimeType"].as_str().map(|s| s.to_string());
         StreamInfo {
             url,
-            mime_type: f["mimeType"].as_str().map(|s| s.to_string()),
+            mime_type: mime_type.clone(),
             codecs: f["audioQuality"]
                 .as_str()
                 .or_else(|| f["quality"].as_str())
@@ -1221,9 +1287,31 @@ impl YtMusic {
             headers: Default::default(),
             expires_at_ms: Some(expires_at_ms),
             resolved_by,
-            format_hint: None,
+            // Hint for the spectrum analyzer + lavf: googlevideo URLs
+            // are extensionless, mime is the only container signal.
+            format_hint: mime_type.as_deref().and_then(mime_hint),
             playback_tracking: None,
+            storyboard_spec,
         }
+    }
+
+    /// De-throttle a direct googlevideo URL: replace its `n` challenge
+    /// parameter with the transformed value (same transform yt-dlp
+    /// applies to every format). Untransformed `n` URLs trickle at
+    /// ~50 KB/s, which starves both mpv buffering and the spectrum
+    /// analyzer's download. No `n` (e.g. VISIONOS) = untouched, and
+    /// any failure keeps the original URL.
+    async fn transform_n_url(&self, url: &str) -> String {
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return url.to_string();
+        };
+        if !parsed.query_pairs().any(|(k, _)| k == "n") {
+            return url.to_string();
+        }
+        let Some(js) = self.player_js().await else {
+            return url.to_string();
+        };
+        rewrite_n(url, &js).unwrap_or_else(|| url.to_string())
     }
 
     /// Validate a candidate stream URL with a 1-byte range request
@@ -1305,6 +1393,11 @@ impl YtMusic {
             .unwrap_or(300);
         let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_secs.max(60) * 1000;
         let tracking = playback_tracking_from(&r);
+        // Storyboard sprite spec for the animated canvas in Now Playing.
+        let storyboard_spec = r["storyboards"]["playerStoryboardSpecRenderer"]["spec"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         // Audio candidates, best bitrate first. DRC renders and
         // non-default-language dubs are skipped (meiro does the same);
@@ -1340,13 +1433,16 @@ impl YtMusic {
 
         // Direct URLs first, each probe-validated before mpv ever sees it.
         for (_, f) in direct.iter().take(3) {
-            let url = f["url"].as_str().unwrap_or_default();
-            if self.probe_url(url, client.user_agent).await {
+            let url = self
+                .transform_n_url(f["url"].as_str().unwrap_or_default())
+                .await;
+            if self.probe_url(&url, client.user_agent).await {
                 let info = self.stream_info_from(
                     f,
-                    url.to_string(),
+                    url,
                     format!("ytmusic:{}", client.name),
                     expires_at_ms,
+                    storyboard_spec.clone(),
                 );
                 return Ok((Some(info), tracking));
             }
@@ -1367,6 +1463,7 @@ impl YtMusic {
                                 url,
                                 format!("ytmusic:{}+decipher", client.name),
                                 expires_at_ms,
+                                storyboard_spec.clone(),
                             );
                             return Ok((Some(info), tracking));
                         }
@@ -1446,6 +1543,7 @@ impl YtMusic {
             resolved_by: "ytmusic:yt-dlp".into(),
             format_hint: None,
             playback_tracking: None,
+            storyboard_spec: None,
         })
     }
 }
@@ -1710,11 +1808,8 @@ fn parse_next_panel(v: &Value) -> Vec<Track> {
             }
         }
         let duration_secs = parse_mmss(runs_text(&item["lengthText"]).trim());
-        let thumbnail_url = item["thumbnail"]["thumbnails"]
-            .as_array()
-            .and_then(|ts| ts.last())
-            .and_then(|t| t["url"].as_str())
-            .map(str::to_string);
+        let thumbnail_url =
+            largest_thumb(&item["thumbnail"]["thumbnails"]).or_else(|| thumb(&item));
         tracks.push(Track {
             id: vid,
             title,
@@ -2019,10 +2114,66 @@ fn flex_text(item: &Value, col: usize) -> Vec<(String, Option<String>)> {
 }
 
 fn thumb(item: &Value) -> Option<String> {
-    let ts = item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"].as_array()?;
-    ts.last()
+    let primary = &item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"];
+    if let Some(u) = largest_thumb(primary) {
+        return Some(u);
+    }
+    largest_thumb(&item["thumbnail"]["thumbnails"])
+}
+
+/// Largest thumbnail by pixel area (arrays are not always ascending:
+/// picking `.last()` surfaced wrong/tiny art on some shelves).
+fn largest_thumb(ts: &Value) -> Option<String> {
+    let arr = ts.as_array()?;
+    arr.iter()
+        .max_by_key(|t| t["width"].as_u64().unwrap_or(0) * t["height"].as_u64().unwrap_or(0))
         .and_then(|t| t["url"].as_str())
-        .map(|s| s.to_string())
+        .map(str::to_string)
+}
+
+/// Album/playlist header artwork + title from a browse response
+/// (`musicDetailHeaderRenderer`). Album tracklist rows carry no
+/// thumbnails of their own — this is the cover for every row.
+fn browse_header(v: &Value) -> (Option<String>, Option<String>) {
+    fn walk(v: &Value, out: &mut Option<(Option<String>, Option<String>)>) {
+        if out.is_some() {
+            return;
+        }
+        match v {
+            Value::Object(m) => {
+                if let Some(h) = m.get("musicDetailHeaderRenderer") {
+                    let thumb = largest_thumb(
+                        &h["thumbnail"]["croppedSquareThumbnailRenderer"]["thumbnail"]
+                            ["thumbnails"],
+                    )
+                    .or_else(|| {
+                        largest_thumb(
+                            &h["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"],
+                        )
+                    });
+                    let title = h["title"]["runs"]
+                        .as_array()
+                        .and_then(|runs| runs.first())
+                        .and_then(|r| r["text"].as_str())
+                        .map(str::to_string);
+                    *out = Some((thumb, title));
+                    return;
+                }
+                for child in m.values() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(a) => {
+                for child in a {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = None;
+    walk(v, &mut out);
+    out.unwrap_or((None, None))
 }
 
 fn video_id(item: &Value) -> Option<String> {
@@ -2640,6 +2791,33 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_n_replaces_challenge_param() {
+        let out = rewrite_n(
+            "https://example.com/videoplayback?n=xyz123&id=1",
+            FAKE_PLAYER_JS,
+        )
+        .expect("rewritten URL");
+        let parsed = reqwest::Url::parse(&out).unwrap();
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(pairs.contains(&("n".into(), "321zyx".into())), "{pairs:?}");
+        assert!(pairs.contains(&("id".into(), "1".into())), "{pairs:?}");
+        // No n param -> None (caller keeps the original URL untouched).
+        assert_eq!(
+            rewrite_n("https://example.com/videoplayback?id=1", FAKE_PLAYER_JS),
+            None
+        );
+        assert_eq!(
+            mime_hint("audio/webm; codecs=\"opus\"").as_deref(),
+            Some("webm")
+        );
+        assert_eq!(mime_hint("audio/mp4").as_deref(), Some("m4a"));
+        assert_eq!(mime_hint("application/xml"), None);
+    }
+
+    #[test]
     fn decipher_format_builds_playable_url() {
         let f = json!({
             "signatureCipher": "s=abcdef&sp=sig&url=https%3A%2F%2Fexample.com%2Fvideoplayback%3Fn%3Dxyz123%26id%3D1"
@@ -3099,6 +3277,42 @@ mod tests {
         assert_eq!(track.album.as_deref(), Some("Okuman Choja"));
         assert_eq!(track.album_id.as_deref(), Some("MPREb_album"));
         assert_eq!(track.duration_secs, Some(168));
+    }
+
+    #[test]
+    fn thumb_picks_largest_not_last() {
+        // Descending sizes: `.last()` used to surface the 60px thumb
+        // (and on some shelves the wrong image entirely).
+        let item = json!({
+            "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                { "url": "https://img/big.jpg", "width": 500, "height": 500 },
+                { "url": "https://img/small.jpg", "width": 60, "height": 60 }
+            ] } } }
+        });
+        assert_eq!(thumb(&item).as_deref(), Some("https://img/big.jpg"));
+        // Panel-style path as fallback.
+        let panel = json!({
+            "thumbnail": { "thumbnails": [
+                { "url": "https://img/panel.jpg", "width": 168, "height": 94 }
+            ] }
+        });
+        assert_eq!(thumb(&panel).as_deref(), Some("https://img/panel.jpg"));
+    }
+
+    #[test]
+    fn browse_header_extracts_album_cover_and_title() {
+        let v = json!({
+            "header": { "musicDetailHeaderRenderer": {
+                "thumbnail": { "croppedSquareThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                    { "url": "https://img/cover60.jpg", "width": 60, "height": 60 },
+                    { "url": "https://img/cover500.jpg", "width": 500, "height": 500 }
+                ] } } },
+                "title": { "runs": [{ "text": "BITCHES ON MY SHIT - Single" }] }
+            } }
+        });
+        let (thumb_url, title) = browse_header(&v);
+        assert_eq!(thumb_url.as_deref(), Some("https://img/cover500.jpg"));
+        assert_eq!(title.as_deref(), Some("BITCHES ON MY SHIT - Single"));
     }
 
     #[test]

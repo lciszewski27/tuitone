@@ -174,16 +174,33 @@ impl SpectrumAnalyzer {
     }
 }
 
+/// Byte budget for the stream-first attempt: while no frame has been
+/// produced yet, reading stops at this many bytes (EOF to the demuxer),
+/// so containers that need seeking (e.g. MP4 with moov at the end)
+/// fail the attempt in well under a second instead of downloading the
+/// whole file only to re-download it for the buffered attempt — the
+/// long "decoding…" users saw on plain YTM streams. Once frames flow,
+/// the budget no longer applies.
+const STREAM_FIRST_BUDGET: usize = 4 * 1024 * 1024;
+
 struct StoppableReader<R> {
     inner: R,
     stop: Arc<AtomicBool>,
     read_bytes: usize,
+    budget: usize,
+    frames: Arc<Mutex<VecDeque<TimedFrame>>>,
 }
 
 impl<R: std::io::Read> std::io::Read for StoppableReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.stop.load(Ordering::Relaxed) || self.read_bytes >= MAX_BYTES {
             return Ok(0);
+        }
+        if self.budget > 0 && self.read_bytes >= self.budget {
+            let empty = self.frames.lock().map(|f| f.is_empty()).unwrap_or(true);
+            if empty {
+                return Ok(0);
+            }
         }
         let n = self.inner.read(buf)?;
         self.read_bytes = self.read_bytes.saturating_add(n);
@@ -251,6 +268,8 @@ fn analyze_stream(
                 inner: resp,
                 stop: stop.clone(),
                 read_bytes: 0,
+                budget: STREAM_FIRST_BUDGET,
+                frames: out.clone(),
             };
             let mss = symphonia::core::io::MediaSourceStream::new(
                 Box::new(symphonia::core::io::ReadOnlySource::new(reader))

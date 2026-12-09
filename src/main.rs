@@ -3,6 +3,7 @@
 
 mod app;
 mod bundled;
+mod canvas;
 mod config;
 mod core;
 mod cover;

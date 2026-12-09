@@ -150,40 +150,23 @@ fn spectrum_rows(vals: &[f64], h: usize) -> Vec<Line<'static>> {
     rows
 }
 
-/// Centered square ASCII box (used where cover art would go but the
-/// terminal has no graphics protocol or no image yet). Size is limited
-/// by the available width/height so it stays 1:1 in cell units.
+/// Centered placeholder label (used where cover art would go but the
+/// terminal has no graphics protocol or no image yet). Just the label,
+/// vertically and horizontally centered — no ASCII box: a bordered
+/// square clipped by short panes reads as a stray line stuck to the
+/// top of the card.
 pub(super) fn square_placeholder(width: usize, height: usize, label: &str) -> Vec<Line<'static>> {
-    let side = width.min(height.saturating_sub(2)).clamp(5, 18);
-    let pad_x = width.saturating_sub(side) / 2;
-    let pad_y = height.saturating_sub(side) / 2;
+    let text: String = format!("♪ {label}").chars().take(width).collect();
+    let pad_x = width.saturating_sub(text.chars().count()) / 2;
+    let pad_y = height / 2;
     let mut rows = Vec::new();
     for _ in 0..pad_y {
         rows.push(Line::from(""));
     }
-    for r in 0..side {
-        let content_w = side.saturating_sub(2);
-        let inner = if r == 0 || r == side - 1 {
-            format!("┌{}┐", "─".repeat(side.saturating_sub(2)))
-        } else if r == side / 2 {
-            let lab: String = format!("♪ {label}").chars().take(content_w).collect();
-            let total = content_w.saturating_sub(lab.chars().count());
-            let l = total / 2;
-            let rr = total - l;
-            format!("│{}{}{}│", " ".repeat(l), lab, " ".repeat(rr))
-        } else {
-            format!("│{}│", " ".repeat(side.saturating_sub(2)))
-        };
-        let line = format!("{}{}", " ".repeat(pad_x), inner);
-        if r == side / 2 {
-            rows.push(Line::from(vec![Span::styled(
-                line,
-                Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
-            )]));
-        } else {
-            rows.push(Line::from(dim_span(line)));
-        }
-    }
+    rows.push(Line::from(vec![Span::styled(
+        format!("{}{text}", " ".repeat(pad_x)),
+        Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+    )]));
     rows
 }
 
@@ -397,6 +380,20 @@ mod tests {
         let len = 20;
         let (start, pad) = lyric_window(len, len - 1, 10);
         assert_eq!(pad + ((len - 1) - start), 5);
+    }
+
+    #[test]
+    fn placeholder_is_centered_label_without_box_border() {
+        // No ASCII box: a bordered square clipped by short panes left a
+        // stray ┌──┐ line stuck to the top of the card.
+        let rows = square_placeholder(40, 12, "no cover");
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(text.iter().all(|r| !r.contains('┌') && !r.contains('─')));
+        let label_row = text.iter().position(|r| r.contains("♪ no cover")).unwrap();
+        assert_eq!(label_row, 6, "label should sit on the middle row: {text:?}");
     }
 
     #[test]

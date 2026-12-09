@@ -282,6 +282,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn now_playing_with_canvas_keeps_spectrum_strip() {
+        // With a live canvas, Now Playing takes the graphics layout
+        // (animated cover pane + spectrum strip) even though the test
+        // terminal has no pixel protocol.
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        app.screen = crate::app::Screen::NowPlaying;
+        app.current = Some(crate::core::Track {
+            id: "x".into(),
+            title: "misery.".into(),
+            artists: vec!["pupsies".into()],
+            ..Default::default()
+        });
+        {
+            let mut slot = app.canvas.lock().unwrap();
+            let img = std::sync::Arc::new(image::DynamicImage::new_rgb8(8, 8));
+            slot.proto = Some(crate::cover::make_protocol(&img));
+            slot.frames = vec![img.clone(), img];
+            slot.last_swap = std::time::Instant::now();
+        }
+        assert!(app.canvas_active());
+        for (w, h) in [(110, 30), (70, 24)] {
+            let text = buffer_text(&render_custom(&app, w, h).await, w, h);
+            assert!(text.contains("Spectrum"), "spectrum strip at {w}:\n{text}");
+            assert!(text.contains("misery."), "cover title at {w}:\n{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn queue_screen_is_list_and_now_playing_not_lyrics() {
         // Information architecture: lyrics live only on Now Playing.
         // Queue is the list plus a Now Playing rail, at both sizes.

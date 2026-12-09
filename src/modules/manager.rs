@@ -912,6 +912,7 @@ fn parse_stream(v: &serde_json::Value, module_id: &str) -> Result<StreamInfo> {
                 resolved_by: format!("module:{module_id}"),
                 format_hint: Some("hls".into()),
                 playback_tracking: None,
+                storyboard_spec: None,
             });
         }
     }
@@ -951,6 +952,7 @@ fn parse_stream(v: &serde_json::Value, module_id: &str) -> Result<StreamInfo> {
                     resolved_by: format!("module:{module_id}"),
                     format_hint: Some(kind.into()),
                     playback_tracking: None,
+                    storyboard_spec: None,
                 });
             }
         }
@@ -972,6 +974,7 @@ fn parse_stream(v: &serde_json::Value, module_id: &str) -> Result<StreamInfo> {
                 resolved_by: format!("module:{module_id}"),
                 format_hint: Some(kind.into()),
                 playback_tracking: None,
+                storyboard_spec: None,
             });
         }
     }
@@ -998,6 +1001,7 @@ fn parse_stream(v: &serde_json::Value, module_id: &str) -> Result<StreamInfo> {
         resolved_by: format!("module:{module_id}"),
         format_hint: infer_format_hint(mime.as_deref(), url, v),
         playback_tracking: None,
+        storyboard_spec: None,
     })
 }
 

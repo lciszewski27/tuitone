@@ -11,7 +11,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 /// Rows on the Settings screen (booleans + steppers).
-pub const SETTINGS_ROWS: usize = 10;
+pub const SETTINGS_ROWS: usize = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -246,6 +246,11 @@ pub struct App {
     /// Artist logo (small) and preview artwork (large) image slots.
     pub browse_logo: Arc<std::sync::Mutex<BrowseImageSlot>>,
     pub browse_cover: Arc<std::sync::Mutex<BrowseImageSlot>>,
+    /// Animated canvas for the Now Playing cover pane.
+    pub canvas: Arc<std::sync::Mutex<CanvasSlot>>,
+    /// Storyboard spec of the current stream, kept so enabling the
+    /// canvas toggle mid-track can re-kick the fallback source.
+    pub current_storyboard_spec: Option<String>,
 }
 
 /// One image slot for the Browse screen (artist logo / release cover),
@@ -254,6 +259,144 @@ pub struct App {
 pub struct BrowseImageSlot {
     pub key: Option<String>,
     pub proto: Option<ratatui_image::protocol::StatefulProtocol>,
+}
+
+/// Animated canvas state for Now Playing: frames (BetterLyrics /
+/// Tidal / Apple canvas video, storyboard fallback) decoded in the
+/// background, cycled by `App::tick_canvas` while playing.
+pub struct CanvasSlot {
+    pub key: Option<String>,
+    pub frames: Vec<std::sync::Arc<image::DynamicImage>>,
+    pub idx: usize,
+    pub proto: Option<ratatui_image::protocol::StatefulProtocol>,
+    pub last_swap: std::time::Instant,
+    pub frame_ms: u64,
+}
+
+impl Default for CanvasSlot {
+    fn default() -> Self {
+        Self {
+            key: None,
+            frames: Vec::new(),
+            idx: 0,
+            proto: None,
+            last_swap: std::time::Instant::now(),
+            frame_ms: 350,
+        }
+    }
+}
+
+/// Parsed storyboard spec (`<template>|<w>#<h>#<count>#<cols>#<rows>#…`
+/// per level): sprite-sheet geometry for the canvas animation.
+struct StoryboardSpec {
+    template: String,
+    level: usize,
+    width: u32,
+    height: u32,
+    count: u32,
+    cols: u32,
+    rows: u32,
+}
+
+fn parse_storyboard_spec(spec: &str) -> Option<StoryboardSpec> {
+    let mut parts = spec.split('|');
+    let template = parts.next()?.to_string();
+    let mut best: Option<StoryboardSpec> = None;
+    for (level, seg) in parts.enumerate() {
+        let nums: Vec<u32> = seg
+            .split('#')
+            .map(|s| s.trim().parse::<u32>().unwrap_or(0))
+            .collect();
+        if nums.len() < 5 {
+            continue;
+        }
+        let (width, height, count, cols, rows) = (nums[0], nums[1], nums[2], nums[3], nums[4]);
+        if width == 0 || height == 0 || cols == 0 || rows == 0 {
+            continue;
+        }
+        let bigger = best
+            .as_ref()
+            .map(|b| width * height > b.width * b.height)
+            .unwrap_or(true);
+        if bigger {
+            best = Some(StoryboardSpec {
+                template: template.clone(),
+                level,
+                width,
+                height,
+                count,
+                cols,
+                rows,
+            });
+        }
+    }
+    best
+}
+
+fn storyboard_sheet_url(sb: &StoryboardSpec, sheet: u32, padded: bool) -> String {
+    let n = if padded {
+        format!("{sheet:02}")
+    } else {
+        sheet.to_string()
+    };
+    sb.template
+        .replace("$L", &sb.level.to_string())
+        .replace("$N", &n)
+}
+
+/// Download storyboard sprite sheets and crop them into frames
+/// (fallback canvas source when no video canvas resolved).
+fn storyboard_frames(
+    client: &reqwest::blocking::Client,
+    spec: &str,
+) -> Vec<std::sync::Arc<image::DynamicImage>> {
+    let Some(sb) = parse_storyboard_spec(spec) else {
+        return Vec::new();
+    };
+    let mut frames: Vec<std::sync::Arc<image::DynamicImage>> = Vec::new();
+    let mut sheet = 0u32;
+    'sheets: while frames.len() < 48 {
+        let mut got = false;
+        for padded in [false, true] {
+            let url = storyboard_sheet_url(&sb, sheet, padded);
+            let Ok(resp) = client.get(&url).send() else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(bytes) = resp.bytes() else {
+                continue;
+            };
+            let Ok(img) = image::load_from_memory(&bytes) else {
+                continue;
+            };
+            for r in 0..sb.rows {
+                for c in 0..sb.cols {
+                    let x = c * sb.width;
+                    let y = r * sb.height;
+                    if x + sb.width > img.width() || y + sb.height > img.height() {
+                        continue;
+                    }
+                    let cell = img.crop_imm(x, y, sb.width, sb.height).thumbnail(480, 480);
+                    frames.push(std::sync::Arc::new(cell));
+                    if frames.len() >= 48 {
+                        break 'sheets;
+                    }
+                }
+            }
+            got = true;
+            break;
+        }
+        if !got {
+            break;
+        }
+        sheet += 1;
+        if (frames.len() as u32) >= sb.count {
+            break;
+        }
+    }
+    frames
 }
 
 /// One selectable row of the artist page's left list.
@@ -373,6 +516,7 @@ async fn resolve_playback(
                     resolved_by: "direct".into(),
                     format_hint: hint,
                     playback_tracking: None,
+                    storyboard_spec: None,
                 },
                 "direct".to_string(),
             )),
@@ -695,6 +839,8 @@ impl App {
             browse_release_cache: std::collections::HashMap::new(),
             browse_logo: Arc::new(std::sync::Mutex::new(BrowseImageSlot::default())),
             browse_cover: Arc::new(std::sync::Mutex::new(BrowseImageSlot::default())),
+            canvas: Arc::new(std::sync::Mutex::new(CanvasSlot::default())),
+            current_storyboard_spec: None,
         };
         // Publish the restored session (if any) right away: desktop media
         // controls should show the last track even before space is pressed.
@@ -784,6 +930,7 @@ impl App {
         let mut prev_eof = false;
         while !self.should_quit {
             let playing = self.player.state == PlayState::Playing;
+            self.tick_canvas();
             if dirty
                 || (playing && last_draw.elapsed() >= std::time::Duration::from_millis(50))
                 || last_draw.elapsed() >= std::time::Duration::from_secs(1)
@@ -1366,6 +1513,8 @@ impl App {
                                 &info.headers,
                                 info.format_hint.as_deref(),
                             );
+                            self.current_storyboard_spec = info.storyboard_spec.clone();
+                            self.kick_canvas(&msg.track.clone(), info.storyboard_spec.as_deref());
                             self.current_tracking = info.playback_tracking.clone();
                             self.history_registered = false;
                             self.last_history_attempt = None;
@@ -1743,6 +1892,113 @@ impl App {
         self.lyrics = found;
     }
 
+    /// Whether the canvas animation is live (frames decoded, toggle on).
+    pub fn canvas_active(&self) -> bool {
+        self.cfg.ui.show_canvas
+            && self
+                .canvas
+                .lock()
+                .map(|s| s.proto.is_some())
+                .unwrap_or(false)
+    }
+
+    fn clear_canvas(&self) {
+        if let Ok(mut s) = self.canvas.lock() {
+            s.key = None;
+            s.frames.clear();
+            s.proto = None;
+            s.idx = 0;
+        }
+    }
+
+    /// Advance the canvas animation one frame when due (called each
+    /// loop iteration; the frame swap itself is the only work).
+    fn tick_canvas(&self) {
+        if !self.cfg.ui.show_canvas || self.player.state != PlayState::Playing {
+            return;
+        }
+        let Ok(mut slot) = self.canvas.lock() else {
+            return;
+        };
+        if slot.frames.len() < 2
+            || slot.last_swap.elapsed() < std::time::Duration::from_millis(slot.frame_ms)
+        {
+            return;
+        }
+        slot.idx = (slot.idx + 1) % slot.frames.len();
+        slot.last_swap = std::time::Instant::now();
+        slot.proto = Some(crate::cover::make_protocol(&slot.frames[slot.idx]));
+    }
+
+    /// Start (or keep) the canvas animation for a track: resolves a
+    /// BetterLyrics / Tidal / Apple canvas video and extracts frames
+    /// on a background thread, falling back to storyboard sprite
+    /// frames. Failures just leave the static cover in place.
+    fn kick_canvas(&self, track: &Track, storyboard_spec: Option<&str>) {
+        if !self.cfg.ui.show_canvas {
+            self.clear_canvas();
+            return;
+        }
+        let key = format!("{}|{}|{}", track.id, track.title, track.artists.join(", "));
+        {
+            let Ok(mut slot) = self.canvas.lock() else {
+                return;
+            };
+            if slot.key.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            slot.key = Some(key.clone());
+            slot.frames.clear();
+            slot.proto = None;
+            slot.idx = 0;
+            slot.frame_ms = 350;
+        }
+        let slot = self.canvas.clone();
+        let title = track.title.clone();
+        let artist = track.artists.join(", ");
+        let sp_dc = self.cfg.canvas.spotify_sp_dc.clone();
+        let sp_key = self.cfg.canvas.spotify_sp_key.clone();
+        let spec_owned = storyboard_spec.map(str::to_string);
+        std::thread::spawn(move || {
+            let Some(client) = crate::canvas::blocking_client() else {
+                return;
+            };
+            let mut frames: Vec<std::sync::Arc<image::DynamicImage>> = Vec::new();
+            let mut frame_ms = 350u64;
+            if let Some(cached) = crate::canvas::cached_frames(&key) {
+                frames = cached;
+                frame_ms = crate::canvas::FRAME_MS;
+            } else if !title.is_empty() && !artist.is_empty() {
+                if let Some(url) =
+                    crate::canvas::resolve_video_url(&client, &title, &artist, &sp_dc, &sp_key)
+                {
+                    frames = crate::canvas::extract_frames(&client, &url);
+                    if frames.len() >= 2 {
+                        frame_ms = crate::canvas::FRAME_MS;
+                        crate::canvas::store_frames(&key, &frames);
+                    }
+                }
+            }
+            if frames.len() < 2 {
+                if let Some(spec) = &spec_owned {
+                    frames = storyboard_frames(&client, spec);
+                }
+            }
+            if frames.len() < 2 {
+                return;
+            }
+            if let Ok(mut s) = slot.lock() {
+                if s.key.as_deref() == Some(key.as_str()) {
+                    s.idx = 0;
+                    s.frame_ms = frame_ms;
+                    s.last_swap = std::time::Instant::now();
+                    s.proto = Some(crate::cover::make_protocol(&frames[0]));
+                    s.frames = frames;
+                }
+            }
+        });
+    }
+
     /// Fetch the track thumbnail in the background and build a
     /// terminal-graphics protocol for it. Never blocks playback:
     /// failures just leave the placeholder in place.
@@ -1750,12 +2006,58 @@ impl App {
         let raw = match t.thumbnail_url.clone() {
             Some(u) if !u.is_empty() => crate::cover::hq_thumb(&u),
             _ => {
+                // No thumbnail on the row (album tracklists, some
+                // browse rows): fall back to the BetterLyrics/Apple
+                // static artwork for this exact song before giving up
+                // to the placeholder — keyed like a normal cover so a
+                // stale result can never overwrite a newer track.
+                let key = format!("bl-static:{}|{}", t.title, t.artists.join(", "));
+                if let Ok(slot) = self.cover.lock() {
+                    if slot.key.as_deref() == Some(key.as_str()) && slot.proto.is_some() {
+                        return;
+                    }
+                }
                 if let Ok(mut slot) = self.cover.lock() {
-                    slot.key = None;
+                    slot.key = Some(key.clone());
                     slot.proto = None;
                     slot.proto_small = None;
                     slot.proto_queue = None;
                 }
+                let slot_arc = self.cover.clone();
+                let title = t.title.clone();
+                let artist = t.artists.join(", ");
+                std::thread::spawn(move || {
+                    let Some(client) = crate::canvas::blocking_client() else {
+                        return;
+                    };
+                    let Some(url) = crate::canvas::better_lyrics_static(&client, &title, &artist)
+                    else {
+                        return;
+                    };
+                    let Ok(resp) = client.get(&url).send() else {
+                        return;
+                    };
+                    if !resp.status().is_success() {
+                        return;
+                    }
+                    let Ok(bytes) = resp.bytes() else {
+                        return;
+                    };
+                    let Ok(img) = image::load_from_memory(&bytes) else {
+                        return;
+                    };
+                    let img = std::sync::Arc::new(img);
+                    let proto = crate::cover::make_protocol(&img);
+                    let proto_small = crate::cover::make_protocol(&img);
+                    let proto_queue = crate::cover::make_protocol(&img);
+                    if let Ok(mut s) = slot_arc.lock() {
+                        if s.key.as_deref() == Some(key.as_str()) {
+                            s.proto = Some(proto);
+                            s.proto_small = Some(proto_small);
+                            s.proto_queue = Some(proto_queue);
+                        }
+                    }
+                });
                 return;
             }
         };
@@ -2106,6 +2408,16 @@ impl App {
         rows
     }
 
+    /// Clear a browse image slot (selection moved to an item without
+    /// artwork — without this the previous item's cover stays drawn
+    /// next to the new item's details: the "wrong cover" bug).
+    fn clear_browse_image(&self, slot: &Arc<std::sync::Mutex<BrowseImageSlot>>) {
+        if let Ok(mut s) = slot.lock() {
+            s.key = None;
+            s.proto = None;
+        }
+    }
+
     /// Fetch one browse image (logo or preview cover) into its slot.
     fn kick_browse_image(&self, slot: &Arc<std::sync::Mutex<BrowseImageSlot>>, url: &str) {
         let raw = crate::cover::hq_thumb(url);
@@ -2153,13 +2465,16 @@ impl App {
                 self.browse_preview_loading = false;
                 self.browse_preview_sel = 0;
                 self.browse_preview_track = self.browse_tracks.get(i).cloned();
-                if let Some(url) = self
+                match self
                     .browse_preview_track
                     .as_ref()
                     .and_then(|t| t.thumbnail_url.as_deref())
                 {
-                    let url = url.to_string();
-                    self.kick_browse_image(&self.browse_cover.clone(), &url);
+                    Some(url) => {
+                        let url = url.to_string();
+                        self.kick_browse_image(&self.browse_cover.clone(), &url);
+                    }
+                    None => self.clear_browse_image(&self.browse_cover.clone()),
                 }
             }
             BrowseRow::Album(i) | BrowseRow::Ep(i) => {
@@ -2178,9 +2493,12 @@ impl App {
                 self.browse_preview_year = rel.year;
                 self.browse_preview_track = None;
                 self.browse_preview_sel = 0;
-                if let Some(url) = rel.thumbnail_url.as_deref() {
-                    let url = url.to_string();
-                    self.kick_browse_image(&self.browse_cover.clone(), &url);
+                match rel.thumbnail_url.as_deref() {
+                    Some(url) => {
+                        let url = url.to_string();
+                        self.kick_browse_image(&self.browse_cover.clone(), &url);
+                    }
+                    None => self.clear_browse_image(&self.browse_cover.clone()),
                 }
                 if let Some(cached) = self.browse_release_cache.get(&rel.id) {
                     self.browse_preview_tracks = cached.clone();
@@ -3426,8 +3744,11 @@ impl App {
                                 .cloned()
                                 .collect();
                             self.browse_tracks = tracks.into_iter().take(5).collect();
-                            if let Some(url) = msg.image_url.as_deref() {
-                                self.kick_browse_image(&self.browse_logo.clone(), url);
+                            match msg.image_url.as_deref() {
+                                Some(url) => {
+                                    self.kick_browse_image(&self.browse_logo.clone(), url);
+                                }
+                                None => self.clear_browse_image(&self.browse_logo.clone()),
                             }
                             self.refresh_browse_preview();
                             self.status = format!(
@@ -3725,6 +4046,20 @@ impl App {
                 }
                 self.config_dirty = true;
             }
+            10 => {
+                self.cfg.ui.show_canvas = !self.cfg.ui.show_canvas;
+                if !self.cfg.ui.show_canvas {
+                    self.clear_canvas();
+                } else if let Some(track) = self.current.clone() {
+                    let spec = self.current_storyboard_spec.clone();
+                    self.kick_canvas(&track, spec.as_deref());
+                }
+                self.status = format!(
+                    "Canvas animation: {}",
+                    if self.cfg.ui.show_canvas { "ON" } else { "OFF" }
+                );
+                self.config_dirty = true;
+            }
             _ => {}
         }
     }
@@ -4015,6 +4350,27 @@ mod tests {
                 let _ = std::fs::remove_file(&p);
             }
         }
+    }
+
+    #[test]
+    fn storyboard_spec_picks_largest_level() {
+        let spec = "https://i.ytimg.com/sb/VID/storyboard3_L$L/$N.jpg?sqp=x|48#27#120#10#10#5000#0#default#0#0#0|80#45#120#10#10#5000#0#default#0#0#0";
+        let sb = parse_storyboard_spec(spec).expect("parsed spec");
+        assert_eq!(sb.level, 1);
+        assert_eq!(
+            (sb.width, sb.height, sb.count, sb.cols, sb.rows),
+            (80, 45, 120, 10, 10)
+        );
+        assert_eq!(
+            storyboard_sheet_url(&sb, 3, false),
+            "https://i.ytimg.com/sb/VID/storyboard3_L1/3.jpg?sqp=x"
+        );
+        assert_eq!(
+            storyboard_sheet_url(&sb, 3, true),
+            "https://i.ytimg.com/sb/VID/storyboard3_L1/03.jpg?sqp=x"
+        );
+        assert!(parse_storyboard_spec("no pipes here").is_none());
+        assert!(parse_storyboard_spec("tpl|0#0#0#0#0").is_none());
     }
 
     #[tokio::test]

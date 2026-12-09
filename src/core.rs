@@ -178,6 +178,12 @@ pub struct StreamInfo {
     /// Only set for authenticated InnerTube responses.
     #[serde(default)]
     pub playback_tracking: Option<String>,
+    /// Storyboard sprite-sheet spec from the player response
+    /// (`storyboards.playerStoryboardSpecRenderer.spec`), used to
+    /// animate a canvas-style motion loop in Now Playing. InnerTube
+    /// direct responses only.
+    #[serde(default)]
+    pub storyboard_spec: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

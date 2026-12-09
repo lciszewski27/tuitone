@@ -46,6 +46,21 @@ pub struct Config {
     pub spectrum: SpectrumConfig,
     #[serde(default)]
     pub mpris: MprisConfig,
+    #[serde(default)]
+    pub canvas: CanvasConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CanvasConfig {
+    /// Optional Spotify `sp_dc` cookie value. Enables the Spotify
+    /// canvaz source (ArchiveTune parity): with it, canvas lookup can
+    /// also resolve Spotify's animated artwork. Empty = disabled.
+    /// Sensitive: it is a Spotify session credential — never share it.
+    #[serde(default)]
+    pub spotify_sp_dc: String,
+    /// Optional Spotify `sp_key` cookie value (companion to sp_dc).
+    #[serde(default)]
+    pub spotify_sp_key: String,
 }
 
 fn d_provider() -> String {
@@ -184,6 +199,10 @@ pub struct UiConfig {
     pub show_lyrics_pane: bool,
     #[serde(default = "d_true")]
     pub show_queue: bool,
+    /// Animate the storyboard frames as a canvas-style loop in the
+    /// Now Playing cover pane (ArchiveTune-style canvas).
+    #[serde(default = "d_true")]
+    pub show_canvas: bool,
 }
 fn d_true() -> bool {
     true
@@ -193,6 +212,7 @@ impl Default for UiConfig {
         Self {
             show_lyrics_pane: true,
             show_queue: true,
+            show_canvas: true,
         }
     }
 }
@@ -309,6 +329,7 @@ impl Default for Config {
             lyrics: LyricsConfig::default(),
             spectrum: SpectrumConfig::default(),
             mpris: MprisConfig::default(),
+            canvas: CanvasConfig::default(),
         }
     }
 }
