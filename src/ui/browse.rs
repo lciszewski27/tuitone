@@ -111,10 +111,13 @@ fn draw_browse_list(f: &mut Frame, app: &crate::app::App, area: Rect) {
 }
 
 /// Render one browse image slot (logo or release cover), or a ♪ tile.
+/// Unlike the big Now Playing cover, browse slots also render under
+/// the halfblocks protocol (like the Search Details preview): the
+/// slot rects are small enough that halfblocks stay readable, and a
+/// ♪ tile where an image could be drawn looks broken.
 fn draw_cover_slot(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Rect) {
-    let real_pixels = crate::cover::full_image_support();
     let has = slot.lock().map(|s| s.proto.is_some()).unwrap_or(false);
-    if has && real_pixels {
+    if has {
         f.render_widget(Block::default().style(Style::default().bg(BG)), rect);
         if let Ok(mut s) = slot.lock() {
             crate::cover::render_cover(f, rect, s.proto.as_mut());

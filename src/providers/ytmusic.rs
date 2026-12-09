@@ -2091,11 +2091,14 @@ fn parse_track(item: &Value) -> Option<Track> {
     if sub.is_empty() {
         return Some(Track {
             id: vid,
+            artists: play_label(item)
+                .and_then(|l| artist_from_label(&l, &title))
+                .into_iter()
+                .collect(),
             title,
-            artists: Vec::new(),
             album: None,
             album_id: None,
-            duration_secs: None,
+            duration_secs: fixed_duration(item),
             explicit: None,
             isrc: None,
             thumbnail_url: thumb(item),
@@ -2114,14 +2117,18 @@ fn parse_track(item: &Value) -> Option<Track> {
             return None;
         }
         if first.is_empty() {
-            // e.g. album rows with an empty second column — accept, artist unknown.
+            // Album rows with an empty second column: artist/duration
+            // live in the play-button label / fixed column instead.
             return Some(Track {
                 id: vid,
+                artists: play_label(item)
+                    .and_then(|l| artist_from_label(&l, &title))
+                    .into_iter()
+                    .collect(),
                 title,
-                artists: Vec::new(),
                 album: None,
                 album_id: None,
-                duration_secs: None,
+                duration_secs: fixed_duration(item),
                 explicit: None,
                 isrc: None,
                 thumbnail_url: thumb(item),

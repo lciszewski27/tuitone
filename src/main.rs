@@ -198,7 +198,16 @@ fn protect_config() {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let filter = tracing_subscriber::EnvFilter::try_new(&cli.log).unwrap_or_else(|_| "warn".into());
+    // At warn/error levels, keep symphonia's decode warnings out of the
+    // TUI (they print to stderr and corrupt the alt-screen mid-frame);
+    // explicit filters (`--log tuitone=debug,…`) pass through untouched.
+    let log_filter = if matches!(cli.log.trim(), "warn" | "error") {
+        format!("{},symphonia=error", cli.log.trim())
+    } else {
+        cli.log.clone()
+    };
+    let filter =
+        tracing_subscriber::EnvFilter::try_new(&log_filter).unwrap_or_else(|_| "warn".into());
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))

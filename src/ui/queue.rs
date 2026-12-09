@@ -124,10 +124,17 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
     };
 
     // Cover slot on the left (own protocol size, like the footer thumb),
-    // text on the right. Falls back to a glyph tile without pixels/art.
+    // text on the right. Falls back to a glyph tile without art. Like
+    // the browse slots, the rail cover also renders under halfblocks:
+    // at this size the glyph art stays readable and a tile would not.
     let real_pixels = crate::cover::full_image_support();
+    let has_cover = app
+        .cover
+        .lock()
+        .map(|s| s.proto_queue.is_some())
+        .unwrap_or(false);
     let (fw, fh) = crate::cover::cell_size().unwrap_or((8, 16));
-    let cover_w: u16 = if real_pixels {
+    let cover_w: u16 = if has_cover || real_pixels {
         ((inner.height as u32 * fh as u32).div_ceil((fw as u32).max(1)) as u16)
             .max(4)
             .min((inner.width / 3).max(4))
@@ -140,12 +147,7 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(cover_w), Constraint::Min(10)])
             .split(inner);
-        let has_cover = app
-            .cover
-            .lock()
-            .map(|s| s.proto_queue.is_some())
-            .unwrap_or(false);
-        if has_cover && real_pixels {
+        if has_cover {
             f.render_widget(Block::default().style(Style::default().bg(BG)), cols[0]);
             if let Ok(mut slot) = app.cover.lock() {
                 crate::cover::render_cover(f, cols[0], slot.proto_queue.as_mut());
