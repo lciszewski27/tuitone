@@ -1057,6 +1057,10 @@ fn parse_lyrics(v: &serde_json::Value) -> Option<Lyrics> {
             .get("sourceUrl")
             .and_then(|u| u.as_str())
             .map(|s| s.into()),
+        author_url: o
+            .get("authorUrl")
+            .and_then(|u| u.as_str())
+            .map(|s| s.into()),
     })
 }
 

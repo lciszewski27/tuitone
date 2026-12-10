@@ -195,6 +195,11 @@ pub struct Lyrics {
     pub text: String,
     pub author: Option<String>,
     pub source_url: Option<String>,
+    /// Link to the author/submitter page (e.g. Unison curator profile).
+    /// Unison requires crediting both the song page (`source_url`) and
+    /// the submitter (`author` + this URL) at the end of the lyrics.
+    #[serde(default)]
+    pub author_url: Option<String>,
 }
 
 /// Minimal audio provider interface.

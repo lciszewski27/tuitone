@@ -25,7 +25,7 @@ fn search_prompt(app: &crate::app::App, width: u16) -> Line<'static> {
         app.query.clone()
     };
     let hint_full = if app.input_mode {
-        "   ↑↓ suggestions · Enter search · Esc close"
+        "   ←/→ move · ↑↓ suggestions · Enter · Esc"
     } else {
         "   / search · Enter play · a queue · Tab switch"
     };
@@ -65,16 +65,23 @@ fn search_prompt(app: &crate::app::App, width: u16) -> Line<'static> {
         " / ",
         Style::default().fg(if app.input_mode { ACCENT } else { DIM }),
     )];
-    spans.push(Span::styled(
-        label,
-        Style::default().fg(if app.query.is_empty() && !app.input_mode {
-            DIM
-        } else {
-            TEXT
-        }),
-    ));
+    let label_style = Style::default().fg(if app.query.is_empty() && !app.input_mode {
+        DIM
+    } else {
+        TEXT
+    });
     if app.input_mode {
+        // Draw the cursor block at the actual editing position, not
+        // always at the end: split the (possibly truncated) label at
+        // the cursor char index.
+        let at = app.query_cursor.min(label.chars().count());
+        let before: String = label.chars().take(at).collect();
+        let after: String = label.chars().skip(at).collect();
+        spans.push(Span::styled(before, label_style));
         spans.push(Span::styled("▌", Style::default().fg(WARN)));
+        spans.push(Span::styled(after, label_style));
+    } else {
+        spans.push(Span::styled(label, label_style));
     }
     spans.push(dim_span(hint));
     Line::from(spans)

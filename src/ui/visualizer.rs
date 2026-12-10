@@ -200,7 +200,15 @@ pub(super) fn draw_synced_lyrics(
                 break;
             }
             let is_cur = i == cur;
-            if is_cur && !l.words.is_empty() {
+            if l.credit {
+                // Attribution lines (blank separator + Unison credit):
+                // always dim gray — separated from the sung text by the
+                // blank line and never karaoke-highlighted.
+                rows.push(Line::from(Span::styled(
+                    truncate_text(&format!("  {}", l.text), max_w),
+                    Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                )));
+            } else if is_cur && !l.words.is_empty() {
                 let cw = crate::lyrics::current_word(l, pos_secs);
                 let mut spans = vec![Span::styled(
                     "\u{25B6} ",
@@ -260,15 +268,21 @@ pub(super) fn draw_synced_lyrics(
                 )]));
             }
         }
+        // Unison's required credit is already the last synced line
+        // (App::apply_lyrics); the "via …" footer is for other sources.
         let credit = app
             .lyrics
             .as_ref()
             .map(|l| {
-                format!(
-                    "via {} {}",
-                    l.author.clone().unwrap_or_else(|| "?".into()),
-                    l.source_url.clone().unwrap_or_default()
-                )
+                if crate::lyrics::attribution_line(l).is_some() {
+                    String::new()
+                } else {
+                    format!(
+                        "via {} {}",
+                        l.author.clone().unwrap_or_else(|| "?".into()),
+                        l.source_url.clone().unwrap_or_default()
+                    )
+                }
             })
             .unwrap_or_default();
         if rows.len() + 1 < view_h && !credit.trim().is_empty() {
@@ -277,11 +291,17 @@ pub(super) fn draw_synced_lyrics(
         }
         f.render_widget(Paragraph::new(rows), inner);
     } else if let Some(l) = app.lyrics.as_ref() {
-        let credit = format!(
-            "via {} {}",
-            l.author.clone().unwrap_or_else(|| "?".into()),
-            l.source_url.clone().unwrap_or_default()
-        );
+        // display_text already ends with the Unison credit when present;
+        // the "via …" footer covers the other sources.
+        let credit = if crate::lyrics::attribution_line(l).is_some() {
+            String::new()
+        } else {
+            format!(
+                "via {} {}",
+                l.author.clone().unwrap_or_else(|| "?".into()),
+                l.source_url.clone().unwrap_or_default()
+            )
+        };
         let mut rows: Vec<Line> = crate::lyrics::display_text(l, &app.lyrics_lines)
             .lines()
             .map(|s| Line::from(Span::styled(s.to_string(), Style::default().fg(TEXT))))
@@ -289,15 +309,43 @@ pub(super) fn draw_synced_lyrics(
         if rows.is_empty() {
             rows.push(Line::from(dim_span("Lyrics are empty.")));
         }
-        rows.push(Line::from(""));
-        rows.push(Line::from(dim_span(credit)));
+        if !credit.trim().is_empty() {
+            rows.push(Line::from(""));
+            rows.push(Line::from(dim_span(credit)));
+        }
         f.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), inner);
+    } else if app.lyrics_pending {
+        // Fetch in flight: animate instead of claiming "no lyrics" —
+        // the providers are still answering (parallel, shared budget).
+        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let frame = SPINNER[((ms / 90) as usize) % SPINNER.len()];
+        let dots = ".".repeat(((ms / 400) as usize) % 3 + 1);
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{frame} "),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("fetching lyrics{dots}"), Style::default().fg(TEXT)),
+                ]),
+                Line::from(dim_span(
+                    "unison \u{00B7} lrc.red \u{00B7} lrclib \u{00B7} SimpMusic \u{00B7} KuGou",
+                )),
+            ])
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
     } else {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(dim_span("No lyrics for this track.")),
                 Line::from(dim_span(
-                    "Sources: module getLyrics \u{2192} unison \u{2192} lrc.red \u{2192} lrclib",
+                    "Sources: module \u{2192} unison \u{2192} lrc.red \u{2192} lrclib \u{2192} SimpMusic \u{2192} KuGou \u{00B7} L picks source",
                 )),
             ])
             .wrap(Wrap { trim: false }),
@@ -312,6 +360,117 @@ fn lyric_window(len: usize, cur: usize, view_h: usize) -> (usize, usize) {
     let mid = view_h / 2;
     let cur = cur.min(len.saturating_sub(1));
     (cur.saturating_sub(mid), mid.saturating_sub(cur))
+}
+
+/// Lyrics-source chooser popup, drawn over the current screen: one block
+/// per candidate with a 4-line preview, selection moves with ↑↓/j/k,
+/// Enter applies, Esc keeps the current source (see App::on_key).
+pub(super) fn draw_lyrics_overlay(f: &mut Frame, app: &crate::app::App) {
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Clear;
+    let area = f.area();
+    let n = app.lyrics_choices.len();
+    if n == 0 || area.width < 12 || area.height < 6 {
+        return;
+    }
+    // Popup geometry: as wide as reasonable, tall enough for every block
+    // when it fits, windowed around the selection when it doesn't.
+    let width =
+        (((area.width as usize) * 72 / 100).clamp(30, 96) as u16).min(area.width.saturating_sub(2));
+    let block_lines = |i: usize| -> usize {
+        2 + app
+            .lyrics_choice_previews
+            .get(i)
+            .map(|p| p.len())
+            .unwrap_or(0)
+    };
+    let needed: usize = 2 + (0..n).map(block_lines).sum::<usize>() + 1;
+    let height = (needed as u16)
+        .clamp(5, area.height.saturating_sub(2).max(5))
+        .min(area.height);
+    let x = (area.width.saturating_sub(width)) / 2;
+    let y = (area.height.saturating_sub(height)) / 2;
+    let popup = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    // Window of candidates that fits: keep the selection visible.
+    let inner_h = height.saturating_sub(2) as usize;
+    let sel = app.lyrics_choice_sel.min(n - 1);
+    // Find the first candidate so that `sel` fits in the window.
+    let mut acc = 0usize;
+    let mut first = sel;
+    while first > 0 {
+        let prev = block_lines(first - 1);
+        if acc + prev > inner_h {
+            break;
+        }
+        acc += prev;
+        first -= 1;
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    for i in first..n {
+        if lines.len() >= inner_h {
+            break;
+        }
+        let cand = &app.lyrics_choices[i];
+        let selected = i == sel;
+        let marker = if selected { "▸" } else { " " };
+        let fmt = match cand.format.as_str() {
+            "ttml" => "TTML",
+            "lrc" | "syllable" => "synced",
+            _ => "plain",
+        };
+        let header = format!(
+            "{marker} {}. {} · {fmt}",
+            i + 1,
+            crate::lyrics::source_label(cand)
+        );
+        let style = if selected {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_text(&header, width.saturating_sub(4) as usize),
+            style,
+        )));
+        if let Some(preview) = app.lyrics_choice_previews.get(i) {
+            for text in preview.iter().take(4) {
+                if lines.len() >= inner_h {
+                    break;
+                }
+                let pstyle = if selected {
+                    Style::default().fg(TEXT)
+                } else {
+                    Style::default().fg(DIM)
+                };
+                lines.push(Line::from(Span::styled(
+                    truncate_text(&format!("    {text}"), width.saturating_sub(4) as usize),
+                    pstyle,
+                )));
+            }
+        }
+        if lines.len() < inner_h {
+            lines.push(Line::from(""));
+        }
+    }
+
+    f.render_widget(Clear, popup);
+    f.render_widget(
+        Paragraph::new(lines).block(card_state(
+            fit_title(
+                "Lyrics source",
+                Some("↑↓ choose · Enter select · Esc keep"),
+                width,
+            ),
+            true,
+        )),
+        popup,
+    );
 }
 
 pub(super) fn draw_lyrics_off(f: &mut Frame, area: ratatui::layout::Rect) {

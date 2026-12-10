@@ -24,7 +24,7 @@ tuitone plays YouTube Music out of the box — no account needed, no window ever
 *   🎧 **YouTube Music, no login required:** ArchiveTune/meiro-style InnerTube resolution — anonymous direct-URL clients first (`VISIONOS` → `ANDROID_VR` → `ANDROID_MUSIC`, ArchiveTune's fallback order, with visitorData priming and per-URL probe validation), then `WEB_REMIX` with **in-process deciphering** (player-JS signature/`n` functions evaluated in QuickJS, NewPipe-style). `yt-dlp` is only the last resort, and the footer always tells you which path produced the audio.
 *   🧩 **`.arch` modules (QuickJS):** ArchiveTune-style providers — native `searchTracks`/`getTrackStreamUrl` modules and extension packages (`registerExtension`, `download`, HLS/DASH segment capture) with a sandboxed host API (`fetch`, storage, crypto, …) and a 15 s per-call limit. See [MODULES.md](MODULES.md).
 *   🖼️ **Real cover art in the terminal:** Kitty/Sixel/iTerm2 pixels where supported, halfblocks fallback elsewhere; thumbnails upgraded to ~500px and cached. Text-only terminals give the cover pane to the spectrum instead.
-*   🎤 **Karaoke lyrics:** module lyrics first, then unison (Better Lyrics) → lrc.red → lrclib — word-timed TTML with backing vocals, line-timed LRC, plain fallback. The current word lights up; past lines dim.
+*   🎤 **Karaoke lyrics:** module lyrics first, then unison (Better Lyrics) → lrc.red → lrclib → SimpMusic → KuGou, all queried in parallel in your configured order (the first hit shows by default; press `L` when it looks wrong and a popup shows every source with a 4-line preview to pick from). Word-timed TTML with backing vocals, line-timed LRC, plain fallback. The current word lights up; past lines dim. Unison lyrics end with the required credit line (“Lyrics from Unison · submitted by …”) including the submitter’s curator link.
 *   📊 **Live FFT spectrum:** a background thread re-decodes the playing stream (Symphonia + pure-Rust Opus, ffmpeg for manifests) into 24 log-spaced bands. FLAC works on every path, and the label always says what is actually drawn — `live FFT`, `decoding…`, `paused` — never fake bars over silence.
 *   🗂️ **Artist pages & browsing:** logo, Top 5, Albums/EPs/Singles parsed from the artist page; selecting a release previews its artwork and tracklist instantly (cached). `A`/`B` jump to the current track's artist/album from anywhere.
 *   🎛️ **Desktop media controls (MPRIS, Linux):** `org.mpris.MediaPlayer2.tuitone` on the session bus — GNOME/KDE widgets, media keys and `playerctl` can play/pause/skip/seek/set volume/quit, with full metadata and spec-shaped `PropertiesChanged` signals. Diagnose with `tuitone mpris`.
@@ -191,7 +191,7 @@ src/
   mpris.rs       MPRIS desktop integration over the D-Bus session bus (Linux; no-op elsewhere)
   bundled.rs     Windows-only: extract the embedded mpv.exe on first launch
   spectrum.rs    Background decode (Symphonia + Opus, local file:// included) + FFT into 24 bands
-  lyrics.rs      Lyrics provider chain (module → unison → lrc.red → lrclib)
+  lyrics.rs      Lyrics providers (module → unison → lrc.red → lrclib → SimpMusic → KuGou) + source chooser
   discord.rs     Discord Rich Presence
   ui/            Repaint layer, one module per concern:
     mod.rs         `draw` + the screen dispatch, responsive root layout
@@ -228,7 +228,7 @@ UI conventions: every screen is a set of rounded cards; a card title never trunc
 
 ## 📊 Status & known gaps
 
-- **Implemented**: YTM search + pagination, browse (album/playlist/artist incl. releases), stream resolution (direct clients → in-process decipher → yt-dlp), suggestions, account/history sync with session-expiry detection, lyrics (module → unison → lrc.red → lrclib), cover art, module `fetch` host API, spectrum downloader, MPRIS, Discord RPC.
+- **Implemented**: YTM search + pagination, browse (album/playlist/artist incl. releases), stream resolution (direct clients → in-process decipher → yt-dlp), suggestions, account/history sync with session-expiry detection, lyrics (module → unison → lrc.red → lrclib → SimpMusic → KuGou, with a source-picker popup), cover art, module `fetch` host API, spectrum downloader, MPRIS, Discord RPC.
 - **Local files**: the `LocalProvider` is still a stub — tuitone currently plays YouTube Music and `.arch` providers only.
 - **Windows**: supported natively (named-pipe mpv IPC and Discord RPC). The Windows release is a single `.exe` with mpv embedded; `yt-dlp` remains optional.
 - YouTube Music uses private InnerTube endpoints; Google can change or break them at any time (the decipher and client profiles ride out most player changes; yt-dlp remains as a safety net). Login is optional and only needed for suggestions/history.

@@ -52,10 +52,12 @@ show_canvas = true
 timeout_secs = 20
 proxy = ""
 
-# Lyrics providers (first hit wins) + shared timeout in seconds.
-# Known: "unison" (Better Lyrics, word-timed TTML), "lrcred" (lrc.red, word-timed TTML), "lrclib" (line-timed LRC).
+# Lyrics providers: all are queried in parallel; the first result is shown
+# by default and `L` (in the TUI) opens a chooser between sources.
+# Known: "unison" (Better Lyrics, word-timed TTML), "lrcred" (lrc.red, word-timed TTML),
+# "lrclib" (line-timed LRC), "simpmusic" (by videoId, LRC/plain), "kugou" (line-timed LRC).
 [lyrics]
-providers = ["unison", "lrcred", "lrclib"]
+providers = ["unison", "lrcred", "lrclib", "simpmusic", "kugou"]
 timeout_secs = 12
 # 1. Go to https://discord.com/developers → Applications → New Application.
 # 2. Copy the Application ID below and set enabled = true.

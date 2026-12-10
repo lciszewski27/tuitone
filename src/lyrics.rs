@@ -32,6 +32,10 @@ pub struct LrcLine {
     pub words: Vec<SynWord>,
     /// Backing vocals (`x-bg` in TTML), shown dimmed under the main line.
     pub backing: Option<String>,
+    /// Attribution/credit line appended after the sung lyrics (e.g.
+    /// Unison's required end credit): rendered dim/gray, never karaoke-
+    /// highlighted like a sung line.
+    pub credit: bool,
 }
 
 impl LrcLine {}
@@ -117,6 +121,7 @@ pub fn parse_lrc(text: &str) -> Vec<LrcLine> {
                 text: text.clone(),
                 words: words.clone(),
                 backing: None,
+                credit: false,
             });
         }
     }
@@ -740,6 +745,7 @@ pub fn parse_ttml(xml: &str) -> Vec<LrcLine> {
             text,
             words,
             backing,
+            credit: false,
         });
     }
     out.sort_by(|a, b| {
@@ -792,7 +798,25 @@ pub fn display_text(lyrics: &crate::core::Lyrics, lines: &[LrcLine]) -> String {
         cleaned.push_str(line);
         cleaned.push('\n');
     }
-    cleaned.trim().to_string()
+    let body = cleaned.trim().to_string();
+    // Unison's required credit goes at the END of the lyrics. When the
+    // synced-lines path already appended it as the last line (see
+    // App::apply_lyrics), don't duplicate it here.
+    match attribution_line(lyrics) {
+        // Synced path already appended the credit lines (blank separator
+        // included); detect by its first line to avoid duplicating.
+        Some(credit)
+            if credit
+                .lines()
+                .next()
+                .is_some_and(|first| body.lines().any(|l| l.trim() == first)) =>
+        {
+            body
+        }
+        Some(credit) if body.is_empty() => credit,
+        Some(credit) => format!("{body}\n\n{credit}"),
+        None => body,
+    }
 }
 
 /// Remove `[mm:ss.xx]` timestamps and leftover `<...>` markup from raw LRC.
@@ -867,10 +891,84 @@ pub enum Provider {
     Unison,
     LrcRed,
     Lrclib,
+    SimpMusic,
+    KuGou,
+}
+
+impl Provider {
+    /// Human-readable source name for menus/labels.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Provider::Unison => "Unison",
+            Provider::LrcRed => "lrc.red",
+            Provider::Lrclib => "lrclib",
+            Provider::SimpMusic => "SimpMusic",
+            Provider::KuGou => "KuGou",
+        }
+    }
+}
+
+/// First lines of a candidate's lyrics, for the source-chooser popup:
+/// parsed display text, blanks dropped, at most 4 lines.
+pub fn preview_lines(l: &Lyrics) -> Vec<String> {
+    let lines = if l.format == "ttml" {
+        let parsed = parse_ttml(&l.text);
+        if parsed.is_empty() {
+            parse_lrc(&l.text)
+        } else {
+            parsed
+        }
+    } else if l.format == "lrc" || l.format == "syllable" {
+        parse_lrc(&l.text)
+    } else {
+        Vec::new()
+    };
+    display_text(l, &lines)
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect()
+}
+
+/// Short source label for the chooser popup, derived from the source
+/// URL (the `author` field alone is the submitter for Unison entries).
+pub fn source_label(l: &Lyrics) -> String {
+    let url = l.source_url.as_deref().unwrap_or("");
+    let name = if url.contains("unison.betterlyrics.org") || url.contains("api.betterlyrics.org") {
+        Provider::Unison.display_name()
+    } else if url.contains("lrc.red") {
+        Provider::LrcRed.display_name()
+    } else if url.contains("lrclib") {
+        Provider::Lrclib.display_name()
+    } else if url.contains("simpmusic") {
+        Provider::SimpMusic.display_name()
+    } else if url.contains("kugou") {
+        Provider::KuGou.display_name()
+    } else {
+        return l
+            .author
+            .clone()
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| "provider".into());
+    };
+    match &l.author {
+        // Unison candidates carry the submitter in `author`.
+        Some(a) if name == Provider::Unison.display_name() && !a.trim().is_empty() => {
+            format!("{name} · submitted by {a}")
+        }
+        _ => name.to_string(),
+    }
 }
 
 pub fn default_order() -> Vec<Provider> {
-    vec![Provider::Unison, Provider::LrcRed, Provider::Lrclib]
+    vec![
+        Provider::Unison,
+        Provider::LrcRed,
+        Provider::Lrclib,
+        Provider::SimpMusic,
+        Provider::KuGou,
+    ]
 }
 
 /// Normalize user-written provider names: case/`.`/`-`/`_` insensitive,
@@ -887,6 +985,8 @@ pub fn normalize_order(order: &[String]) -> Vec<Provider> {
             "unison" | "betterlyrics" => Provider::Unison,
             "lrcred" => Provider::LrcRed,
             "lrclib" => Provider::Lrclib,
+            "simpmusic" => Provider::SimpMusic,
+            "kugou" => Provider::KuGou,
             _ => {
                 tracing::debug!("unknown lyrics provider '{raw}', skipping");
                 continue;
@@ -900,6 +1000,16 @@ pub fn normalize_order(order: &[String]) -> Vec<Provider> {
         out = default_order();
     }
     out
+}
+
+async fn fetch_one(p: Provider, track: &Track) -> Option<Lyrics> {
+    match p {
+        Provider::Unison => better_lyrics(track).await,
+        Provider::LrcRed => lrc_red(track).await,
+        Provider::Lrclib => lrclib(track).await,
+        Provider::SimpMusic => simpmusic(track).await,
+        Provider::KuGou => kugou(track).await,
+    }
 }
 
 /// Best timed lyrics for a track, in caller-specified priority order with a
@@ -917,14 +1027,7 @@ pub async fn fetch_lyrics_ordered(
         if left.is_zero() {
             break;
         }
-        let fut = async {
-            match p {
-                Provider::Unison => better_lyrics(track).await,
-                Provider::LrcRed => lrc_red(track).await,
-                Provider::Lrclib => lrclib(track).await,
-            }
-        };
-        match tokio::time::timeout(left, fut).await {
+        match tokio::time::timeout(left, fetch_one(*p, track)).await {
             Ok(Some(l)) => return Some(l),
             _ => continue,
         }
@@ -932,26 +1035,150 @@ pub async fn fetch_lyrics_ordered(
     None
 }
 
-/// Better Lyrics ("unison"): word-timed TTML via the public API.
-/// Tries `unison.betterlyrics.org` first, then `api.betterlyrics.org`;
-/// both are keyless for cached tracks (401/429/404 fall through).
+/// Drop candidates whose text is identical to an earlier one (providers
+/// often mirror the same lyrics); priority order is preserved.
+pub fn dedupe_candidates(candidates: Vec<Lyrics>) -> Vec<Lyrics> {
+    let mut out: Vec<Lyrics> = Vec::new();
+    for c in candidates {
+        if !out.iter().any(|o| o.text == c.text) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Fetch from ALL providers in parallel (bounded by the shared budget)
+/// and return every distinct result in priority order. Used by the
+/// lyrics-source chooser; the first entry is the default.
+pub async fn fetch_all_lyrics(track: &Track, order: &[Provider], budget_secs: u64) -> Vec<Lyrics> {
+    let budget = std::time::Duration::from_secs(budget_secs.clamp(3, 120));
+    let futs = order.iter().map(|p| fetch_one(*p, track));
+    let results = tokio::time::timeout(budget, futures::future::join_all(futs)).await;
+    let all: Vec<Option<Lyrics>> = results.unwrap_or_default();
+    dedupe_candidates(all.into_iter().flatten().collect())
+}
+
+/// 11-char YouTube video id (the only track ids the by-id Unison and
+/// SimpMusic lookups can use).
+fn video_id_like(id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.len() == 11
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Build a `Lyrics` from one Unison API `data` entry. Carries the
+/// submitter (author + curator URL) and the song page so the required
+/// end-of-lyrics credit can be rendered (`attribution_line`).
+fn unison_from_data(d: &serde_json::Value) -> Option<Lyrics> {
+    let text = d.get("lyrics").and_then(|s| s.as_str())?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let format = match d.get("format").and_then(|s| s.as_str()).unwrap_or("ttml") {
+        "lrc" => {
+            if parse_lrc(text).is_empty() {
+                return None;
+            }
+            "lrc"
+        }
+        "plain" => "plain",
+        _ => {
+            if parse_ttml(text).is_empty() {
+                return None;
+            }
+            "ttml"
+        }
+    };
+    let submitter = d.get("submitter");
+    let author = submitter
+        .and_then(|s| s.get("displayName"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+    let author_url = submitter
+        .and_then(|s| s.get("keyId"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|k| format!("https://unison.betterlyrics.org/curator/{k}"));
+    let source_url = d
+        .get("videoId")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|v| format!("https://unison.betterlyrics.org/song/{v}"))
+        .unwrap_or_else(|| "https://unison.betterlyrics.org".into());
+    Some(Lyrics {
+        format: format.into(),
+        text: text.to_string(),
+        author,
+        source_url: Some(source_url),
+        author_url,
+    })
+}
+
+async fn unison_get(params: &[(&str, String)]) -> Option<Lyrics> {
+    let r = client()
+        .get("https://unison.betterlyrics.org/lyrics")
+        .query(params)
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = r.json().await.ok()?;
+    if v.get("success").and_then(|b| b.as_bool()) != Some(true) {
+        return None;
+    }
+    unison_from_data(v.get("data")?)
+}
+
+/// Unison (Better Lyrics): richest word-timed TTML. Primary API is
+/// `unison.betterlyrics.org/lyrics` (by videoId, then song+artist);
+/// the legacy BetterLyrics compat endpoints are fallbacks (no submitter
+/// metadata there — the credit then links Unison only). Keyless.
 pub async fn better_lyrics(track: &Track) -> Option<Lyrics> {
     if track.title.is_empty() {
         return None;
     }
+    if let Some(vid) = video_id_like(&track.id) {
+        if let Some(l) = unison_get(&[("v", vid)]).await {
+            return Some(l);
+        }
+    }
+    if !track.artists.is_empty() {
+        let mut q = vec![
+            ("song", track.title.clone()),
+            ("artist", track.artist_line()),
+        ];
+        if let Some(a) = track.album.clone().filter(|a| !a.is_empty()) {
+            q.push(("album", a));
+        }
+        if let Some(d) = track.duration_secs {
+            q.push(("duration", d.to_string()));
+        }
+        if let Some(l) = unison_get(&q).await {
+            return Some(l);
+        }
+    }
+    // Legacy compat hosts: {lyrics} on the Unison host, {ttml} on the
+    // main Better Lyrics API. Neither carries submitter info.
     let mut q = vec![("s", track.title.clone())];
     if !track.artists.is_empty() {
         q.push(("a", track.artist_line()));
     }
-    if let Some(a) = track.album.clone() {
-        if !a.is_empty() {
-            q.push(("al", a));
-        }
+    if let Some(a) = track.album.clone().filter(|a| !a.is_empty()) {
+        q.push(("al", a));
     }
     if let Some(d) = track.duration_secs {
         q.push(("d", d.to_string()));
     }
-    // Unison host: provider-shaped response {lyrics: "<ttml…>", provider}.
     if let Ok(r) = client()
         .get("https://unison.betterlyrics.org/getLyrics")
         .query(&q)
@@ -965,15 +1192,15 @@ pub async fn better_lyrics(track: &Track) -> Option<Lyrics> {
                         return Some(Lyrics {
                             format: "ttml".into(),
                             text: ttml.to_string(),
-                            author: Some("unison".into()),
+                            author: None,
                             source_url: Some("https://unison.betterlyrics.org".into()),
+                            author_url: None,
                         });
                     }
                 }
             }
         }
     }
-    // Main API host: {ttml: "<ttml…>", score?}.
     let r = client()
         .get("https://api.betterlyrics.org/getLyrics")
         .query(&q)
@@ -991,9 +1218,31 @@ pub async fn better_lyrics(track: &Track) -> Option<Lyrics> {
     Some(Lyrics {
         format: "ttml".into(),
         text: ttml.to_string(),
-        author: Some("unison".into()),
+        author: None,
         source_url: Some("https://unison.betterlyrics.org".into()),
+        author_url: None,
     })
+}
+
+/// Required Unison credit line (docs.betterlyrics.org/unison): apps
+/// showing Unison lyrics must credit Unison (song page link) and the
+/// submitter (curator link) at the end of the lyrics, e.g.
+/// "Lyrics from Unison · submitted by boidu". `None` for other sources.
+pub fn attribution_line(l: &Lyrics) -> Option<String> {
+    let source = l.source_url.as_deref()?;
+    if !source.starts_with("https://unison.betterlyrics.org") {
+        return None;
+    }
+    // Two lines: the combined credit does not fit terminal widths, and
+    // the submitter line deserves its own row.
+    let mut credit = format!("Lyrics from Unison — {source}");
+    if let Some(author) = l.author.as_deref().filter(|a| !a.trim().is_empty()) {
+        credit.push_str(&format!("\nsubmitted by {author}"));
+        if let Some(url) = l.author_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            credit.push_str(&format!(" ({url})"));
+        }
+    }
+    Some(credit)
 }
 
 pub async fn lrclib(track: &Track) -> Option<Lyrics> {
@@ -1027,6 +1276,7 @@ pub async fn lrclib(track: &Track) -> Option<Lyrics> {
             text: "[instrumental]".into(),
             author: Some("lrclib".into()),
             source_url: Some("https://lrclib.net".into()),
+            author_url: None,
         });
     }
     if let Some(synced) = v.get("syncedLyrics").and_then(|s| s.as_str()) {
@@ -1036,6 +1286,7 @@ pub async fn lrclib(track: &Track) -> Option<Lyrics> {
                 text: synced.to_string(),
                 author: Some("lrclib".into()),
                 source_url: Some("https://lrclib.net".into()),
+                author_url: None,
             });
         }
     }
@@ -1046,6 +1297,7 @@ pub async fn lrclib(track: &Track) -> Option<Lyrics> {
                 text: plain.to_string(),
                 author: Some("lrclib".into()),
                 source_url: Some("https://lrclib.net".into()),
+                author_url: None,
             });
         }
     }
@@ -1116,6 +1368,7 @@ pub async fn lrc_red(track: &Track) -> Option<Lyrics> {
                         text,
                         author: Some("lrc.red".into()),
                         source_url: Some(format!("https://lrc.red/s/{isrc}")),
+                        author_url: None,
                     });
                 }
             }
@@ -1135,7 +1388,224 @@ pub async fn lrc_red(track: &Track) -> Option<Lyrics> {
         text,
         author: Some("lrc.red".into()),
         source_url: Some(format!("https://lrc.red/s/{isrc}")),
+        author_url: None,
     })
+}
+
+/// SimpMusic (ArchiveTune): keyless lyrics by YouTube videoId.
+/// `GET api-lyrics.simpmusic.org/v1/<videoId>` → `{data: [{syncedLyrics,
+/// plainLyric, durationSeconds, …}]}`; the entry closest in duration to
+/// the track wins, synced (LRC) preferred over plain.
+pub async fn simpmusic(track: &Track) -> Option<Lyrics> {
+    let vid = video_id_like(&track.id)?;
+    let r = client()
+        .get(format!("https://api-lyrics.simpmusic.org/v1/{vid}"))
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = r.json().await.ok()?;
+    let data = v.get("data").and_then(|d| d.as_array())?;
+    if data.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<&serde_json::Value> = data.iter().collect();
+    if let Some(want) = track.duration_secs {
+        entries.sort_by_key(|e| {
+            let d = e
+                .get("durationSeconds")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            d.abs_diff(want as u64)
+        });
+    }
+    for e in entries {
+        if let Some(synced) = e.get("syncedLyrics").and_then(|s| s.as_str()) {
+            if !synced.trim().is_empty() && !parse_lrc(synced).is_empty() {
+                return Some(Lyrics {
+                    format: "lrc".into(),
+                    text: synced.to_string(),
+                    author: Some("SimpMusic".into()),
+                    source_url: Some("https://api-lyrics.simpmusic.org".into()),
+                    author_url: None,
+                });
+            }
+        }
+    }
+    for e in data.iter() {
+        if let Some(plain) = e.get("plainLyric").and_then(|s| s.as_str()) {
+            if !plain.trim().is_empty() {
+                return Some(Lyrics {
+                    format: "plain".into(),
+                    text: plain.to_string(),
+                    author: Some("SimpMusic".into()),
+                    source_url: Some("https://api-lyrics.simpmusic.org".into()),
+                    author_url: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// KuGou (ArchiveTune/ViMusic lineage): keyless, three hops — song search
+/// (mobileservice), lyrics search by hash/keyword (lyrics.kugou.com),
+/// then a base64 LRC download. We mirror the Kotlin flow, including the
+/// 8 s duration tolerance and credit-line stripping.
+pub async fn kugou(track: &Track) -> Option<Lyrics> {
+    if track.title.is_empty() || track.artists.is_empty() {
+        return None;
+    }
+    let artist = track.artists.first().cloned().unwrap_or_default();
+    let keyword = format!("{} - {}", track.title, artist);
+    let want = track.duration_secs;
+
+    // 1) Candidate lyrics id/accesskey: by song hash when a duration-
+    //    matching song exists, else by keyword search.
+    let mut candidate: Option<(serde_json::Value, String)> = None;
+    if let Ok(r) = client()
+        .get("https://mobileservice.kugou.com/api/v3/search/song")
+        .query(&[
+            ("version", "9108"),
+            ("plat", "0"),
+            ("pagesize", "8"),
+            ("showtype", "0"),
+            ("keyword", &keyword),
+        ])
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(v) = r.json::<serde_json::Value>().await {
+                if let Some(infos) = v.pointer("/data/info").and_then(|i| i.as_array()) {
+                    for info in infos {
+                        let dur_ok = match want {
+                            None => true,
+                            Some(w) => info
+                                .get("duration")
+                                .and_then(|d| d.as_u64())
+                                .map(|d| d.abs_diff(w as u64) <= 8)
+                                .unwrap_or(false),
+                        };
+                        if !dur_ok {
+                            continue;
+                        }
+                        if let Some(hash) = info.get("hash").and_then(|h| h.as_str()) {
+                            if let Some(c) = kugou_candidate_by_hash(hash).await {
+                                candidate = Some(c);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (id, accesskey) = match candidate {
+        Some((idv, key)) => (idv, key),
+        None => kugou_candidate_by_keyword(&keyword, want).await?,
+    };
+    // 2) Download (base64 LRC) and normalize credit lines away.
+    let r = client()
+        .get("https://lyrics.kugou.com/download")
+        .query(&[
+            ("fmt", "lrc"),
+            ("charset", "utf8"),
+            ("client", "pc"),
+            ("ver", "1"),
+            ("id", &id.to_string()),
+            ("accesskey", &accesskey),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = r.json().await.ok()?;
+    let content = v.get("content").and_then(|s| s.as_str())?;
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .ok()?;
+    let text = kugou_normalize(&String::from_utf8_lossy(&decoded));
+    if parse_lrc(&text).is_empty() {
+        return None;
+    }
+    Some(Lyrics {
+        format: "lrc".into(),
+        text,
+        author: Some("KuGou".into()),
+        source_url: Some("https://lyrics.kugou.com".into()),
+        author_url: None,
+    })
+}
+
+async fn kugou_search(req: reqwest::RequestBuilder) -> Option<(serde_json::Value, String)> {
+    let r = req.send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = r.json().await.ok()?;
+    let first = v.get("candidates").and_then(|c| c.as_array())?.first()?;
+    Some((
+        first.get("id")?.clone(),
+        first.get("accesskey")?.as_str()?.to_string(),
+    ))
+}
+
+async fn kugou_candidate_by_hash(hash: &str) -> Option<(serde_json::Value, String)> {
+    kugou_search(client().get("https://lyrics.kugou.com/search").query(&[
+        ("ver", "1"),
+        ("man", "yes"),
+        ("client", "pc"),
+        ("hash", hash),
+    ]))
+    .await
+}
+
+async fn kugou_candidate_by_keyword(
+    keyword: &str,
+    duration: Option<u32>,
+) -> Option<(serde_json::Value, String)> {
+    let mut req = client().get("https://lyrics.kugou.com/search").query(&[
+        ("ver", "1"),
+        ("man", "yes"),
+        ("client", "pc"),
+        ("keyword", keyword),
+    ]);
+    if let Some(d) = duration {
+        req = req.query(&[("duration", (d as u64 * 1000).to_string())]);
+    }
+    kugou_search(req).await
+}
+
+/// Keep only timestamped lines; drop leading/trailing credit lines
+/// (`[00:00.00]作词：…` style) like the Kotlin `normalize()`.
+fn kugou_normalize(raw: &str) -> String {
+    let is_timed = |l: &str| {
+        l.starts_with('[') && l.contains(':') && l.split(']').next().is_some_and(|h| h.len() > 1)
+    };
+    let is_credit = |l: &str| match l.split_once(']') {
+        Some((_, rest)) => rest.contains(':') || rest.contains('：'),
+        None => false,
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| is_timed(l)).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut lo = 0;
+    let tail_limit = lines.len().saturating_sub(31);
+    while lo < lines.len() && lo <= tail_limit && is_credit(lines[lo]) {
+        lo += 1;
+    }
+    let mut hi = lines.len();
+    while hi > lo && hi > lines.len().saturating_sub(31) && is_credit(lines[hi - 1]) {
+        hi -= 1;
+    }
+    lines[lo..hi].join("\n")
 }
 
 #[cfg(test)]
@@ -1208,10 +1678,20 @@ mod tests {
     #[test]
     fn provider_order_normalization() {
         use super::{normalize_order, Provider};
-        // Default priority: unison > lrcred > lrclib.
+        // Default priority: unison > lrcred > lrclib > simpmusic > kugou.
         assert_eq!(
             normalize_order(&[]),
-            vec![Provider::Unison, Provider::LrcRed, Provider::Lrclib]
+            vec![
+                Provider::Unison,
+                Provider::LrcRed,
+                Provider::Lrclib,
+                Provider::SimpMusic,
+                Provider::KuGou
+            ]
+        );
+        assert_eq!(
+            normalize_order(&["SimpMusic".to_string(), "KUGOU".to_string()]),
+            vec![Provider::SimpMusic, Provider::KuGou]
         );
         // Case/punctuation insensitive + aliases, deduped, order kept.
         assert_eq!(
@@ -1227,12 +1707,126 @@ mod tests {
         // Unknown names are skipped; all-unknown falls back to default.
         assert_eq!(
             normalize_order(&["nope".to_string()]),
-            vec![Provider::Unison, Provider::LrcRed, Provider::Lrclib]
+            vec![
+                Provider::Unison,
+                Provider::LrcRed,
+                Provider::Lrclib,
+                Provider::SimpMusic,
+                Provider::KuGou
+            ]
         );
         assert_eq!(
             normalize_order(&["lrclib".to_string(), "bogus".to_string()]),
             vec![Provider::Lrclib]
         );
+    }
+
+    #[test]
+    fn unison_credit_line_links_song_and_submitter() {
+        // Full Unison API shape: submitter credit is mandatory and must
+        // link both the song page and the curator profile.
+        let l = Lyrics {
+            format: "ttml".into(),
+            text: "<tt/>".into(),
+            author: Some("boidu".into()),
+            source_url: Some("https://unison.betterlyrics.org/song/Ugr4KKK_SqY".into()),
+            author_url: Some("https://unison.betterlyrics.org/curator/abc123".into()),
+        };
+        assert_eq!(
+            attribution_line(&l).as_deref(),
+            Some(
+                "Lyrics from Unison — https://unison.betterlyrics.org/song/Ugr4KKK_SqY\n\
+                 submitted by boidu (https://unison.betterlyrics.org/curator/abc123)"
+            )
+        );
+        // Legacy response (no submitter): credit links Unison only.
+        let legacy = Lyrics {
+            author: None,
+            author_url: None,
+            ..l.clone()
+        };
+        assert_eq!(
+            attribution_line(&legacy).as_deref(),
+            Some("Lyrics from Unison — https://unison.betterlyrics.org/song/Ugr4KKK_SqY")
+        );
+        // Other sources get no Unison credit.
+        let other = Lyrics {
+            source_url: Some("https://lrclib.net".into()),
+            author_url: None,
+            ..l
+        };
+        assert_eq!(attribution_line(&other), None);
+    }
+
+    #[test]
+    fn unison_from_data_extracts_submitter_and_format() {
+        let ttml = r#"<tt><body><div><p begin="0.000" end="1.000"><span begin="0.000" end="1.000">hi</span></p></div></body></tt>"#;
+        let v = serde_json::json!({
+            "id": 13529,
+            "videoId": "Ugr4KKK_SqY",
+            "lyrics": ttml,
+            "format": "ttml",
+            "submitter": {"displayName": "boidu", "keyId": "abc123"}
+        });
+        let l = unison_from_data(&v).expect("valid TTML entry");
+        assert_eq!(l.format, "ttml");
+        assert_eq!(l.author.as_deref(), Some("boidu"));
+        assert_eq!(
+            l.author_url.as_deref(),
+            Some("https://unison.betterlyrics.org/curator/abc123")
+        );
+        assert_eq!(
+            l.source_url.as_deref(),
+            Some("https://unison.betterlyrics.org/song/Ugr4KKK_SqY")
+        );
+        // Garbage entries are rejected, LRC entries pass through as lrc.
+        assert!(unison_from_data(&serde_json::json!({"lyrics": "  ", "format": "ttml"})).is_none());
+        let lrc = unison_from_data(&serde_json::json!({
+            "lyrics": "[00:01.00]hello", "format": "lrc"
+        }))
+        .expect("valid LRC entry");
+        assert_eq!(lrc.format, "lrc");
+    }
+
+    #[test]
+    fn dedupe_and_preview_and_kugou_normalize() {
+        let mk = |text: &str, author: &str| Lyrics {
+            format: "plain".into(),
+            text: text.into(),
+            author: Some(author.into()),
+            source_url: None,
+            author_url: None,
+        };
+        let out = dedupe_candidates(vec![mk("a", "x"), mk("a", "y"), mk("b", "z")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].author.as_deref(), Some("x"));
+
+        let many = mk("l1\n\nl2\nl3\nl4\nl5\nl6", "x");
+        let preview = preview_lines(&many);
+        assert_eq!(preview, vec!["l1", "l2", "l3", "l4"]);
+
+        let raw = "[00:00.00]作词：Someone\n[00:01.00]first line\n[00:02.00]second line\nnot a timed line\n[00:03.00]编曲：Arranger";
+        let cleaned = kugou_normalize(raw);
+        assert!(!cleaned.contains("作词") && !cleaned.contains("编曲"));
+        assert!(cleaned.contains("first line") && cleaned.contains("second line"));
+        assert!(!cleaned.contains("not a timed"));
+    }
+
+    #[test]
+    fn source_labels() {
+        let unison = Lyrics {
+            format: "ttml".into(),
+            text: "x".into(),
+            author: Some("boidu".into()),
+            source_url: Some("https://unison.betterlyrics.org/song/v".into()),
+            author_url: None,
+        };
+        assert_eq!(source_label(&unison), "Unison · submitted by boidu");
+        let simp = Lyrics {
+            source_url: Some("https://api-lyrics.simpmusic.org".into()),
+            ..unison.clone()
+        };
+        assert_eq!(source_label(&simp), "SimpMusic");
     }
 }
 

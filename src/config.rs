@@ -289,7 +289,13 @@ pub struct LyricsConfig {
     pub timeout_secs: u64,
 }
 fn d_lyrics_providers() -> Vec<String> {
-    vec!["unison".into(), "lrcred".into(), "lrclib".into()]
+    vec![
+        "unison".into(),
+        "lrcred".into(),
+        "lrclib".into(),
+        "simpmusic".into(),
+        "kugou".into(),
+    ]
 }
 fn d_lyrics_timeout() -> u64 {
     12

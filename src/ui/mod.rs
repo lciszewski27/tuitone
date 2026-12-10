@@ -61,6 +61,11 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
     }
 
     draw_player(f, app, root[2]);
+
+    // Modal popups render last, over everything else.
+    if app.lyrics_overlay {
+        visualizer::draw_lyrics_overlay(f, app);
+    }
 }
 
 #[cfg(test)]
@@ -118,7 +123,7 @@ mod tests {
         assert!(settings.contains("Autoplay next track"), "{settings}");
         assert!(settings.contains("Spectrum visualizer"), "{settings}");
         let help = render_screen(crate::app::Screen::Help, 70, 24).await;
-        assert!(help.contains("search (Enter · Esc cancel)"), "{help}");
+        assert!(help.contains("search (←/→ · Del · Ctrl+W edit)"), "{help}");
         let library = render_screen(crate::app::Screen::Library, 70, 24).await;
         assert!(library.contains("Favorites"), "{library}");
         assert!(library.contains("Recently played"), "{library}");
@@ -139,6 +144,57 @@ mod tests {
         // Too tight even for the label: truncated with an ellipsis.
         let t = fit_title("Recently played (12)", None, 12);
         assert!(t.ends_with('…') && textwrap::core::display_width(&t) <= 12);
+    }
+
+    #[tokio::test]
+    async fn lyrics_overlay_shows_candidates_with_previews() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        let mk = |author: &str, url: &str, text: &str| crate::core::Lyrics {
+            format: "lrc".into(),
+            text: text.into(),
+            author: Some(author.into()),
+            source_url: Some(url.into()),
+            author_url: None,
+        };
+        app.lyrics_choices = vec![
+            mk(
+                "boidu",
+                "https://unison.betterlyrics.org/song/Ugr4KKK_SqY",
+                "[00:01.00]unison first line",
+            ),
+            mk(
+                "lrclib",
+                "https://lrclib.net",
+                "[00:01.00]lrclib first line",
+            ),
+        ];
+        app.lyrics_choice_previews = app
+            .lyrics_choices
+            .iter()
+            .map(crate::lyrics::preview_lines)
+            .collect();
+        app.lyrics_overlay = true;
+        app.lyrics_choice_sel = 0;
+        for (w, h) in [(110u16, 30u16), (70, 24)] {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            let buffer = term.backend().buffer();
+            let text: String = buffer
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<Vec<_>>()
+                .join("");
+            assert!(text.contains("Lyrics source"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Unison"), "{w}x{h}:\n{text}");
+            assert!(text.contains("unison first line"), "{w}x{h}:\n{text}");
+            assert!(text.contains("lrclib first line"), "{w}x{h}:\n{text}");
+        }
     }
 
     #[tokio::test]

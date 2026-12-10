@@ -48,6 +48,19 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   (temp file + rename), so a kill mid-checkpoint cannot truncate them.
 
 ### Added
+- Lyrics: SimpMusic and KuGou providers (ArchiveTune parity); all
+  providers are queried in parallel in the configured order — the first
+  hit shows by default and `L` opens a source-chooser popup with a
+  4-line preview per candidate only when the default looks wrong.
+  Unison lyrics now use the current Unison API and end with the
+  required credit ("Lyrics from Unison — <song page>" + a separate
+  "submitted by <name> (<curator link>)" line), rendered dim gray
+  after a blank separator. The lyrics pane shows an animated
+  "fetching lyrics" spinner while providers answer.
+- Search-box line editing: ←/→/Home/End move the cursor (drawn at the
+  editing position), Delete deletes forward, Alt+Backspace / Ctrl+W
+  delete the previous word, Ctrl+U/Ctrl+K kill to start/end of line,
+  Ctrl+A/Ctrl+E jump to start/end.
 - `CHANGELOG.md`, `.github/dependabot.yml`, `.editorconfig`.
 - `config.example.toml` now documents `[canvas]` and `ui.show_canvas`.
 

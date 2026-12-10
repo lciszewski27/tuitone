@@ -83,6 +83,10 @@ pub struct App {
     pub screen: Screen,
     pub search_tab: SearchTab,
     pub query: String,
+    /// Cursor position in `query`, as a char index (0..=char count).
+    /// Only meaningful while typing in the search box; every edit helper
+    /// maintains it, and wholesale query replacements reset it to the end.
+    pub query_cursor: usize,
     pub results: SearchResults,
     pub sel_track: usize,
     pub sel_album: usize,
@@ -100,6 +104,17 @@ pub struct App {
     /// Now Playing highlight. Empty for plain text.
     pub lyrics_lines: Vec<crate::lyrics::LrcLine>,
     pub lyrics_scroll: u16,
+    /// Every lyrics candidate the providers returned for the current
+    /// track (priority order, deduplicated). The first is applied by
+    /// default; `L` reopens the chooser popup to switch sources.
+    pub lyrics_choices: Vec<Lyrics>,
+    /// 4-line previews per candidate for the chooser popup.
+    pub lyrics_choice_previews: Vec<Vec<String>>,
+    pub lyrics_choice_sel: usize,
+    pub lyrics_overlay: bool,
+    /// A lyrics fetch for the current track is in flight (the lyrics
+    /// pane animates a "fetching…" indicator meanwhile).
+    pub lyrics_pending: bool,
     /// Help screen scroll offset (the help text is taller than a
     /// standard 24-row terminal's pane).
     pub help_scroll: u16,
@@ -544,9 +559,11 @@ async fn resolve_playback(
 }
 
 /// Background lyrics reply (matched against the current track id).
+/// `candidates` holds every provider result in priority order (usually
+/// just one); the chooser popup lets the user switch between them.
 struct LyricsMsg {
     track_id: String,
-    result: Option<Lyrics>,
+    candidates: Vec<Lyrics>,
 }
 
 /// Background "load more search results" reply.
@@ -739,6 +756,7 @@ impl App {
             },
             search_tab: SearchTab::Tracks,
             query: String::new(),
+            query_cursor: 0,
             results: SearchResults::default(),
             sel_track: 0,
             sel_album: 0,
@@ -753,6 +771,11 @@ impl App {
             lyrics: None,
             lyrics_lines: Vec::new(),
             lyrics_scroll: 0,
+            lyrics_choices: Vec::new(),
+            lyrics_choice_previews: Vec::new(),
+            lyrics_choice_sel: 0,
+            lyrics_overlay: false,
+            lyrics_pending: false,
             status: resume_note,
             use_modules: session.use_modules,
             should_quit: false,
@@ -1621,6 +1644,83 @@ impl App {
         );
     }
 
+    // ── Search-box line editing ──────────────────────────────────────
+    // `query_cursor` is a char index; all splicing goes through these
+    // helpers so multibyte text can never be cut mid-character.
+
+    /// Byte offset of char index `n` (clamped to the end).
+    fn query_byte_at(&self, n: usize) -> usize {
+        self.query
+            .char_indices()
+            .nth(n)
+            .map(|(i, _)| i)
+            .unwrap_or(self.query.len())
+    }
+
+    fn query_char_count(&self) -> usize {
+        self.query.chars().count()
+    }
+
+    /// Replace the whole query (suggestion accepted, discover pick, …):
+    /// cursor lands at the end, ready for more typing.
+    fn set_query(&mut self, q: String) {
+        self.query_cursor = q.chars().count();
+        self.query = q;
+    }
+
+    fn query_insert_char(&mut self, c: char) {
+        let b = self.query_byte_at(self.query_cursor);
+        self.query.insert(b, c);
+        self.query_cursor += 1;
+    }
+
+    fn query_backspace(&mut self) {
+        if self.query_cursor > 0 {
+            self.query_cursor -= 1;
+            let b = self.query_byte_at(self.query_cursor);
+            self.query.remove(b);
+        }
+    }
+
+    fn query_delete(&mut self) {
+        if self.query_cursor < self.query_char_count() {
+            let b = self.query_byte_at(self.query_cursor);
+            self.query.remove(b);
+        }
+    }
+
+    /// Delete the word before the cursor: trailing whitespace first,
+    /// then the word itself (shell Ctrl+W semantics).
+    fn query_delete_word_back(&mut self) {
+        let chars: Vec<char> = self.query.chars().collect();
+        let mut start = self.query_cursor.min(chars.len());
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let (b0, b1) = (
+            self.query_byte_at(start),
+            self.query_byte_at(self.query_cursor),
+        );
+        self.query.drain(b0..b1);
+        self.query_cursor = start;
+    }
+
+    /// Ctrl+U: delete everything before the cursor.
+    fn query_delete_to_start(&mut self) {
+        let b = self.query_byte_at(self.query_cursor);
+        self.query.drain(..b);
+        self.query_cursor = 0;
+    }
+
+    /// Ctrl+K: delete everything after the cursor.
+    fn query_delete_to_end(&mut self) {
+        let b = self.query_byte_at(self.query_cursor);
+        self.query.truncate(b);
+    }
+
     /// Ask the provider for autocomplete (debounced). Stale replies are
     /// dropped by sequence number, so typing fast stays responsive.
     fn request_suggestions(&mut self) {
@@ -1825,6 +1925,11 @@ impl App {
         self.lyrics = None;
         self.lyrics_lines.clear();
         self.lyrics_scroll = 0;
+        self.lyrics_pending = true;
+        self.lyrics_choices.clear();
+        self.lyrics_choice_previews.clear();
+        self.lyrics_choice_sel = 0;
+        self.lyrics_overlay = false;
         let modules = self.modules.clone();
         let provider = self.provider.clone();
         let use_modules = self.use_modules;
@@ -1833,19 +1938,23 @@ impl App {
         let track = t.clone();
         let tx = self.lyrics_tx.clone();
         tokio::spawn(async move {
-            let mut found = None;
+            let mut candidates: Vec<Lyrics> = Vec::new();
             if use_modules {
-                found = modules.lyrics_via_modules(&track).await;
+                if let Some(l) = modules.lyrics_via_modules(&track).await {
+                    candidates.push(l);
+                }
             }
-            if found.is_none() {
-                found = crate::lyrics::fetch_lyrics_ordered(&track, &order, timeout).await;
-                if found.is_none() {
-                    found = provider.lyrics(&track).await.unwrap_or(None);
+            if candidates.is_empty() {
+                candidates = crate::lyrics::fetch_all_lyrics(&track, &order, timeout).await;
+                if candidates.is_empty() {
+                    if let Some(l) = provider.lyrics(&track).await.unwrap_or(None) {
+                        candidates.push(l);
+                    }
                 }
             }
             let _ = tx.send(LyricsMsg {
                 track_id: track.id.clone(),
-                result: found,
+                candidates,
             });
         });
     }
@@ -1862,9 +1971,41 @@ impl App {
                 continue;
             }
             changed = true;
-            self.apply_lyrics(msg.result);
+            self.lyrics_pending = false;
+            self.lyrics_choices = msg.candidates.clone();
+            self.lyrics_choice_previews = msg
+                .candidates
+                .iter()
+                .map(crate::lyrics::preview_lines)
+                .collect();
+            self.lyrics_choice_sel = 0;
+            // The configured provider order decides what shows first;
+            // the chooser popup opens only on demand (`L`) when the
+            // default source looks wrong — never unprompted.
+            self.apply_lyrics(msg.candidates.first().cloned());
         }
         changed
+    }
+
+    /// Switch the displayed lyrics to another fetched candidate
+    /// (chooser popup selection).
+    fn lyrics_choose(&mut self, idx: usize) {
+        if let Some(l) = self.lyrics_choices.get(idx).cloned() {
+            let label = crate::lyrics::source_label(&l);
+            self.lyrics_choice_sel = idx;
+            self.apply_lyrics(Some(l));
+            self.lyrics_overlay = false;
+            self.status = format!("Lyrics source: {label}");
+        }
+    }
+
+    fn lyrics_overlay_move(&mut self, d: i32) {
+        let n = self.lyrics_choices.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.lyrics_choice_sel.min(n - 1) as i32;
+        self.lyrics_choice_sel = (cur + d).rem_euclid(n as i32) as usize;
     }
 
     /// Ask the provider to find this track on YouTube Music (useful when the
@@ -1919,6 +2060,35 @@ impl App {
             } else {
                 self.lyrics_lines.clear();
             }
+            // Unison requires its credit at the END of the lyrics:
+            // append it after a blank separator line, one synced line
+            // per credit line ("submitted by …" gets its own row), all
+            // flagged `credit` so they render dim gray instead of being
+            // karaoke-highlighted. Plain lyrics get the same text via
+            // display_text instead.
+            if !self.lyrics_lines.is_empty() {
+                if let Some(credit) = crate::lyrics::attribution_line(l) {
+                    let t = self
+                        .lyrics_lines
+                        .last()
+                        .map(|x| x.end_secs.unwrap_or(x.time_secs))
+                        .unwrap_or(0.0);
+                    let mut push_credit = |text: &str| {
+                        self.lyrics_lines.push(crate::lyrics::LrcLine {
+                            time_secs: t,
+                            end_secs: None,
+                            text: text.to_string(),
+                            words: Vec::new(),
+                            backing: None,
+                            credit: true,
+                        });
+                    };
+                    push_credit("");
+                    for line in credit.lines() {
+                        push_credit(line);
+                    }
+                }
+            }
         } else {
             self.lyrics_lines.clear();
         }
@@ -1950,6 +2120,8 @@ impl App {
         self.lyrics = None;
         self.lyrics_lines.clear();
         self.lyrics_scroll = 0;
+        self.lyrics_pending = false;
+        self.lyrics_overlay = false;
         self.clear_canvas();
         if let Ok(mut slot) = self.cover.lock() {
             slot.key = None;
@@ -2286,7 +2458,7 @@ impl App {
             DiscoverPane::Recent => {
                 let items = self.discover_recent();
                 if let Some(q) = items.get(self.discover_sel).cloned() {
-                    self.query = q;
+                    self.set_query(q);
                     self.input_mode = false;
                     self.suggestions = Suggestions::default();
                     self.do_search();
@@ -3007,9 +3179,70 @@ impl App {
             self.should_quit = true;
             return;
         }
+        // Emacs-style line editing while typing in the search box. These
+        // must be handled here, before the generic Ctrl guard below.
+        if self.input_mode && k.modifiers.contains(KeyModifiers::CONTROL) {
+            match k.code {
+                KeyCode::Char('w') => {
+                    self.query_delete_word_back();
+                    self.request_suggestions();
+                }
+                KeyCode::Char('u') => {
+                    self.query_delete_to_start();
+                    self.request_suggestions();
+                }
+                KeyCode::Char('k') => {
+                    self.query_delete_to_end();
+                    self.request_suggestions();
+                }
+                KeyCode::Char('a') => self.query_cursor = 0,
+                KeyCode::Char('e') => self.query_cursor = self.query_char_count(),
+                KeyCode::Char('b') => self.query_cursor = self.query_cursor.saturating_sub(1),
+                KeyCode::Char('f') => {
+                    self.query_cursor = (self.query_cursor + 1).min(self.query_char_count())
+                }
+                KeyCode::Char('h') => {
+                    self.query_backspace();
+                    self.request_suggestions();
+                }
+                _ => {}
+            }
+            return;
+        }
         // Other Ctrl+<key> combos are not commands: ignore them instead of
         // letting Char('n')/Char('s')/… arms fire on the bare letter.
         if k.modifiers.contains(KeyModifiers::CONTROL) {
+            return;
+        }
+        // Lyrics source chooser popup (modal, drawn over the screen):
+        // ↑↓/j/k move, Enter applies, 1-9 quick-picks, Esc/q keeps the
+        // current source and closes.
+        if self.lyrics_overlay {
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => self.lyrics_overlay_move(1),
+                KeyCode::Up | KeyCode::Char('k') => self.lyrics_overlay_move(-1),
+                KeyCode::PageDown => {
+                    let last = self.lyrics_choices.len().saturating_sub(1);
+                    self.lyrics_choice_sel = (self.lyrics_choice_sel + 10).min(last);
+                }
+                KeyCode::PageUp => {
+                    self.lyrics_choice_sel = self.lyrics_choice_sel.saturating_sub(10);
+                }
+                KeyCode::Home | KeyCode::Char('g') => self.lyrics_choice_sel = 0,
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.lyrics_choice_sel = self.lyrics_choices.len().saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    let idx = self.lyrics_choice_sel;
+                    self.lyrics_choose(idx);
+                }
+                KeyCode::Esc | KeyCode::Char('q') => self.lyrics_overlay = false,
+                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                    let idx = (c as usize) - ('1' as usize);
+                    self.lyrics_choose(idx);
+                }
+                _ => {}
+            }
             return;
         }
         // Search input mode
@@ -3030,7 +3263,7 @@ impl App {
                     if let Some(i) = self.suggest_sel.take() {
                         let query_count = self.suggestions.queries.len();
                         if i < query_count {
-                            self.query = self.suggestions.queries[i].clone();
+                            self.set_query(self.suggestions.queries[i].clone());
                             self.suggestions = Suggestions::default();
                             self.do_search();
                         } else if let Some(t) = self.suggestions.items.get(i - query_count).cloned()
@@ -3045,14 +3278,32 @@ impl App {
                     }
                 }
                 KeyCode::Backspace => {
-                    self.query.pop();
+                    // Alt+Backspace deletes the previous word (shell habit);
+                    // plain Backspace deletes one char before the cursor.
+                    if k.modifiers.contains(KeyModifiers::ALT) {
+                        self.query_delete_word_back();
+                    } else {
+                        self.query_backspace();
+                    }
+                    self.request_suggestions();
+                }
+                KeyCode::Left => {
+                    self.query_cursor = self.query_cursor.saturating_sub(1);
+                }
+                KeyCode::Right => {
+                    self.query_cursor = (self.query_cursor + 1).min(self.query_char_count());
+                }
+                KeyCode::Home => self.query_cursor = 0,
+                KeyCode::End => self.query_cursor = self.query_char_count(),
+                KeyCode::Delete => {
+                    self.query_delete();
                     self.request_suggestions();
                 }
                 KeyCode::Char(c)
                     if !k.modifiers.contains(KeyModifiers::CONTROL)
                         && !k.modifiers.contains(KeyModifiers::ALT) =>
                 {
-                    self.query.push(c);
+                    self.query_insert_char(c);
                     self.request_suggestions();
                 }
                 KeyCode::Down | KeyCode::Tab => self.move_suggest(1),
@@ -3221,7 +3472,7 @@ impl App {
             KeyCode::Backspace if self.screen == Screen::Search => {
                 // Outside input mode this clears the old query and starts
                 // typing immediately, so one key replaces a search.
-                self.query.clear();
+                self.set_query(String::new());
                 self.results = SearchResults::default();
                 self.suggestions = Suggestions::default();
                 self.suggest_seq = self.suggest_seq.wrapping_add(1);
@@ -3350,6 +3601,16 @@ impl App {
                     }
                 } else {
                     self.toggle_like_current();
+                }
+            }
+            KeyCode::Char('L') => {
+                // Reopen the lyrics source chooser for the current track.
+                if self.lyrics_choices.len() > 1 {
+                    self.lyrics_overlay = true;
+                    self.status =
+                        "Multiple lyrics sources — ↑↓ choose · Enter select · Esc keep".into();
+                } else {
+                    self.status = "Only one lyrics source for this track".into();
                 }
             }
             KeyCode::Char('x') | KeyCode::Delete if self.screen == Screen::Queue => {
@@ -4376,6 +4637,126 @@ mod tests {
         assert!(is_actionable_key(KeyEventKind::Press));
         assert!(is_actionable_key(KeyEventKind::Repeat));
         assert!(!is_actionable_key(KeyEventKind::Release));
+    }
+
+    #[tokio::test]
+    async fn search_line_editing_moves_and_splices_at_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.screen = Screen::Search;
+        app.input_mode = true;
+        app.set_query("metalica".into());
+        assert_eq!(app.query_cursor, 8);
+        // Left x3, then insert the missing "l" mid-word.
+        for _ in 0..3 {
+            app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE))
+                .await;
+        }
+        assert_eq!(app.query_cursor, 5);
+        app.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.query, "metallica");
+        assert_eq!(app.query_cursor, 6);
+        // Delete removes the char AT the cursor ("i"), Backspace the
+        // one before it (the inserted "l").
+        app.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE))
+            .await;
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.query, "metalca");
+        // Home/End, then Ctrl+U (kill to start) and retype, Ctrl+K.
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.query_cursor, 0);
+        app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.query_cursor, app.query.chars().count());
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.query, "");
+        assert_eq!(app.query_cursor, 0);
+        app.set_query("hello world".into());
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+            .await;
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.query, "");
+    }
+
+    #[tokio::test]
+    async fn search_ctrl_w_deletes_word_and_unicode_is_safe() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.screen = Screen::Search;
+        app.input_mode = true;
+        // Trailing spaces then word: Ctrl+W removes "  world" (shell-style).
+        app.set_query("hello world  ".into());
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.query, "hello ");
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.query, "");
+        // Multibyte chars: cursor is a char index, splicing never splits.
+        app.set_query("Björk — \u{1F600}".into());
+        app.query_cursor = 0;
+        app.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.query, "jörk — \u{1F600}");
+        app.query_cursor = app.query.chars().count();
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.query, "jörk — ");
+        // Alt+Backspace = word delete too.
+        app.set_query("one two".into());
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT))
+            .await;
+        assert_eq!(app.query, "one ");
+    }
+
+    #[tokio::test]
+    async fn unison_credit_appended_as_last_line_and_chooser_switches() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let ttml = r#"<tt><body><div><p begin="0.000" end="1.000"><span begin="0.000" end="1.000">hello</span></p></div></body></tt>"#;
+        let unison = Lyrics {
+            format: "ttml".into(),
+            text: ttml.into(),
+            author: Some("boidu".into()),
+            source_url: Some("https://unison.betterlyrics.org/song/Ugr4KKK_SqY".into()),
+            author_url: Some("https://unison.betterlyrics.org/curator/abc123".into()),
+        };
+        app.apply_lyrics(Some(unison.clone()));
+        // Blank separator + two credit lines ("submitted by" on its own
+        // row), all flagged credit so they render dim gray at the end.
+        let credits: Vec<&crate::lyrics::LrcLine> =
+            app.lyrics_lines.iter().filter(|l| l.credit).collect();
+        assert_eq!(credits.len(), 3, "blank + credit + submitted-by");
+        assert_eq!(credits[0].text, "");
+        assert!(credits[1].text.starts_with("Lyrics from Unison"));
+        assert!(
+            credits[2].text.starts_with("submitted by boidu"),
+            "submitted-by gets its own line: {}",
+            credits[2].text
+        );
+        assert!(app.lyrics_lines.last().unwrap().credit);
+        // display_text must not duplicate the credit.
+        let shown = crate::lyrics::display_text(app.lyrics.as_ref().unwrap(), &app.lyrics_lines);
+        assert_eq!(shown.matches("Lyrics from Unison").count(), 1);
+        // Chooser: switching candidates replaces lyrics and closes popup.
+        let other = Lyrics {
+            format: "lrc".into(),
+            text: "[00:01.00]plain version".into(),
+            author: Some("lrclib".into()),
+            source_url: Some("https://lrclib.net".into()),
+            author_url: None,
+        };
+        app.lyrics_choices = vec![unison, other];
+        app.lyrics_overlay = true;
+        app.lyrics_choose(1);
+        assert!(!app.lyrics_overlay);
+        assert!(app.lyrics.as_ref().unwrap().text.contains("plain version"));
+        assert!(app.lyrics_lines.iter().all(|l| !l.text.contains("Unison")));
+        assert!(app.status.contains("lrclib"), "status: {}", app.status);
     }
 
     #[test]
