@@ -107,27 +107,20 @@ static PICKER: std::sync::OnceLock<Picker> = std::sync::OnceLock::new();
 /// Probe the terminal for its graphics protocol. Call once after
 /// `ratatui::init()` / entering the alternate screen.
 pub fn init_picker() {
-    PICKER.get_or_init(|| {
-        match Picker::from_query_stdio() {
-            Ok(p) => {
-                tracing::info!("cover art: {:?} protocol", p.protocol_type());
-                p
-            }
-            Err(e) => {
-                tracing::debug!("cover art: probe failed ({e:?}), halfblocks fallback");
-                // v8 has no Picker::halfblocks(): a fontsize-only picker
-                // renders with the halfblocks protocol.
-                Picker::from_fontsize((8, 16))
-            }
+    PICKER.get_or_init(|| match Picker::from_query_stdio() {
+        Ok(p) => {
+            tracing::info!("cover art: {:?} protocol", p.protocol_type());
+            p
+        }
+        Err(e) => {
+            tracing::debug!("cover art: probe failed ({e:?}), halfblocks fallback");
+            Picker::halfblocks()
         }
     });
 }
 
 fn picker() -> Picker {
-    PICKER
-        .get()
-        .cloned()
-        .unwrap_or_else(|| Picker::from_fontsize((8, 16)))
+    PICKER.get().cloned().unwrap_or_else(Picker::halfblocks)
 }
 
 /// Terminal cell size in pixels, as measured at startup.
@@ -135,7 +128,7 @@ fn picker() -> Picker {
 pub fn cell_size() -> Option<(u16, u16)> {
     PICKER.get().map(|p| {
         let fs = p.font_size();
-        (fs.0, fs.1)
+        (fs.width, fs.height)
     })
 }
 

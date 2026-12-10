@@ -9,10 +9,11 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ### Changed
 - Dependencies updated (Dependabot round): `zip` 2→9, `rquickjs` 0.9→0.15
   (`Ctx::drain_jobs` replaces `execute_pending_job`), `sha1` 0.10→0.11
-  (digest 0.11), GitHub Actions bumped (checkout v7, upload-artifact v7,
+  (digest 0.11), `ratatui` 0.29→0.30 with `ratatui-image` 8→12
+  (its `chafa-dyn` default feature is disabled — it needs the system
+  libchafa; `Picker::halfblocks()` replaces the removed `from_fontsize`
+  fallback), GitHub Actions bumped (checkout v7, upload-artifact v7,
   download-artifact v8, action-gh-release v3), plus a full `cargo update`.
-  `ratatui` stays on 0.29 until `ratatui-image` ships a 0.30-compatible
-  release (its protocols are typed over ratatui 0.29 buffers).
 
 ### Fixed
 - Ctrl+C now quits as documented (previously it cleared the queue on the

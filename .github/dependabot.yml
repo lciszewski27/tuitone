@@ -5,11 +5,6 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-    # ratatui 0.30 cannot link yet: ratatui-image 8 requires ^0.29.
-    # Remove this ignore when ratatui-image ships a 0.30-compatible release.
-    ignore:
-      - dependency-name: "ratatui"
-        update-types: ["version-update:semver-major"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

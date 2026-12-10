@@ -19,11 +19,10 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# ratatui stays on 0.29: ratatui-image 8 (latest) requires ^0.29 and its
-# image protocols are typed over ratatui 0.29 buffers. Revisit when
-# ratatui-image ships a 0.30-compatible release (dependabot PR #9).
-ratatui = "0.29"
-ratatui-image = "8"
+ratatui = "0.30"
+# No chafa-dyn: it needs the system libchafa at build time (CI has none);
+# we only use the Kitty/Sixel/iTerm2/halfblocks protocols.
+ratatui-image = { version = "12", default-features = false, features = ["crossterm", "image-defaults"] }
 image = "0.25"
 symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "mp3", "vorbis", "pcm", "isomp4", "mkv", "ogg", "wav"] }
 symphonia-opus = "0.1"
