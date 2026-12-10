@@ -54,11 +54,35 @@ impl CoverCache {
         if let Some(img) = self.get(url) {
             return Some(img);
         }
-        let bytes = self.http.get(url).send().await.ok()?.bytes().await.ok()?;
-        if bytes.len() > 8 * 1024 * 1024 {
+        // Stream with an 8 MiB cap (checked against Content-Length first):
+        // buffering the whole body before the size check let a hostile or
+        // broken thumbnail URL OOM the process despite the intended cap.
+        const MAX_BYTES: u64 = 8 * 1024 * 1024;
+        let resp = self.http.get(url).send().await.ok()?;
+        if resp.content_length().is_some_and(|n| n > MAX_BYTES) {
             return None;
         }
-        let img = image::load_from_memory(&bytes).ok()?;
+        use futures::StreamExt as _;
+        let mut bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            if bytes.len() as u64 + chunk.len() as u64 > MAX_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        // Dimension/allocation limits guard against decompression bombs
+        // (a tiny PNG can declare gigapixel dimensions).
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let img = reader.decode().ok()?;
         let arc = std::sync::Arc::new(img);
         if let Ok(mut m) = self.mem.lock() {
             if m.len() > 32 {

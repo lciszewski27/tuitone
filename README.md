@@ -247,7 +247,7 @@ cargo build --release
 
 Network-dependent tests are `#[ignore]`d so CI stays hermetic — run `cargo test -- --ignored` when touching the provider or spectrum (`cargo test -- --ignored spectrum::` needs fixtures under `/tmp/spec_test/`; see `AGENTS.md`). Conventions and invariants worth breaking nothing of are collected in [AGENTS.md](AGENTS.md).
 
-Release flow: bump `version` in `Cargo.toml`, commit, then push a matching tag (`git tag v0.1.0 && git push origin v0.1.0`). The **Release** workflow checks that the tag matches the crate version, builds the Linux binary and the single-file Windows executable (with bundled mpv), and publishes them with generated release notes.
+Release flow: bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, commit, then push a matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`). The **Release** workflow checks that the tag matches the crate version, builds the Linux binary and the single-file Windows executable (with bundled mpv), and publishes them with generated release notes.
 
 Never paste a YouTube/Google cookie into an issue — it is a full account session. `tuitone login` stores it in `config.toml` with owner-only permissions on Unix.
 

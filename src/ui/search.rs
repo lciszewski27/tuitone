@@ -417,20 +417,24 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             .style(style)
         })
         .collect();
-    let recent_title = if app.search_history.is_empty() {
-        format!(
-            "Recent searches · popular starts ({}) · Tab switches pane",
-            recent_items.len()
+    let marker = if recent_focus { "▸" } else { " " };
+    let (recent_head, recent_hint) = if app.search_history.is_empty() {
+        (
+            format!(
+                "{marker} Recent searches · popular starts ({})",
+                recent_items.len()
+            ),
+            "Tab switches pane",
         )
     } else {
-        format!(
-            "Recent searches ({}) · ↑↓ select · Enter search",
-            recent_items.len()
+        (
+            format!("{marker} Recent searches ({})", recent_items.len()),
+            "↑↓ select · Enter search",
         )
     };
     f.render_widget(
         List::new(recent).block(card_state(
-            format!("{} {recent_title}", if recent_focus { "▸" } else { " " }),
+            fit_title(&recent_head, Some(recent_hint), cols[0].width),
             recent_focus,
         )),
         cols[0],
@@ -522,9 +526,10 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
     };
     f.render_widget(
         List::new(picks).block(card_state(
-            format!(
-                "{} {picks_title} · ↑↓ select · Enter play · a queue",
-                if foryou_focus { "▸" } else { " " }
+            fit_title(
+                &format!("{} {picks_title}", if foryou_focus { "▸" } else { " " }),
+                Some("↑↓ select · Enter play · a queue"),
+                cols[1].width,
             ),
             foryou_focus,
         )),
@@ -599,9 +604,11 @@ fn draw_suggestions(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
         rows.push(ListItem::new(line).style(style));
     }
     f.render_widget(
-        List::new(rows).block(card(
-            "Suggestions · ↑↓ choose · Enter search/play · Esc close",
-        )),
+        List::new(rows).block(card(fit_title(
+            "Suggestions",
+            Some("↑↓ choose · Enter search/play · Esc close"),
+            area.width,
+        ))),
         area,
     );
 }

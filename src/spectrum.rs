@@ -482,7 +482,18 @@ fn analyze_ffmpeg(
     };
     if let Ok(mut slot) = child_slot.lock() {
         *slot = Some(child);
+        // Race: the analyzer may have been dropped (stop set, slot still
+        // empty) while ffmpeg was spawning. Its Drop already ran and saw
+        // nothing to kill, so re-check here and kill immediately.
+        if stop.load(Ordering::Relaxed) {
+            if let Some(mut c) = slot.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return;
+        }
     } else {
+        let _ = child.kill();
         return;
     }
 

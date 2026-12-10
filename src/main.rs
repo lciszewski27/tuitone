@@ -185,13 +185,21 @@ fn ytmusic_for(cfg: &config::Config) -> Result<providers::ytmusic::YtMusic> {
     )
 }
 
-/// Restrict config.toml to the owner after storing credentials (Unix).
-fn protect_config() {
+/// Restrict the config file to the owner after storing credentials
+/// (Unix). `Config::save` already writes 0600 via `config::write_private`;
+/// this also fixes the mode of a pre-existing file created by older
+/// versions, at the path `--config` actually selected.
+fn protect_config(cfg: &config::Config) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let p = config::config_dir().join("config.toml");
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        if let Some(p) = &cfg.config_path {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cfg;
     }
 }
 
@@ -798,7 +806,7 @@ async fn main() -> Result<()> {
                         cfg.ytmusic.visitor_data = info.visitor_data.clone();
                     }
                     cfg.save()?;
-                    protect_config();
+                    protect_config(&cfg);
                     let email = if info.email.is_empty() {
                         String::new()
                     } else {
@@ -838,7 +846,7 @@ async fn main() -> Result<()> {
             cfg.ytmusic.account_email.clear();
             cfg.ytmusic.account_index = 0;
             cfg.save()?;
-            protect_config();
+            protect_config(&cfg);
             println!("Signed out — YouTube Music runs anonymously again.");
             Ok(())
         }

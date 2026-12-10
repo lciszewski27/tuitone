@@ -1,0 +1,68 @@
+# Changelog
+
+All notable changes to tuitone are documented here.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Fixed
+- Ctrl+C now quits as documented (previously it cleared the queue on the
+  Queue screen and typed "c" into the search box); other Ctrl+key combos
+  no longer trigger bare-letter commands.
+- Help screen is scrollable (j/k/arrows/PgUp/PgDn/g/G): its content no
+  longer clips at standard 24-row terminals. Added PgUp/PgDn page
+  movement (±10) on list screens.
+- Paused/stopped playback no longer shows frozen spectrum bars labelled
+  "live FFT" (flat silence instead, per AGENTS.md UI rule 3); stopping
+  clears stale cover art / lyrics / canvas instead of showing the
+  previous track's artwork over "Nothing playing".
+- Library `l` (like) now acts on the highlighted row; playing from
+  Library now moves the Queue cursor to the playing row.
+- Discover card titles go through `theme::fit_title` (hints are dropped
+  whole instead of clipped mid-word at 110/70 columns).
+- mpv IPC replies are matched by `request_id` with a 2 s timeout: a
+  wedged daemon can no longer freeze the TUI, event lines arriving
+  before a reply are no longer misread as results, a crashed mpv is
+  respawned on the next load, and Space after Stop no longer invents a
+  phantom "Playing" state over silence.
+- Provider: `playbackTracking` (history sync) is preserved when a
+  player client bails without a usable format; WEB player requests are
+  no longer sent without `signatureTimestamp`; search continuation
+  tokens are scoped to their tab (previously one token was shared by
+  all tabs and could exhaust the wrong one); a search where every
+  parallel request fails now reports an error instead of empty results;
+  untransformed (throttled) `n` URLs are skipped instead of accepted;
+  durations ≥ 1 h parse (`H:MM:SS`) and render correctly; wrong-artist
+  title matches no longer register history listens.
+- Modules/security: `.arch` entries are size-capped before (and during)
+  decompression (zip-bomb safe); module `fetch` and cover-art downloads
+  stream with byte caps instead of buffering unbounded bodies; QuickJS
+  runs with the documented 32 MiB / 1 MiB limits and a deadline
+  interrupt handler; module storage, module settings and `config.toml`
+  are written owner-only (0600) on Unix; `--config <path>` saves now go
+  back to that file; the TTML parser survives characters like `İ`
+  (previously a panic on the UI thread) and caps nesting/input size;
+  canvas UUID/protobuf parsing is overflow-safe.
+- Session/liked/history/search-history JSON writes are atomic
+  (temp file + rename), so a kill mid-checkpoint cannot truncate them.
+
+### Added
+- `CHANGELOG.md`, `.github/dependabot.yml`, `.editorconfig`.
+- `config.example.toml` now documents `[canvas]` and `ui.show_canvas`.
+
+## [0.1.2] - 2026-12-09
+
+- Animated canvas artwork, cover-art fallback fixes, spectrum decode budget.
+- Album-page parsing polish; README rewrite for GitHub.
+
+## [0.1.1] - 2026-12-07
+
+- Tune version bump; FLAC visualizer and TUI polish carried over from 0.1.0 line.
+
+## [0.1.0] - 2026-12-02
+
+- Initial releases: YouTube Music provider (InnerTube + in-process
+  decipher + yt-dlp fallback), `.arch` QuickJS modules, headless mpv
+  daemon, browse/artist pages with quick jumps, autoplay, MPRIS,
+  Discord Rich Presence, native Windows support with bundled mpv.

@@ -121,9 +121,10 @@ impl ModuleManager {
             .find(|m| m.id() == id)
             .context("module not found")?;
         m.settings_values.insert(key.to_string(), value);
-        std::fs::write(
-            settings_path,
-            serde_json::to_string_pretty(&m.settings_values)?,
+        // Settings files hold API tokens/secrets: owner-only on Unix.
+        crate::config::write_private(
+            &settings_path,
+            &serde_json::to_string_pretty(&m.settings_values)?,
         )?;
         Ok(())
     }
@@ -500,7 +501,9 @@ impl ModuleManager {
             let url_preview = opt.as_ref().map(|info| {
                 let u = sanitize(&info.url);
                 if u.len() > 120 {
-                    format!("{}…", &u[..117])
+                    // Char-boundary-safe truncation (byte slicing panics
+                    // when wchar/multibyte lands at the cut).
+                    format!("{}…", u.chars().take(117).collect::<String>())
                 } else {
                     u
                 }

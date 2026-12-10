@@ -128,6 +128,10 @@ These were fixed after they caused real bugs; keep them.
    size.
 7. Every screen must survive the `TestBackend` snapshots in `ui/mod.rs` at both
    110 and 70 columns. Add an assertion there when you add a screen.
+8. **Modifier keys are not letters.** `on_key` handles Ctrl+C/Ctrl+Q quit
+   centrally and ignores other Ctrl combos; Char arms must never fire on
+   Ctrl+letter (Ctrl+C once cleared the queue). Long screens (Help) scroll
+   via `App::help_scroll` instead of clipping at 24 rows.
 
 ## Spectrum / visualizer (FLAC and friends)
 
@@ -160,6 +164,14 @@ add forced demuxers for them without a failing case in hand.
   telemetry URL, and it must survive the `yt-dlp` fallback.
 - History reporting is an account feature: only attach the tracking URL when
   signed in, and keep the app from retrying it when logged out.
+- Search continuation tokens are scoped per tab (`parse_search(v, kind)`);
+  never copy the mixed response's token into Albums/Artists/Playlists — a
+  wrong-kind page exhausts that tab's pagination. If every parallel search
+  fails, `search()` returns the error rather than empty-Ok results.
+- Secret-bearing files (`config.toml`, `<id>.settings.json`,
+  `<id>.storage.json`) are written via `config::write_private` (0600 on
+  Unix from creation, chmod after rewrite). `Config::save` writes back to
+  the `--config` path recorded at load, not the default path.
 
 ## Modules
 

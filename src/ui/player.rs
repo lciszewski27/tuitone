@@ -185,7 +185,7 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     }
     if meta_parts.is_empty() {
         meta_parts.push(dim_span(
-            "Space play/pause · / search · 1-7 screens · ? help",
+            "Space play/pause · / search · 1-6 screens · ? help",
         ));
     }
 

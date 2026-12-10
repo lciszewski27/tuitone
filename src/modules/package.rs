@@ -81,6 +81,13 @@ fn sha_hex(data: &[u8]) -> String {
 }
 
 pub fn load_arch(path: &Path) -> Result<InstalledModule> {
+    // Reject oversized files from metadata before reading them into RAM.
+    let len = std::fs::metadata(path)
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .len();
+    if len > MAX_PACKAGE as u64 {
+        bail!("package exceeds 4 MiB");
+    }
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     load_arch_bytes(&bytes, Some(path.to_path_buf()))
 }
@@ -106,15 +113,29 @@ pub fn load_arch_bytes(bytes: &[u8], source: Option<PathBuf>) -> Result<Installe
         if f.is_dir() || name.contains('/') || name.contains('\\') {
             bail!("forbidden entry in package: {name}");
         }
+        // Size-cap BEFORE decompressing: a small ZIP of zeros otherwise
+        // expands to gigabytes in RAM (zip bomb), and load_from_disk runs
+        // this at every startup — one bad .arch would crash-loop the app.
+        // The declared uncompressed size is checked first, then the read
+        // itself is capped at limit+1 in case the header understates it.
+        let limit = match name.as_str() {
+            "manifest.json" => MAX_MANIFEST,
+            "provider.js" => MAX_SCRIPT,
+            "icon.png" => MAX_ICON,
+            other => bail!("forbidden file in package: {other}"),
+        };
+        if f.size() > limit as u64 {
+            bail!("{name} exceeds its size limit ({} bytes)", limit);
+        }
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
+        f.by_ref().take(limit as u64 + 1).read_to_end(&mut buf)?;
+        if buf.len() > limit {
+            bail!("{name} exceeds its size limit ({} bytes)", limit);
+        }
         match name.as_str() {
             "manifest.json" => {
                 if manifest_raw.is_some() {
                     bail!("duplicate manifest.json");
-                }
-                if buf.len() > MAX_MANIFEST {
-                    bail!("manifest.json exceeds 128 KiB");
                 }
                 manifest_raw = Some(buf);
             }
@@ -122,21 +143,15 @@ pub fn load_arch_bytes(bytes: &[u8], source: Option<PathBuf>) -> Result<Installe
                 if script_raw.is_some() {
                     bail!("duplicate provider.js");
                 }
-                if buf.len() > MAX_SCRIPT {
-                    bail!("provider.js exceeds 3 MiB");
-                }
                 script_raw = Some(buf);
             }
             "icon.png" => {
                 if icon_raw.is_some() {
                     bail!("duplicate icon.png");
                 }
-                if buf.len() > MAX_ICON {
-                    bail!("icon.png exceeds 256 KiB");
-                }
                 icon_raw = Some(buf);
             }
-            other => bail!("forbidden file in package: {other}"),
+            _ => unreachable!("name checked against the whitelist above"),
         }
     }
 

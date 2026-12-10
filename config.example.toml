@@ -45,6 +45,8 @@ volume_step = 5
 [ui]
 show_lyrics_pane = true
 show_queue = true
+# Animated storyboard canvas in the Now Playing cover pane.
+show_canvas = true
 
 [network]
 timeout_secs = 20
@@ -74,3 +76,9 @@ enabled = true
 enabled = true
 # Optional decoder for HLS/DASH module streams (and native-decoder fallback).
 ffmpeg_binary = "ffmpeg"
+
+# Animated canvas artwork (Better Lyrics / Apple / Spotify / Tidal).
+# The Spotify cookies are session credentials — never share this file.
+[canvas]
+spotify_sp_dc = ""
+spotify_sp_key = ""

@@ -283,7 +283,7 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
     );
 }
 
-pub(super) fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::layout::Rect) {
+pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
     // Two columns need ~90 cells for key + description. Below that a single
     // column gives every description its full width.
     let wide = area.width >= 90;
@@ -312,6 +312,7 @@ pub(super) fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::la
         help("/", "search (Enter · Esc cancel)"),
         help("Enter", "play highlighted track"),
         help("j/k · ↑/↓", "move selection"),
+        help("PgUp/PgDn", "move by 10 (here: scroll help)"),
         help("g/G", "jump top / bottom"),
         help("Tab", "switch tab / pane"),
         help("1–6 · ,", "screens"),
@@ -331,9 +332,9 @@ pub(super) fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::la
         )),
         Line::from(""),
         help("+/- · m", "volume up / down · mute toggle"),
-        help("a", "add highlighted track to queue"),
-        help("x · c", "remove · clear queue"),
-        help("r", "sync YT Music history"),
+        help("a", "queue highlighted (Search/Library)"),
+        help("x · c", "remove · clear queue (Queue only)"),
+        help("r", "sync YT Music history (Library only)"),
         help("l", "like / unlike current track"),
         help("MPRIS", "media keys · desktop controls (Linux)"),
         help("5 · ,", "Settings & Modules status"),
@@ -353,16 +354,23 @@ pub(super) fn draw_help(f: &mut Frame, _app: &crate::app::App, area: ratatui::la
             dim_span(" — never opens a window."),
         ]),
     ];
+    // The key lists are taller than a standard 24-row pane; scroll both
+    // columns by the same offset (j/k/↑/↓/PgUp/PgDn/g/G on this screen).
+    let scroll = (app.help_scroll, 0);
     f.render_widget(
-        Paragraph::new(left).block(card(fit_title(
+        Paragraph::new(left).scroll(scroll).block(card(fit_title(
             "Help — keys",
-            Some("↑↓ scroll · ? back"),
+            Some("↑↓ scroll · Esc back"),
             cols[0].width,
         ))),
         cols[0],
     );
     f.render_widget(
-        Paragraph::new(right).block(card(fit_title("Library & audio", None, cols[1].width))),
+        Paragraph::new(right).scroll(scroll).block(card(fit_title(
+            "Library & audio",
+            None,
+            cols[1].width,
+        ))),
         cols[1],
     );
 }

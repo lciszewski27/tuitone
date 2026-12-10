@@ -100,6 +100,9 @@ pub struct App {
     /// Now Playing highlight. Empty for plain text.
     pub lyrics_lines: Vec<crate::lyrics::LrcLine>,
     pub lyrics_scroll: u16,
+    /// Help screen scroll offset (the help text is taller than a
+    /// standard 24-row terminal's pane).
+    pub help_scroll: u16,
     pub status: String,
     pub use_modules: bool,
     pub should_quit: bool,
@@ -803,6 +806,7 @@ impl App {
             more_rx,
             more_inflight: [false; 4],
             search_gen: 0,
+            help_scroll: 0,
             settings_sel: 0,
             settings_focus: SettingsFocus::Options,
             module_sel: 0,
@@ -859,6 +863,19 @@ impl App {
         }
     }
 
+    /// Write via a sibling temp file + rename: these JSON files are
+    /// checkpointed every few seconds, and a kill/power loss mid-write
+    /// must not truncate them (loaders silently fall back to empty,
+    /// losing the whole session/liked list).
+    fn write_atomic(path: &std::path::Path, contents: &str) {
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_os);
+        if std::fs::write(&tmp, contents).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     fn save_session(&self) {
         let st = SessionState {
             current: self.current.clone(),
@@ -873,7 +890,7 @@ impl App {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&p, serde_json::to_string_pretty(&st).unwrap_or_default());
+        Self::write_atomic(&p, &serde_json::to_string_pretty(&st).unwrap_or_default());
     }
 
     pub async fn run(&mut self) -> Result<()> {
@@ -1050,9 +1067,9 @@ impl App {
     fn save_liked(&self) {
         let p = crate::config::data_dir().join("liked.json");
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(
+        Self::write_atomic(
             &p,
-            serde_json::to_string_pretty(&self.liked).unwrap_or_default(),
+            &serde_json::to_string_pretty(&self.liked).unwrap_or_default(),
         );
     }
 
@@ -1298,6 +1315,7 @@ impl App {
                     let _ = self.player.stop().await;
                     self.play_seq = self.play_seq.wrapping_add(1);
                     self.resume_from = None;
+                    self.clear_now_playing();
                     self.spectrum = None;
                     self.current_tracking = None;
                     self.history_registered = true;
@@ -1344,15 +1362,30 @@ impl App {
     }
 
     pub fn toggle_like_current(&mut self) {
-        if let Some(t) = self.current.clone() {
-            if self.liked.iter().any(|x| x.id == t.id) {
-                self.liked.retain(|x| x.id != t.id);
-                self.status = "Removed from favorites".into();
-            } else {
-                self.liked.push(t);
-                self.status = "Added to favorites ♥".into();
-            }
-            self.save_liked();
+        match self.current.clone() {
+            Some(t) => self.toggle_like_track(t),
+            None => self.status = "Nothing playing to like".into(),
+        }
+    }
+
+    /// Like/unlike an arbitrary track (e.g. the highlighted Library row,
+    /// which is usually not what is currently playing).
+    pub fn toggle_like_track(&mut self, t: Track) {
+        if self.liked.iter().any(|x| x.id == t.id) {
+            self.liked.retain(|x| x.id != t.id);
+            self.status = "Removed from favorites".into();
+        } else {
+            self.liked.push(t);
+            self.status = "Added to favorites ♥".into();
+        }
+        self.save_liked();
+    }
+
+    /// The highlighted track on the Library screen (either pane).
+    pub fn library_selected_track(&self) -> Option<Track> {
+        match self.library_pane {
+            LibraryPane::Favorites => self.liked.get(self.liked_sel).cloned(),
+            LibraryPane::History => self.history.get(self.history_sel).cloned(),
         }
     }
 
@@ -1490,7 +1523,7 @@ impl App {
             self.module_attempts = msg.attempts;
             match msg.resolved {
                 Ok((info, note)) => {
-                    self.status = format!("Starting playback: {} …", msg.track.title);
+                    self.status = "Starting playback …".into();
                     match self
                         .player
                         .load(&info.url, &info.headers, info.format_hint.as_deref())
@@ -1506,7 +1539,7 @@ impl App {
                                 self.last_listen_pos = pos.max(0.0);
                                 self.status = format!("Resumed from {} ({note})", fmt_dur(pos));
                             } else {
-                                self.status = format!("Playing: {} ({})", msg.track.title, note);
+                                self.status = format!("Playing ({note})");
                             }
                             self.restart_spectrum(
                                 &info.url,
@@ -1573,18 +1606,18 @@ impl App {
     fn save_search_history(&self) {
         let p = search_history_path();
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(
+        Self::write_atomic(
             &p,
-            serde_json::to_string_pretty(&self.search_history).unwrap_or_default(),
+            &serde_json::to_string_pretty(&self.search_history).unwrap_or_default(),
         );
     }
 
     fn save_history(&self) {
         let p = history_path();
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(
+        Self::write_atomic(
             &p,
-            serde_json::to_string_pretty(&self.history).unwrap_or_default(),
+            &serde_json::to_string_pretty(&self.history).unwrap_or_default(),
         );
     }
 
@@ -1706,7 +1739,7 @@ impl App {
         match provider.register_playback(&t, &url).await {
             Ok(()) => {
                 self.history_registered = true;
-                self.status = format!("History synced to YouTube Music: {}", t.title);
+                self.status = "History synced to YouTube Music".into();
             }
             Err(e) => {
                 tracing::debug!("history registration failed (will retry): {e:#}");
@@ -1908,6 +1941,21 @@ impl App {
             s.frames.clear();
             s.proto = None;
             s.idx = 0;
+        }
+    }
+
+    /// Drop per-track artwork/lyrics so a stopped player never shows the
+    /// previous track's cover or karaoke lines over "Nothing playing".
+    fn clear_now_playing(&mut self) {
+        self.lyrics = None;
+        self.lyrics_lines.clear();
+        self.lyrics_scroll = 0;
+        self.clear_canvas();
+        if let Ok(mut slot) = self.cover.lock() {
+            slot.key = None;
+            slot.proto = None;
+            slot.proto_small = None;
+            slot.proto_queue = None;
         }
     }
 
@@ -2326,7 +2374,7 @@ impl App {
             return;
         }
         let i = self.queue_sel.min(self.queue.len() - 1);
-        let removed = self.queue.remove(i);
+        self.queue.remove(i);
         if self.queue_pos == Some(i) {
             // Removing what is playing stops playback instead of silently
             // keeping a track that is no longer in the queue.
@@ -2335,6 +2383,7 @@ impl App {
             self.current = None;
             self.current_info = None;
             self.resume_from = None;
+            self.clear_now_playing();
             self.current_tracking = None;
             self.history_registered = true;
             self.spectrum = None;
@@ -2345,7 +2394,7 @@ impl App {
             }
         }
         self.queue_sel = i.min(self.queue.len().saturating_sub(1));
-        self.status = format!("Removed from queue: {}", removed.title);
+        self.status = "Removed from queue".into();
         self.save_session();
         self.send_presence();
     }
@@ -2784,6 +2833,11 @@ impl App {
                 self.queue.push(t.clone());
             }
             self.queue_pos = self.queue.iter().position(|x| x.id == t.id);
+            // Keep the Queue cursor on the playing row (like Search play
+            // does), so pressing `3` afterwards highlights the right track.
+            if let Some(p) = self.queue_pos {
+                self.queue_sel = p;
+            }
             self.play_track(t).await;
         }
     }
@@ -2944,6 +2998,20 @@ impl App {
 
     async fn on_key(&mut self, k: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
+        // Ctrl+C arrives as Char('c')+CONTROL in raw mode. Help promises it
+        // quits; without this arm it fell through to Char('c') arms (clearing
+        // the queue!) or typed "c" into the search box.
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q'))
+        {
+            self.should_quit = true;
+            return;
+        }
+        // Other Ctrl+<key> combos are not commands: ignore them instead of
+        // letting Char('n')/Char('s')/… arms fire on the bare letter.
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            return;
+        }
         // Search input mode
         if self.input_mode {
             match k.code {
@@ -2980,7 +3048,10 @@ impl App {
                     self.query.pop();
                     self.request_suggestions();
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !k.modifiers.contains(KeyModifiers::CONTROL)
+                        && !k.modifiers.contains(KeyModifiers::ALT) =>
+                {
                     self.query.push(c);
                     self.request_suggestions();
                 }
@@ -3169,7 +3240,10 @@ impl App {
                 self.input_mode = true;
                 self.request_suggestions();
             }
-            KeyCode::Char('?') | KeyCode::Char('6') => self.screen = Screen::Help,
+            KeyCode::Char('?') | KeyCode::Char('6') => {
+                self.screen = Screen::Help;
+                self.help_scroll = 0;
+            }
             KeyCode::Char('1') => self.screen = Screen::NowPlaying,
             KeyCode::Char('2') => self.screen = Screen::Search,
             KeyCode::Char('3') => self.screen = Screen::Queue,
@@ -3191,7 +3265,9 @@ impl App {
                         LibraryPane::Favorites => LibraryPane::History,
                         LibraryPane::History => LibraryPane::Favorites,
                     };
-                } else {
+                } else if self.screen == Screen::Search {
+                    // Only Search has tabs: on other screens Tab must not
+                    // silently cycle the hidden Search tab selection.
                     self.search_tab = match self.search_tab {
                         SearchTab::Tracks => SearchTab::Albums,
                         SearchTab::Albums => SearchTab::Artists,
@@ -3211,7 +3287,7 @@ impl App {
                         LibraryPane::Favorites => LibraryPane::History,
                         LibraryPane::History => LibraryPane::Favorites,
                     };
-                } else {
+                } else if self.screen == Screen::Search {
                     self.search_tab = match self.search_tab {
                         SearchTab::Tracks => SearchTab::Playlists,
                         SearchTab::Albums => SearchTab::Tracks,
@@ -3250,6 +3326,8 @@ impl App {
                 let _ = self.player.stop().await;
                 self.current = None;
                 self.resume_from = None;
+                self.clear_now_playing();
+                self.status = "Stopped".into();
                 self.spectrum = None;
                 self.current_tracking = None;
                 self.history_registered = true;
@@ -3262,7 +3340,18 @@ impl App {
             KeyCode::Char('r') if self.screen == Screen::Library => {
                 self.request_account_history();
             }
-            KeyCode::Char('l') => self.toggle_like_current(),
+            KeyCode::Char('l') => {
+                // On Library, `l` acts on the highlighted row (the hint
+                // says so); elsewhere it toggles the playing track.
+                if self.screen == Screen::Library {
+                    match self.library_selected_track() {
+                        Some(t) => self.toggle_like_track(t),
+                        None => self.status = "Nothing highlighted to like".into(),
+                    }
+                } else {
+                    self.toggle_like_current();
+                }
+            }
             KeyCode::Char('x') | KeyCode::Delete if self.screen == Screen::Queue => {
                 self.remove_queue_selected().await;
             }
@@ -3316,8 +3405,28 @@ impl App {
                 let _ = self.player.seek(-step).await;
                 self.send_presence();
             }
+            KeyCode::Down | KeyCode::Char('j') if self.screen == Screen::Help => {
+                self.help_scroll = self.help_scroll.saturating_add(1).min(24);
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.screen == Screen::Help => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown if self.screen == Screen::Help => {
+                self.help_scroll = self.help_scroll.saturating_add(10).min(24);
+            }
+            KeyCode::PageUp if self.screen == Screen::Help => {
+                self.help_scroll = self.help_scroll.saturating_sub(10);
+            }
             KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
+            KeyCode::PageDown => self.move_sel(10),
+            KeyCode::PageUp => self.move_sel(-10),
+            KeyCode::Home | KeyCode::Char('g') if self.screen == Screen::Help => {
+                self.help_scroll = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') if self.screen == Screen::Help => {
+                self.help_scroll = 24;
+            }
             KeyCode::Home | KeyCode::Char('g') => self.jump_edge(false),
             KeyCode::End | KeyCode::Char('G') => self.jump_edge(true),
             KeyCode::Char('a') => {
@@ -4120,14 +4229,23 @@ impl App {
     /// this one source of truth for both the card label and which bars to
     /// draw, so "live FFT" can never be shown over fake bars (or vice versa).
     pub fn spectrum_is_live(&self) -> bool {
-        self.spectrum
-            .as_ref()
-            .map(|s| s.spectrum_at(self.playback_position()).is_some())
-            .unwrap_or(false)
+        // AGENTS.md rule 3: paused/stopped must render flat silence, not
+        // frozen bars labelled "live FFT". The decoded bands stay cached
+        // across a pause, so the play state has to gate them here — this
+        // predicate drives both the label and which bars are drawn.
+        self.player.state == PlayState::Playing
+            && self
+                .spectrum
+                .as_ref()
+                .map(|s| s.spectrum_at(self.playback_position()).is_some())
+                .unwrap_or(false)
     }
 
     /// Real spectral bands at the current position, if decoded yet.
     pub fn live_spectrum(&self) -> Option<crate::spectrum::BandLevels> {
+        if self.player.state != PlayState::Playing {
+            return None;
+        }
         self.spectrum
             .as_ref()
             .and_then(|s| s.spectrum_at(self.playback_position()))

@@ -48,6 +48,35 @@ pub struct Config {
     pub mpris: MprisConfig,
     #[serde(default)]
     pub canvas: CanvasConfig,
+    /// Resolved config path (`--config` or the default). Set by `load`;
+    /// saves go back to this file, never silently to the default path.
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
+}
+
+/// Write a file that may hold credentials (config, module settings and
+/// storage): owner-only (0600) on Unix from creation, so there is no
+/// window where another local user can read it. Rewriting an existing
+/// file keeps its old mode, so chmod explicitly after writing too.
+pub(crate) fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(contents.as_bytes())?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -330,6 +359,7 @@ impl Default for Config {
             spectrum: SpectrumConfig::default(),
             mpris: MprisConfig::default(),
             canvas: CanvasConfig::default(),
+            config_path: None,
         }
     }
 }
@@ -346,17 +376,23 @@ impl Config {
                 .with_context(|| format!("cannot read {}", p.display()))?;
             cfg = toml::from_str(&txt).context("invalid config.toml")?;
         } else if path.is_none() {
-            // Write a default config on first launch.
+            // Write a default config on first launch (owner-only: it will
+            // eventually hold the session cookie).
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(&p, toml::to_string_pretty(&cfg).unwrap_or_default());
+            let _ = write_private(&p, &toml::to_string_pretty(&cfg).unwrap_or_default());
         }
+        cfg.config_path = Some(p);
         Ok(cfg)
     }
 
     /// Save, preserving anything we don't understand (typos, future keys):
-    /// our values overwrite, unknown keys survive.
+    /// our values overwrite, unknown keys survive. Writes back to the file
+    /// `load` read (respecting `--config`), owner-only on Unix.
     pub fn save(&self) -> Result<()> {
-        let p = config_dir().join("config.toml");
+        let p = self
+            .config_path
+            .clone()
+            .unwrap_or_else(|| config_dir().join("config.toml"));
         std::fs::create_dir_all(p.parent().unwrap())?;
         let mut table: toml::Table = std::fs::read_to_string(&p)
             .ok()
@@ -364,7 +400,7 @@ impl Config {
             .unwrap_or_default();
         let mine: toml::Table = toml::from_str(&toml::to_string(self)?).unwrap_or_default();
         merge_toml(&mut table, mine);
-        std::fs::write(&p, toml::to_string_pretty(&table)?)?;
+        write_private(&p, &toml::to_string_pretty(&table)?)?;
         Ok(())
     }
 }

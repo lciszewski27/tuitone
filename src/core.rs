@@ -32,6 +32,8 @@ impl Track {
     }
     pub fn duration_str(&self) -> String {
         match self.duration_secs {
+            // Long mixes/podcasts render as H:MM:SS, not a bare minute count.
+            Some(s) if s >= 3600 => format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60),
             Some(s) => format!("{}:{:02}", s / 60, s % 60),
             None => "--:--".into(),
         }

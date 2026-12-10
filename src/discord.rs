@@ -329,7 +329,14 @@ pub fn start(client_id: String) -> Sender<PresenceMsg> {
             }
             match rx.recv_timeout(Duration::from_secs(60)) {
                 Ok(msg) => {
-                    let clear = matches!(msg, PresenceMsg::Clear);
+                    // Record the new state BEFORE applying: if apply fails
+                    // we drop the client and reconnect re-applies `last` —
+                    // recording after success meant a failed Clear was lost
+                    // and the stale track resurrected on reconnect.
+                    last = match &msg {
+                        PresenceMsg::Clear => None,
+                        other => Some(other.clone()),
+                    };
                     let ok = client
                         .as_mut()
                         .map(|c| apply(c, &msg).is_ok())
@@ -337,11 +344,6 @@ pub fn start(client_id: String) -> Sender<PresenceMsg> {
                     if !ok {
                         client = None; // will reconnect + re-apply `last`
                         continue;
-                    }
-                    if clear {
-                        last = None;
-                    } else {
-                        last = Some(msg);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {

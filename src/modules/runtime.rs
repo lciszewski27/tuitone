@@ -661,12 +661,15 @@ impl JsModule {
         // per module call). A runaway engine thread may linger, the call
         // itself always returns.
         let (tx, rx) = std::sync::mpsc::channel();
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(self.timeout_secs);
         std::thread::spawn(move || {
             let _ = tx.send(run_on_current_thread(
                 &js_src,
                 &call_js,
                 settings_json.as_deref(),
                 storage_path.as_deref(),
+                deadline,
             ));
         });
         match rx.recv_timeout(std::time::Duration::from_secs(self.timeout_secs)) {
@@ -776,8 +779,19 @@ fn run_on_current_thread(
     call_js: &str,
     settings_json: Option<&str>,
     storage_path: Option<&std::path::Path>,
+    deadline: std::time::Instant,
 ) -> Result<serde_json::Value> {
     let rt = Runtime::new().context("cannot create QuickJS Runtime")?;
+    // Resource limits for untrusted JS (MODULES.md promises these): a
+    // 32 MiB heap + 1 MiB stack, and an interrupt handler that aborts
+    // evaluation at the deadline — without it the recv_timeout in run()
+    // only stops *waiting* while a runaway loop spins (and allocates)
+    // forever on its abandoned thread.
+    rt.set_memory_limit(32 * 1024 * 1024);
+    rt.set_max_stack_size(1024 * 1024);
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        std::time::Instant::now() >= deadline
+    })));
     let ctx = JsContext::full(&rt).context("cannot create QuickJS Context")?;
     ctx.with(|ctx| -> Result<serde_json::Value> {
         install_hosts(ctx.clone(), storage_path)?;
@@ -866,7 +880,11 @@ fn save_kv(path: Option<&std::path::Path>, map: &HashMap<String, String>) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(s) = serde_json::to_string_pretty(map) {
-        let _ = std::fs::write(p, s);
+        // Untrusted JS controls this map: cap total storage so a module
+        // cannot fill the disk (it is also rewritten on every set()).
+        if s.len() <= 1024 * 1024 {
+            let _ = crate::config::write_private(p, &s);
+        }
     }
 }
 
@@ -1226,8 +1244,18 @@ fn host_fetch(url: &str, req_json: &str) -> Result<String> {
             serde_json::Value::String(v.to_str().unwrap_or("").to_string()),
         );
     }
-    let bytes = resp.bytes().context("fetch: failed to read body")?;
-    if bytes.len() > 8 * 1024 * 1024 {
+    // Stream with an 8 MiB cap instead of buffering the whole body first:
+    // the URL is module-chosen, so an endless/chunked multi-GB response
+    // must not OOM the process before the size check ever runs.
+    const MAX_BODY: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read as _;
+        resp.take(MAX_BODY + 1)
+            .read_to_end(&mut bytes)
+            .context("fetch: failed to read body")?;
+    }
+    if bytes.len() as u64 > MAX_BODY {
         bail!("response body exceeds 8 MiB");
     }
     // Body as lossy UTF-8 (provider.js does JSON.parse/text on it anyway)

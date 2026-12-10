@@ -116,6 +116,16 @@ impl Player {
         if self.demo {
             return Ok(());
         }
+        // Reap a dead daemon instead of trusting the stale handle forever:
+        // a crashed mpv must be respawned on the next load, not error every
+        // subsequent command until the whole app restarts.
+        if let Some(child) = self.child.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.child = None;
+                self.current_url = None;
+                self.state = PlayState::Stopped;
+            }
+        }
         if self.child.is_some() {
             return Ok(());
         }
@@ -198,13 +208,29 @@ impl Player {
 
     async fn cmd(&self, command: Value) -> Result<Value> {
         let mut s = self.connect().await?;
-        let mut msg = serde_json::to_string(&json!({"command": command}))?;
+        // request_id matching (like cmd_batch): async event lines can
+        // arrive before the reply, and taking the first line misread
+        // events as command results (e.g. a phantom `pause=false`).
+        let mut msg = serde_json::to_string(&json!({"command": command, "request_id": 1}))?;
         msg.push('\n');
         s.write_all(msg.as_bytes()).await?;
         let mut r = BufReader::new(s);
-        let mut line = String::new();
-        r.read_line(&mut line).await?;
-        Ok(serde_json::from_str(&line).unwrap_or(Value::Null))
+        // A wedged daemon must fail fast, never freeze the event loop.
+        for _ in 0..32 {
+            let mut line = String::new();
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), r.read_line(&mut line))
+                .await
+                .context("mpv IPC timeout waiting for reply")??;
+            if n == 0 {
+                anyhow::bail!("mpv IPC closed connection");
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v.get("request_id").and_then(|x| x.as_u64()) == Some(1) {
+                    return Ok(v);
+                }
+            }
+        }
+        anyhow::bail!("mpv IPC: reply not found")
     }
 
     /// Run several commands over ONE IPC connection, matched back by
@@ -237,9 +263,12 @@ impl Player {
                 break;
             }
             let mut line = String::new();
-            match r.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+            // Per-read deadline: the line cap bounds count, not waiting.
+            match tokio::time::timeout(std::time::Duration::from_secs(2), r.read_line(&mut line))
+                .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(_)) => {}
             }
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 if let Some(id) = v.get("request_id").and_then(|x| x.as_u64()) {
@@ -417,6 +446,13 @@ impl Player {
 
     pub async fn toggle(&mut self) -> Result<()> {
         if self.demo {
+            // Nothing loaded (never played, or stopped): Space must not
+            // resurrect a phantom "Playing" state with no file behind it.
+            // Callers that want resume-after-restore reload via load().
+            if self.current_url.is_none() && !self.eof_reached {
+                self.state = PlayState::Stopped;
+                return Ok(());
+            }
             if self.eof_reached {
                 // Space at end-of-track restarts it, like real players.
                 self.position_secs = 0.0;
@@ -436,6 +472,12 @@ impl Player {
             let _ = self.cmd(json!(["set_property", "pause", false])).await;
             self.eof_reached = false;
             self.state = PlayState::Playing;
+            return Ok(());
+        }
+        if self.current_url.is_none() {
+            // No file loaded (stopped / daemon died): toggling pause on an
+            // idle mpv would flip our state to "Playing" over silence.
+            self.state = PlayState::Stopped;
             return Ok(());
         }
         self.ensure_started().await?;
@@ -485,6 +527,9 @@ impl Player {
         self.duration_secs = None;
         self.eof_reached = false;
         self.prev_file_loaded = false;
+        // Forget the loaded URL too: callers gate resume/reload on
+        // `current_url.is_none()`, and toggle() must not "play" silence.
+        self.current_url = None;
         if self.demo {
             self.state = PlayState::Stopped;
             return Ok(());
@@ -697,6 +742,23 @@ mod tests {
         assert_eq!(p.state, PlayState::Playing);
         assert_eq!(p.position_secs, 0.0);
         assert!(!p.eof_reached);
+    }
+
+    #[tokio::test]
+    async fn demo_stop_then_toggle_stays_stopped() {
+        let mut p = Player::new("mpv".into(), 80, true);
+        // Toggle with nothing ever loaded must not invent a Playing state.
+        p.toggle().await.unwrap();
+        assert_eq!(p.state, PlayState::Stopped);
+        p.load("file:///tone.flac", &Default::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(p.state, PlayState::Playing);
+        p.stop().await.unwrap();
+        assert_eq!(p.state, PlayState::Stopped);
+        assert!(p.current_url.is_none());
+        p.toggle().await.unwrap();
+        assert_eq!(p.state, PlayState::Stopped);
     }
 
     #[tokio::test]

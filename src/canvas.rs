@@ -516,6 +516,11 @@ fn apple_canvas(
 // ── Tidal videoCover ──────────────────────────────────────────────────
 
 fn is_uuid(s: &str) -> bool {
+    // ASCII first: a 36-byte string with a multibyte char would make the
+    // byte-range slicing below panic on a non-boundary.
+    if !s.is_ascii() {
+        return false;
+    }
     let ranges = [(0, 8), (9, 13), (14, 18), (19, 23), (24, 36)];
     s.len() == 36
         && ranges
@@ -796,11 +801,16 @@ fn pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
                     break;
                 };
                 let len = len as usize;
-                if i + len > buf.len() {
+                // checked_add: a crafted varint near usize::MAX would
+                // overflow `i + len` (debug panic / release wrap).
+                let Some(end) = i.checked_add(len) else {
+                    break;
+                };
+                if end > buf.len() {
                     break;
                 }
-                out.push((field, buf[i..i + len].to_vec()));
-                i += len;
+                out.push((field, buf[i..end].to_vec()));
+                i = end;
             }
             5 => i = i.saturating_add(4),
             _ => break,

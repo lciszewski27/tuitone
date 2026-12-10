@@ -858,7 +858,11 @@ impl YtMusic {
     }
 
     /// Recursively find `contents` arrays and extract musicResponsiveListItem entries.
-    fn parse_search(&self, v: &Value) -> SearchResults {
+    /// `kind` scopes the continuation token: a filtered response's token
+    /// belongs to that tab only. Sharing one token across all tabs (the old
+    /// behaviour) let e.g. the Songs token advance — and then exhaust —
+    /// the Albums tab with the wrong kind of page.
+    fn parse_search(&self, v: &Value, kind: Option<SearchKind>) -> SearchResults {
         let mut out = SearchResults::default();
         let mut video_tracks = Vec::new();
         let items = find_music_items(v);
@@ -878,24 +882,23 @@ impl YtMusic {
             }
         }
         out.tracks.extend(video_tracks);
-        // A single-shelf (type-filtered) response has exactly one token; the
-        // mixed response's first token is a best-effort fallback for all tabs.
+        // The continuation belongs to the tab this request was for (the
+        // unfiltered/mixed response counts as Tracks). Never copy it to
+        // other tabs: their next pages need their own tokens.
         if let Some(token) = find_continuation(v) {
-            for kind in [
-                SearchKind::Tracks,
-                SearchKind::Albums,
-                SearchKind::Artists,
-                SearchKind::Playlists,
-            ] {
-                out.continuations.set(kind, Some(token.clone()));
-            }
+            out.continuations
+                .set(kind.unwrap_or(SearchKind::Tracks), Some(token));
         }
         out
     }
 
     /// Next page of the current search (`continuation` from the previous
     /// response), used by the infinite scroll on every search tab.
-    async fn fetch_search_more(&self, continuation: &str) -> Result<SearchResults> {
+    async fn fetch_search_more(
+        &self,
+        continuation: &str,
+        kind: SearchKind,
+    ) -> Result<SearchResults> {
         let body = json!({
             "context": self.context(WEB_REMIX),
             "continuation": continuation,
@@ -911,7 +914,7 @@ impl YtMusic {
             .json()
             .await
             .context("failed to parse YTM continuation")?;
-        Ok(self.parse_search(&r))
+        Ok(self.parse_search(&r, Some(kind)))
     }
 
     /// One type-scoped (or unfiltered) search request.
@@ -934,7 +937,15 @@ impl YtMusic {
             .json()
             .await
             .context("failed to parse YTM response")?;
-        Ok(self.parse_search(&r))
+        let kind = match params {
+            Some(FILTER_ALBUM) => SearchKind::Albums,
+            Some(FILTER_ARTIST) => SearchKind::Artists,
+            Some(FILTER_COMMUNITY_PLAYLIST) | Some(FILTER_FEATURED_PLAYLIST) => {
+                SearchKind::Playlists
+            }
+            _ => SearchKind::Tracks,
+        };
+        Ok(self.parse_search(&r, Some(kind)))
     }
 
     /// Fetch an album/playlist/artist page and extract its song list.
@@ -1248,6 +1259,9 @@ impl YtMusic {
             return None;
         }
         let sts = self.signature_timestamp().await;
+        // Same invariant as player_response_with: never send a WEB player
+        // request without signatureTimestamp (guaranteed UNPLAYABLE).
+        sts?;
         let body = self.player_body(video_id, WEB_REMIX, sts);
         let r: Value = self
             .http
@@ -1299,19 +1313,19 @@ impl YtMusic {
     /// parameter with the transformed value (same transform yt-dlp
     /// applies to every format). Untransformed `n` URLs trickle at
     /// ~50 KB/s, which starves both mpv buffering and the spectrum
-    /// analyzer's download. No `n` (e.g. VISIONOS) = untouched, and
-    /// any failure keeps the original URL.
-    async fn transform_n_url(&self, url: &str) -> String {
+    /// analyzer's download, so a URL with `n` that cannot be rewritten
+    /// returns `None` and the caller tries the next candidate instead
+    /// of accepting the throttled stream. No `n` (e.g. VISIONOS) =
+    /// untouched.
+    async fn transform_n_url(&self, url: &str) -> Option<String> {
         let Ok(parsed) = reqwest::Url::parse(url) else {
-            return url.to_string();
+            return Some(url.to_string());
         };
         if !parsed.query_pairs().any(|(k, _)| k == "n") {
-            return url.to_string();
+            return Some(url.to_string());
         }
-        let Some(js) = self.player_js().await else {
-            return url.to_string();
-        };
-        rewrite_n(url, &js).unwrap_or_else(|| url.to_string())
+        let js = self.player_js().await?;
+        rewrite_n(url, &js)
     }
 
     /// Validate a candidate stream URL with a 1-byte range request
@@ -1347,6 +1361,16 @@ impl YtMusic {
         } else {
             None
         };
+        // AGENTS.md invariant: WEB clients must send signatureTimestamp.
+        // Without it YouTube answers UNPLAYABLE with no playbackTracking,
+        // so skip this client instead of sending a doomed request; the
+        // caller falls through to the next client / yt-dlp.
+        if client.use_signature_timestamp && sts.is_none() {
+            anyhow::bail!(
+                "{}: signatureTimestamp unavailable (player JS lookup failed)",
+                client.name
+            );
+        }
         let mut body = self.player_body(video_id, client, sts);
         let mut headers = self.headers_for(client);
         // Anonymous clients need visitorData continuity or YouTube
@@ -1373,26 +1397,42 @@ impl YtMusic {
             .await
             .with_context(|| format!("InnerTube {} bad JSON", client.name))?;
 
+        // Extract the history telemetry URL before any bail below: it is
+        // valid independently of playability/formats, and must survive to
+        // the yt-dlp/module fallback or the listen is silently lost.
+        let tracking = playback_tracking_from(&r);
+
         // playabilityStatus check (like PlayerResponse.playabilityStatus in core)
         let status = r["playabilityStatus"]["status"].as_str().unwrap_or("");
         if !status.eq_ignore_ascii_case("OK") {
             let reason = r["playabilityStatus"]["reason"]
                 .as_str()
                 .unwrap_or("unplayable");
+            if tracking.is_some() {
+                tracing::debug!(
+                    "{}: {status} ({reason}); keeping playbackTracking",
+                    client.name
+                );
+                return Ok((None, tracking));
+            }
             anyhow::bail!("{}: {status} ({reason})", client.name);
         }
 
         let sd = &r["streamingData"];
         if sd.is_null() {
+            if tracking.is_some() {
+                return Ok((None, tracking));
+            }
             anyhow::bail!("{}: no streamingData", client.name);
         }
         let expires_secs = sd["expiresInSeconds"]
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
             .or_else(|| sd["expiresInSeconds"].as_i64())
-            .unwrap_or(300);
-        let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_secs.max(60) * 1000;
-        let tracking = playback_tracking_from(&r);
+            .unwrap_or(300)
+            .clamp(60, 86_400);
+        let expires_at_ms =
+            chrono::Utc::now().timestamp_millis() + expires_secs.saturating_mul(1000);
         // Storyboard sprite spec for the animated canvas in Now Playing.
         let storyboard_spec = r["storyboards"]["playerStoryboardSpecRenderer"]["spec"]
             .as_str()
@@ -1432,10 +1472,19 @@ impl YtMusic {
         ciphered.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         // Direct URLs first, each probe-validated before mpv ever sees it.
+        // A format whose `n` could not be rewritten is skipped: the probe
+        // would pass but playback would crawl at throttled speed.
         for (_, f) in direct.iter().take(3) {
-            let url = self
+            let Some(url) = self
                 .transform_n_url(f["url"].as_str().unwrap_or_default())
-                .await;
+                .await
+            else {
+                tracing::debug!(
+                    "skipping untransformed-`n` URL from {} for {video_id}",
+                    client.name
+                );
+                continue;
+            };
             if self.probe_url(&url, client.user_agent).await {
                 let info = self.stream_info_from(
                     f,
@@ -1481,10 +1530,8 @@ impl YtMusic {
         }
         // No usable format from this client. Return the tracking URL anyway —
         // ArchiveTune reports the listen from the player response regardless of
-        // which path actually produced the audio.
-        if direct.is_empty() && ciphered.is_empty() {
-            anyhow::bail!("{}: no audio formats", client.name);
-        }
+        // which path actually produced the audio. (Bailing here used to
+        // discard `tracking`, silently breaking history sync.)
         Ok((None, tracking))
     }
 
@@ -1568,11 +1615,24 @@ impl MusicProvider for YtMusic {
             self.search_filtered(query, Some(FILTER_ARTIST)),
             self.search_filtered(query, Some(FILTER_COMMUNITY_PLAYLIST)),
         );
+        // If every parallel request failed (offline, 429, …) surface the
+        // error instead of an empty-but-Ok result the UI cannot tell from
+        // "no matches".
+        if mixed.is_err()
+            && songs.is_err()
+            && albums.is_err()
+            && artists.is_err()
+            && playlists.is_err()
+        {
+            let first = [&mixed, &songs, &albums, &artists, &playlists]
+                .into_iter()
+                .find_map(|r| r.as_ref().err().map(|e| format!("{e:#}")))
+                .unwrap_or_default();
+            anyhow::bail!("YouTube Music search failed: {first}");
+        }
         let mut out = SearchResults::default();
         // Per-tab continuation tokens come from the matching filtered search,
-        // so "scroll down" loads more of the right kind. The mixed response is
-        // a fallback when a filtered search failed.
-        let mut fallback_token = None;
+        // so "scroll down" loads more of the right kind.
         if let Ok(r) = songs.as_ref() {
             out.continuations.tracks = r.continuations.tracks.clone();
         }
@@ -1595,8 +1655,11 @@ impl MusicProvider for YtMusic {
             out.playlists.extend(r.playlists);
         }
         if let Ok(r) = mixed {
-            if let Some(t) = r.continuations.tracks.clone() {
-                fallback_token = Some(t);
+            // Mixed token is a Tracks token only; never lend it to other
+            // tabs (their filtered token is absent when that search failed,
+            // and a wrong-kind page would exhaust the tab).
+            if out.continuations.tracks.is_none() {
+                out.continuations.tracks = r.continuations.tracks.clone();
             }
             out.tracks.extend(r.tracks);
             out.albums.extend(r.albums);
@@ -1613,17 +1676,6 @@ impl MusicProvider for YtMusic {
                 if let Some(t) = r.continuations.playlists {
                     out.continuations.playlists = Some(t);
                 }
-            }
-        }
-        // Fill any tab whose filtered search errored with the mixed token.
-        for kind in [
-            SearchKind::Tracks,
-            SearchKind::Albums,
-            SearchKind::Artists,
-            SearchKind::Playlists,
-        ] {
-            if out.continuations.get(kind).is_none() {
-                out.continuations.set(kind, fallback_token.clone());
             }
         }
         dedupe(&mut out);
@@ -1672,8 +1724,8 @@ impl MusicProvider for YtMusic {
             .context("failed to parse artist page response")?;
         Ok(parse_artist_releases(&r))
     }
-    async fn search_more(&self, _kind: SearchKind, continuation: &str) -> Result<SearchResults> {
-        self.fetch_search_more(continuation).await
+    async fn search_more(&self, kind: SearchKind, continuation: &str) -> Result<SearchResults> {
+        self.fetch_search_more(continuation, kind).await
     }
     async fn suggestions(&self, query: &str) -> Result<Suggestions> {
         self.fetch_suggestions(query).await
@@ -1925,6 +1977,11 @@ fn pick_best_track<'a>(candidates: &'a [Track], want: &Track) -> Option<&'a Trac
                 && (artist.contains(&want_artist) || want_artist.contains(&artist))
             {
                 score += 30;
+            } else if !artist.is_empty() {
+                // Wrong artist: a title-only/containment match (55) must
+                // not reach the threshold and mis-attribute the listen
+                // (e.g. any "*Intro*" for a wanted "Intro").
+                score -= 50;
             }
         }
         if let (Some(w), Some(got)) = (want.duration_secs, c.duration_secs) {
@@ -2126,7 +2183,12 @@ fn thumb(item: &Value) -> Option<String> {
 fn largest_thumb(ts: &Value) -> Option<String> {
     let arr = ts.as_array()?;
     arr.iter()
-        .max_by_key(|t| t["width"].as_u64().unwrap_or(0) * t["height"].as_u64().unwrap_or(0))
+        .max_by_key(|t| {
+            t["width"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_mul(t["height"].as_u64().unwrap_or(0))
+        })
         .and_then(|t| t["url"].as_str())
         .map(str::to_string)
 }
@@ -2431,17 +2493,26 @@ fn play_label(item: &Value) -> Option<String> {
 }
 
 fn parse_mmss(s: &str) -> Option<u32> {
+    // Accepts M:SS and H:MM:SS (long mixes/podcasts). Every part after the
+    // first must be < 60; arithmetic is checked so a hostile/broken server
+    // payload cannot overflow-panic a background task in debug builds.
     let s = s.trim();
-    let mut it = s.split(':');
-    let a: u32 = it.next()?.trim().parse().ok()?;
-    let b: u32 = it.next()?.trim().parse().ok()?;
-    if it.next().is_some() {
-        return None;
+    let mut parts = s.split(':');
+    let mut total: u32 = parts.next()?.trim().parse().ok()?;
+    let mut seen_colon = false;
+    for part in parts {
+        let v: u32 = part.trim().parse().ok()?;
+        if v >= 60 {
+            return None;
+        }
+        seen_colon = true;
+        total = total.checked_mul(60)?.checked_add(v)?;
     }
-    if b >= 60 {
-        return None;
+    if seen_colon {
+        Some(total)
+    } else {
+        None
     }
-    Some(a * 60 + b)
 }
 
 /// Albums/EPs/Singles from an artist browse page: the carousel shelves
@@ -2896,7 +2967,7 @@ mod tests {
                 }
             ]
         });
-        let res = yt.parse_search(&resp);
+        let res = yt.parse_search(&resp, None);
         assert_eq!(res.tracks.len(), 2);
         assert_eq!(res.tracks[0].id, "sng12345678");
         assert_eq!(res.tracks[1].id, "vid12345678");
@@ -2978,6 +3049,65 @@ mod tests {
         } }] });
         assert_eq!(find_continuation(&legacy).as_deref(), Some("LEGACY456"));
         assert_eq!(find_continuation(&json!({ "contents": [] })), None);
+    }
+
+    #[test]
+    fn parse_search_scopes_continuation_to_one_kind() {
+        let yt = YtMusic::new(
+            "en".into(),
+            "US",
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+            String::new(),
+            10,
+        )
+        .unwrap();
+        let resp = json!({
+            "contents": [{ "musicShelfRenderer": { "contents": [
+                { "continuationItemRenderer": { "continuationEndpoint": {
+                    "continuationCommand": { "token": "ALBUMTOK", "request": "CONTINUATION_REQUEST_TYPE_BROWSE" }
+                } } }
+            ] } }]
+        });
+        let res = yt.parse_search(&resp, Some(SearchKind::Albums));
+        assert_eq!(res.continuations.get(SearchKind::Albums), Some("ALBUMTOK"));
+        // No other tab may borrow the albums token.
+        assert_eq!(res.continuations.get(SearchKind::Tracks), None);
+        assert_eq!(res.continuations.get(SearchKind::Artists), None);
+        assert_eq!(res.continuations.get(SearchKind::Playlists), None);
+    }
+
+    #[test]
+    fn parse_mmss_accepts_hours_and_rejects_overflow() {
+        assert_eq!(parse_mmss("4:05"), Some(245));
+        assert_eq!(parse_mmss("1:02:03"), Some(3723));
+        assert_eq!(parse_mmss(" 2:00:00 "), Some(7200));
+        assert_eq!(parse_mmss("1:60"), None);
+        assert_eq!(parse_mmss("1:99:00"), None);
+        assert_eq!(parse_mmss("71582789:00"), None);
+        assert_eq!(parse_mmss("42"), None);
+        assert_eq!(parse_mmss(""), None);
+    }
+
+    #[test]
+    fn pick_best_track_rejects_wrong_artist_title_match() {
+        let want = Track {
+            title: "Intro".into(),
+            artists: vec!["Metallica".into()],
+            ..Default::default()
+        };
+        let candidates = vec![Track {
+            id: "other".into(),
+            title: "Intro".into(),
+            artists: vec!["Some Other Band".into()],
+            ..Default::default()
+        }];
+        assert!(pick_best_track(&candidates, &want).is_none());
     }
 
     #[test]

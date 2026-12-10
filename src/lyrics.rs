@@ -385,9 +385,35 @@ struct TtmlPart {
     bg: bool,
 }
 
+/// ASCII case-insensitive search returning an offset into `haystack`.
+/// Unlike searching a `to_lowercase()` copy (whose byte indices shift
+/// for characters like `İ` whose lowercase form is longer), the offset
+/// is always valid for the original string: matches start/end at ASCII
+/// bytes, which are char boundaries in UTF-8.
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn rfind_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).rposition(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Collect timed parts of a `<p>` body, recursing one level for
 /// backing-vocal spans (`x-bg` role).
-fn collect_ttml_parts(body: &str, bg: bool, out: &mut Vec<TtmlPart>) {
+fn collect_ttml_parts(body: &str, bg: bool, out: &mut Vec<TtmlPart>, depth: usize) {
+    // Deeply nested spans in hostile TTML must not overflow the stack
+    // (this runs on the UI thread; a stack overflow aborts the process).
+    if depth > 64 {
+        return;
+    }
     let mut rest = body;
     loop {
         let Some(open) = rest.find('<') else {
@@ -516,7 +542,7 @@ fn collect_ttml_parts(body: &str, bg: bool, out: &mut Vec<TtmlPart>) {
             rest = rest_after;
             if inner.contains('<') {
                 // Nested spans (e.g. backing vocals wrapping timed spans).
-                collect_ttml_parts(&inner, is_bg, out);
+                collect_ttml_parts(&inner, is_bg, out, depth + 1);
             } else {
                 let text = decode_entities(&inner);
                 if !text.is_empty() || begin.is_some() {
@@ -534,10 +560,10 @@ fn collect_ttml_parts(body: &str, bg: bool, out: &mut Vec<TtmlPart>) {
         if !self_closing {
             // Find matching close tag roughly: scan for </name>.
             let close_tag = format!("</{name}");
-            if let Some(pos) = rest.to_lowercase().find(&close_tag) {
+            if let Some(pos) = find_ascii_ci(rest, &close_tag) {
                 if let Some(end) = rest[pos..].find('>') {
                     let inner = rest[..pos].to_string();
-                    collect_ttml_parts(&inner, bg, out);
+                    collect_ttml_parts(&inner, bg, out, depth + 1);
                     rest = &rest[pos + end + 1..];
                     continue;
                 }
@@ -550,6 +576,11 @@ fn collect_ttml_parts(body: &str, bg: bool, out: &mut Vec<TtmlPart>) {
 /// Syllable `<span>`s glued without whitespace merge into one word
 /// (`fan`+`ta`+`sy?` → `fantasy?`); `x-bg` spans become backing vocals.
 pub fn parse_ttml(xml: &str) -> Vec<LrcLine> {
+    // Remote/module-supplied TTML is unbounded by construction; real
+    // lyric files are far below this. Reject absurd inputs up front.
+    if xml.len() > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
     let Some(body_open) = xml.find("<body") else {
         return Vec::new();
     };
@@ -557,17 +588,13 @@ pub fn parse_ttml(xml: &str) -> Vec<LrcLine> {
         return Vec::new();
     };
     let mut rest = &xml[body_open + tag_end + 1..];
-    if let Some(end) = rest.to_lowercase().rfind("</body>") {
+    if let Some(end) = rfind_ascii_ci(rest, "</body>") {
         rest = &rest[..end];
     }
     let mut out = Vec::new();
     // Iterate top-level <p> elements.
     let mut scan = rest;
-    loop {
-        let lower = scan.to_lowercase();
-        let Some(p_open) = lower.find("<p") else {
-            break;
-        };
+    while let Some(p_open) = find_ascii_ci(scan, "<p") {
         // Make sure it is really a <p> tag (not e.g. <param>).
         let after_p = &scan[p_open + 2..];
         let next_ch = after_p.chars().next().unwrap_or(' ');
@@ -593,8 +620,7 @@ pub fn parse_ttml(xml: &str) -> Vec<LrcLine> {
             .and_then(parse_ttml_time);
         let mut inner = &after_p[tag_end_rel + 1..];
         // Find matching </p> (no nested <p> in practice).
-        let inner_lower = inner.to_lowercase();
-        let Some(p_close) = inner_lower.find("</p>") else {
+        let Some(p_close) = find_ascii_ci(inner, "</p>") else {
             break;
         };
         let p_body = &inner[..p_close];
@@ -603,7 +629,7 @@ pub fn parse_ttml(xml: &str) -> Vec<LrcLine> {
 
         // Collect parts (POP markers delimit one nesting level — here unused).
         let mut parts: Vec<TtmlPart> = Vec::new();
-        collect_ttml_parts(p_body, false, &mut parts);
+        collect_ttml_parts(p_body, false, &mut parts, 0);
 
         let mut words: Vec<SynWord> = Vec::new();
         let mut backing_bits: Vec<String> = Vec::new();
@@ -1156,6 +1182,17 @@ mod tests {
         // current_word helper.
         assert_eq!(current_word(&lines[0], 0.5).unwrap(), 1);
         assert_eq!(current_word(&lines[0], 0.0).unwrap(), 0);
+    }
+
+    #[test]
+    fn ttml_turkish_dotted_capital_survives() {
+        // 'İ' lowercases to a longer byte sequence; offsets taken from a
+        // to_lowercase() copy used to slice the original mid-character
+        // (panic) or at the wrong place. Must parse cleanly.
+        let xml = "<tt><body><div>\u{130}stanbul <p begin=\"0.000\" end=\"1.000\"><span begin=\"0.000\" end=\"1.000\">merhaba</span></p></div></body></tt>";
+        let lines = parse_ttml(xml);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.contains("merhaba"));
     }
 
     #[test]
