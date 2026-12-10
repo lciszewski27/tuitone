@@ -14,6 +14,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   libchafa; `Picker::halfblocks()` replaces the removed `from_fontsize`
   fallback), GitHub Actions bumped (checkout v7, upload-artifact v7,
   download-artifact v8, action-gh-release v3), plus a full `cargo update`.
+  Second grouped round: `zbus` 5→6 (`service` feature for the interface
+  macro, `RequestNameFlags::DO_NOT_QUEUE`, `zbus::Variant`/`ObjectPath`
+  replace the deprecated `zvariant` aliases), `toml` 0.8→1,
+  `discord-rich-presence` 0.2→1.1 (`DiscordIpcClient::new` is now
+  infallible), `crossterm` 0.28→0.29, `base64` 0.22→0.23, `sha2`/`md-5`
+  0.10→0.11 (all hashes now on digest 0.11); `enumflags2` dropped.
 
 ### Fixed
 - Ctrl+C now quits as documented (previously it cleared the queue on the

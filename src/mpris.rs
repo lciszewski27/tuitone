@@ -257,7 +257,9 @@ pub async fn probe(enabled: bool) -> Vec<String> {
 mod platform {
     use super::*;
     use std::collections::HashMap as StdMap;
-    use zbus::zvariant::{ObjectPath, Value};
+    // zbus 6: zvariant re-exports are deprecated; the types live at the
+    // crate root now (Value -> Variant).
+    use zbus::{ObjectPath, Variant as Value};
 
     pub fn start(cmd_tx: tokio::sync::mpsc::UnboundedSender<MediaCommand>) -> MprisService {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
@@ -372,9 +374,10 @@ mod platform {
     /// We request `DoNotQueue` only — no replacement in either direction —
     /// so concurrent instances coexist under distinct names.
     async fn acquire_name(conn: &zbus::Connection) -> bool {
-        use enumflags2::BitFlags;
         use zbus::fdo::{RequestNameFlags, RequestNameReply};
-        let flags = BitFlags::from(RequestNameFlags::DoNotQueue);
+        // zbus 6: RequestNameFlags is a bitflags! struct (SCREAMING consts)
+        // and request_name_with_flags takes it directly — no wrapper.
+        let flags = RequestNameFlags::DO_NOT_QUEUE;
         let owned = |r: &RequestNameReply| {
             matches!(
                 r,

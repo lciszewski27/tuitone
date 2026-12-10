@@ -260,33 +260,33 @@ pub fn probe(client_id: &str) -> Vec<String> {
         }
     }
     use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
-    match DiscordIpcClient::new(client_id.trim()) {
-        Ok(mut c) => match c.connect() {
-            Ok(()) => {
-                out.push("connect: OK (socket + handshake sent)".into());
-                let (start, end) = timestamps(0.0, Some(200.0));
-                let test = PresenceMsg::NowPlaying {
-                    title: "tuitone connection test".into(),
-                    artist: "if you see this, RPC works".into(),
-                    album: None,
-                    url: None,
-                    cover_url: None,
-                    start_epoch: start,
-                    end_epoch: end,
-                    paused: false,
-                };
-                let set_ok = apply(&mut c, &test).is_ok();
-                let _ = c.clear_activity();
-                let _ = c.close();
-                if set_ok {
-                    out.push("activity: OK — test status was set and cleared".into());
-                } else {
-                    out.push("activity: FAILED — Discord rejected the update (wrong Application ID? Activity Status disabled in Discord Settings → Activity Privacy?)".into());
-                }
+    // discord-rich-presence 1.x: new() is infallible (generic client_id),
+    // failures surface from connect().
+    let mut c = DiscordIpcClient::new(client_id.trim());
+    match c.connect() {
+        Ok(()) => {
+            out.push("connect: OK (socket + handshake sent)".into());
+            let (start, end) = timestamps(0.0, Some(200.0));
+            let test = PresenceMsg::NowPlaying {
+                title: "tuitone connection test".into(),
+                artist: "if you see this, RPC works".into(),
+                album: None,
+                url: None,
+                cover_url: None,
+                start_epoch: start,
+                end_epoch: end,
+                paused: false,
+            };
+            let set_ok = apply(&mut c, &test).is_ok();
+            let _ = c.clear_activity();
+            let _ = c.close();
+            if set_ok {
+                out.push("activity: OK — test status was set and cleared".into());
+            } else {
+                out.push("activity: FAILED — Discord rejected the update (wrong Application ID? Activity Status disabled in Discord Settings → Activity Privacy?)".into());
             }
-            Err(e) => out.push(format!("connect: FAILED ({e})")),
-        },
-        Err(e) => out.push(format!("client: FAILED ({e})")),
+        }
+        Err(e) => out.push(format!("connect: FAILED ({e})")),
     }
     out.push(
         "note: Discord Settings → Activity Privacy needs “Display current activity” ON".into(),
@@ -305,22 +305,18 @@ pub fn start(client_id: String) -> Sender<PresenceMsg> {
         loop {
             // (Re)connect when needed.
             if client.is_none() {
-                match DiscordIpcClient::new(&client_id) {
-                    Ok(mut c) => match c.connect() {
-                        Ok(()) => {
-                            client = Some(c);
-                            // Re-apply the last known state after a reconnect.
-                            if let Some(m) = last.clone() {
-                                if let Some(c) = client.as_mut() {
-                                    let _ = apply(c, &m);
-                                }
+                // 1.x: new() is infallible; connect() surfaces failures.
+                let mut c = DiscordIpcClient::new(&client_id);
+                match c.connect() {
+                    Ok(()) => {
+                        client = Some(c);
+                        // Re-apply the last known state after a reconnect.
+                        if let Some(m) = last.clone() {
+                            if let Some(c) = client.as_mut() {
+                                let _ = apply(c, &m);
                             }
                         }
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_secs(30));
-                            continue;
-                        }
-                    },
+                    }
                     Err(_) => {
                         std::thread::sleep(Duration::from_secs(30));
                         continue;
