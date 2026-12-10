@@ -28,7 +28,7 @@ discord-rich-presence = "0.2"
 crossterm = "0.28"
 rquickjs = { version = "0.9", features = ["full"] }
 zip = "2"
-sha1 = "0.10"
+sha1 = "0.11"
 sha2 = "0.10"
 md-5 = "0.10"
 regex = "1"
