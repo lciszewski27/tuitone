@@ -4,9 +4,15 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    # One grouped PR for the whole Rust dependency tree instead of a PR
+    # per crate: reviewed and merged as a single unit.
+    groups:
+      all-dependencies:
+        patterns: ["*"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    groups:
+      all-dependencies:
+        patterns: ["*"]
