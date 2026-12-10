@@ -108,7 +108,12 @@ pub fn load_arch_bytes(bytes: &[u8], source: Option<PathBuf>) -> Result<Installe
 
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
-        let name = f.name().to_string();
+        // zip 9: name() is fallible (invalid UTF-8/encoding in a hostile
+        // archive is an error, not a lossy string).
+        let name = f
+            .name()
+            .context("invalid entry name in package")?
+            .into_owned();
         // Reject directories, nested paths, duplicates
         if f.is_dir() || name.contains('/') || name.contains('\\') {
             bail!("forbidden entry in package: {name}");

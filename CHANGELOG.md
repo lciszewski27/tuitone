@@ -6,6 +6,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Changed
+- Dependencies updated (Dependabot round): `zip` 2→9, `rquickjs` 0.9→0.15
+  (`Ctx::drain_jobs` replaces `execute_pending_job`), `sha1` 0.10→0.11
+  (digest 0.11), GitHub Actions bumped (checkout v7, upload-artifact v7,
+  download-artifact v8, action-gh-release v3), plus a full `cargo update`.
+  `ratatui` stays on 0.29 until `ratatui-image` ships a 0.30-compatible
+  release (its protocols are typed over ratatui 0.29 buffers).
+
 ### Fixed
 - Ctrl+C now quits as documented (previously it cleared the queue on the
   Queue screen and typed "c" into the search box); other Ctrl+key combos

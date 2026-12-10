@@ -19,6 +19,9 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# ratatui stays on 0.29: ratatui-image 8 (latest) requires ^0.29 and its
+# image protocols are typed over ratatui 0.29 buffers. Revisit when
+# ratatui-image ships a 0.30-compatible release (dependabot PR #9).
 ratatui = "0.29"
 ratatui-image = "8"
 image = "0.25"
@@ -26,9 +29,9 @@ symphonia = { version = "0.6", default-features = false, features = ["aac", "fla
 symphonia-opus = "0.1"
 discord-rich-presence = "0.2"
 crossterm = "0.28"
-rquickjs = { version = "0.9", features = ["full"] }
-zip = "2"
-sha1 = "0.10"
+rquickjs = { version = "0.15", features = ["full"] }
+zip = "9"
+sha1 = "0.11"
 sha2 = "0.10"
 md-5 = "0.10"
 regex = "1"

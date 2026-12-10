@@ -961,7 +961,11 @@ fn install_hosts(ctx: rquickjs::Ctx, storage_path: Option<&std::path::Path>) -> 
             move |algorithm: String, value: String| -> Result<String, rquickjs::Error> {
                 match algorithm.as_str() {
                     "sha256" => Ok(hex::encode(sha2::Sha256::digest(value.as_bytes()))),
-                    "sha1" => Ok(hex::encode(sha1::Sha1::digest(value.as_bytes()))),
+                    // sha1 0.11 sits on digest 0.11 while sha2/md5 remain
+                    // on digest 0.10 — qualify through sha1's own re-export.
+                    "sha1" => Ok(hex::encode(<sha1::Sha1 as sha1::Digest>::digest(
+                        value.as_bytes(),
+                    ))),
                     "md5" => Ok(hex::encode(md5::Md5::digest(value.as_bytes()))),
                     _ => Err(rquickjs::Error::Exception),
                 }
@@ -1093,7 +1097,9 @@ fn install_hosts(ctx: rquickjs::Ctx, storage_path: Option<&std::path::Path>) -> 
             // Invoke the callback (errors are surfaced through the Promise anyway)
             let c = func.ctx().clone();
             let _ = func.call::<_, Value>(());
-            let _ = c.execute_pending_job();
+            // rquickjs 0.15: Ctx::execute_pending_job is gone;
+            // drain_jobs() is the public replacement.
+            let _ = c.drain_jobs();
             Ok(1)
         },
     )
