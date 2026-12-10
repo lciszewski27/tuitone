@@ -23,7 +23,7 @@ serde_json = "1"
 # image protocols are typed over ratatui 0.29 buffers. Revisit when
 # ratatui-image ships a 0.30-compatible release (dependabot PR #9).
 ratatui = "0.29"
-ratatui-image = "8"
+ratatui-image = "12"
 image = "0.25"
 symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "mp3", "vorbis", "pcm", "isomp4", "mkv", "ogg", "wav"] }
 symphonia-opus = "0.1"
