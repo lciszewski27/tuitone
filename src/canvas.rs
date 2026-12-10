@@ -22,6 +22,11 @@ AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 pub const MAX_FRAMES: usize = 36;
 /// Playback cadence for extracted video frames (ffmpeg `fps=6`).
 pub const FRAME_MS: u64 = 167;
+/// Extracted frame edge in pixels. The cover pane is typically
+/// ~240–320 px on screen; the old 480² frames cost ~2.3× the encode/
+/// transmit work per frame for no visible gain (a major part of the
+/// old canvas lag, together with building protocols on the UI thread).
+pub const CANVAS_PX: u32 = 320;
 
 pub type Frames = Vec<Arc<image::DynamicImage>>;
 
@@ -1005,7 +1010,10 @@ fn gif_frames(bytes: &[u8]) -> Frames {
         .take(MAX_FRAMES)
         .filter_map(|f| f.ok())
         .map(|frame| {
-            Arc::new(image::DynamicImage::ImageRgba8(frame.buffer().clone()).thumbnail(480, 480))
+            Arc::new(
+                image::DynamicImage::ImageRgba8(frame.buffer().clone())
+                    .thumbnail(CANVAS_PX, CANVAS_PX),
+            )
         })
         .collect()
 }
@@ -1029,7 +1037,9 @@ fn ffmpeg_frames(url: &str) -> Frames {
             "-i",
             url,
             "-vf",
-            "fps=6,scale=480:480:force_original_aspect_ratio=decrease,pad=480:480:(ow-iw)/2:(oh-ih)/2",
+            &format!(
+                "fps=6,scale={CANVAS_PX}:{CANVAS_PX}:force_original_aspect_ratio=decrease,pad={CANVAS_PX}:{CANVAS_PX}:(ow-iw)/2:(oh-ih)/2"
+            ),
             "-frames:v",
             &MAX_FRAMES.to_string(),
         ])
@@ -1055,7 +1065,7 @@ fn ffmpeg_frames(url: &str) -> Frames {
     let frames: Frames = paths
         .iter()
         .filter_map(|p| image::ImageReader::open(p).ok()?.decode().ok())
-        .map(|img| Arc::new(img.thumbnail(480, 480)))
+        .map(|img| Arc::new(img.thumbnail(CANVAS_PX, CANVAS_PX)))
         .collect();
     let _ = std::fs::remove_dir_all(&dir);
     frames

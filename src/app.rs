@@ -285,6 +285,13 @@ pub struct BrowseImageSlot {
 pub struct CanvasSlot {
     pub key: Option<String>,
     pub frames: Vec<std::sync::Arc<image::DynamicImage>>,
+    /// Pre-built image protocols per frame (built on the fetch thread),
+    /// parallel to `frames`. `proto` holds the currently displayed
+    /// frame's protocol; tick swaps protocols instead of re-encoding
+    /// an image on the UI thread every 167 ms (that re-encode — clone +
+    /// resize + PNG/sixel encode of a 480×480 frame, several times a
+    /// second — was the canvas lag).
+    pub protos: Vec<Option<ratatui_image::protocol::StatefulProtocol>>,
     pub idx: usize,
     pub proto: Option<ratatui_image::protocol::StatefulProtocol>,
     pub last_swap: std::time::Instant,
@@ -296,6 +303,7 @@ impl Default for CanvasSlot {
         Self {
             key: None,
             frames: Vec::new(),
+            protos: Vec::new(),
             idx: 0,
             proto: None,
             last_swap: std::time::Instant::now(),
@@ -2109,6 +2117,7 @@ impl App {
         if let Ok(mut s) = self.canvas.lock() {
             s.key = None;
             s.frames.clear();
+            s.protos.clear();
             s.proto = None;
             s.idx = 0;
         }
@@ -2145,9 +2154,24 @@ impl App {
         {
             return;
         }
-        slot.idx = (slot.idx + 1) % slot.frames.len();
+        // Swap pre-built protocols (no image clone/encode here — that
+        // happened once per frame on the fetch thread). The outgoing
+        // protocol goes back into its cache slot for the next loop.
+        let prev = slot.idx.min(slot.frames.len() - 1);
+        let next = (prev + 1) % slot.frames.len();
+        if slot.protos.len() != slot.frames.len() {
+            // Frames were replaced without rebuilding the cache (should
+            // not happen — kick_canvas rebuilds both); fall back to a
+            // fresh protocol for this frame only.
+            slot.protos = (0..slot.frames.len()).map(|_| None).collect();
+        }
+        if slot.protos[next].is_none() {
+            slot.protos[next] = Some(crate::cover::make_protocol(&slot.frames[next]));
+        }
+        slot.protos[prev] = slot.proto.take();
+        slot.proto = slot.protos[next].take();
+        slot.idx = next;
         slot.last_swap = std::time::Instant::now();
-        slot.proto = Some(crate::cover::make_protocol(&slot.frames[slot.idx]));
     }
 
     /// Start (or keep) the canvas animation for a track: resolves a
@@ -2169,6 +2193,7 @@ impl App {
             }
             slot.key = Some(key.clone());
             slot.frames.clear();
+            slot.protos.clear();
             slot.proto = None;
             slot.idx = 0;
             slot.frame_ms = 350;
@@ -2207,12 +2232,20 @@ impl App {
             if frames.len() < 2 {
                 return;
             }
+            // Build every frame's protocol HERE (fetch thread), so the
+            // UI thread never encodes an image when the animation ticks.
+            let protos: Vec<Option<ratatui_image::protocol::StatefulProtocol>> = frames
+                .iter()
+                .map(|f| Some(crate::cover::make_protocol(f)))
+                .collect();
             if let Ok(mut s) = slot.lock() {
                 if s.key.as_deref() == Some(key.as_str()) {
                     s.idx = 0;
                     s.frame_ms = frame_ms;
                     s.last_swap = std::time::Instant::now();
-                    s.proto = Some(crate::cover::make_protocol(&frames[0]));
+                    let mut protos = protos;
+                    s.proto = protos.first_mut().and_then(|p| p.take());
+                    s.protos = protos;
                     s.frames = frames;
                 }
             }
@@ -4757,6 +4790,45 @@ mod tests {
         assert!(app.lyrics.as_ref().unwrap().text.contains("plain version"));
         assert!(app.lyrics_lines.iter().all(|l| !l.text.contains("Unison")));
         assert!(app.status.contains("lrclib"), "status: {}", app.status);
+    }
+
+    #[tokio::test]
+    async fn canvas_tick_cycles_cached_protocols_without_rebuilding() {
+        // The tick must swap pre-built protocols (putting the outgoing
+        // one back into its cache slot), never encode a new protocol
+        // per frame on the UI thread — that was the canvas lag.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.player.state = PlayState::Playing;
+        let frames: Vec<std::sync::Arc<image::DynamicImage>> = (0..3)
+            .map(|_| std::sync::Arc::new(image::DynamicImage::new_rgba8(8, 8)))
+            .collect();
+        {
+            let mut slot = app.canvas.lock().unwrap();
+            slot.key = Some("k".into());
+            slot.proto = Some(crate::cover::make_protocol(&frames[0]));
+            slot.frames = frames;
+            slot.protos = (0..3).map(|_| None).collect();
+            slot.frame_ms = 0;
+            slot.idx = 0;
+            slot.last_swap = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
+        app.tick_canvas();
+        {
+            let slot = app.canvas.lock().unwrap();
+            assert_eq!(slot.idx, 1);
+            assert!(slot.proto.is_some(), "frame 1 protocol shown");
+            assert!(slot.protos[0].is_some(), "frame 0 protocol cached back");
+            assert!(slot.protos[1].is_none(), "frame 1 protocol taken out");
+            assert!(slot.protos[2].is_none());
+        }
+        app.tick_canvas();
+        app.tick_canvas();
+        let slot = app.canvas.lock().unwrap();
+        assert_eq!(slot.idx, 0, "wraps around the loop");
+        assert!(slot.proto.is_some());
+        // All three frames now have cached protocols (one held in proto).
+        let cached = slot.protos.iter().filter(|p| p.is_some()).count();
+        assert_eq!(cached, 2, "two cached + one active = all frames built once");
     }
 
     #[test]
