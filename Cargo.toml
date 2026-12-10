@@ -27,7 +27,7 @@ image = "0.25"
 symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "mp3", "vorbis", "pcm", "isomp4", "mkv", "ogg", "wav"] }
 symphonia-opus = "0.1"
 discord-rich-presence = "0.2"
-crossterm = "0.28"
+crossterm = "0.29"
 rquickjs = { version = "0.15", features = ["full"] }
 zip = "9"
 sha1 = "0.11"
