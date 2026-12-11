@@ -6,6 +6,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
 ### Changed
 - Dependencies updated (Dependabot round): `zip` 2→9, `rquickjs` 0.9→0.15
   (`Ctx::drain_jobs` replaces `execute_pending_job`), `sha1` 0.10→0.11
@@ -20,8 +22,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `discord-rich-presence` 0.2→1.1 (`DiscordIpcClient::new` is now
   infallible), `crossterm` 0.28→0.29, `base64` 0.22→0.23, `sha2`/`md-5`
   0.10→0.11 (all hashes now on digest 0.11); `enumflags2` dropped.
+- Dependabot now groups all updates into a single PR per ecosystem
+  instead of one PR per crate.
 
 ### Fixed
+- Animated-canvas lag: frame image protocols are now built once on the
+  fetch thread and swapped from a cache (previously each 167 ms tick
+  cloned and re-encoded a 480×480 frame on the UI thread); extracted
+  frames shrink to 320×320, matching the on-screen pane size.
 - Ctrl+C now quits as documented (previously it cleared the queue on the
   Queue screen and typed "c" into the search box); other Ctrl+key combos
   no longer trigger bare-letter commands.
