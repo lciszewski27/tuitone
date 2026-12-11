@@ -30,7 +30,7 @@ tuitone plays YouTube Music out of the box — no account needed, no window ever
 *   🎛️ **Desktop media controls (MPRIS, Linux):** `org.mpris.MediaPlayer2.tuitone` on the session bus — GNOME/KDE widgets, media keys and `playerctl` can play/pause/skip/seek/set volume/quit, with full metadata and spec-shaped `PropertiesChanged` signals. Diagnose with `tuitone mpris`.
 *   💬 **Discord Rich Presence (optional):** *Listening to* with track, artist, album art, live progress and an “Open in YouTube Music” button — needs a free client ID from the Discord Developer Portal. `tuitone discord` diagnoses the whole setup.
 *   🔒 **Optional Google login (ArchiveTune-style):** paste a YTM cookie (`LOGIN_INFO` + `SAPISID`, SAPISIDHASH-signed) or OAuth token to unlock a personalized *For you* feed, search suggestions/recommendations, and **history sync** — listens land in your YouTube Music history after 30 s, even for module streams. Expired sessions are detected and reported instead of silently retrying.
-*   ⚡ **Nothing blocks the UI:** search, browse, stream resolution, lyrics, covers and the spectrum all run in the background behind channels; mpv is polled over one batched IPC connection; the daemon is headless by construction (`--no-config`, no window, no OSD — your interactive mpv.conf cannot leak in and loop your tracks).
+*   ⚡ **Nothing blocks the UI:** search, browse, stream resolution, lyrics, covers and the spectrum all run in the background behind channels; playback runs on a dedicated libmpv thread that pushes state over a channel (property-observer events, no IPC polling); the backend is headless by construction (`config=no`, no window, no OSD — your interactive mpv.conf cannot leak in and loop your tracks).
 *   ♾️ **Infinite results:** scrolling to the end of any search tab loads the next page in the background, deduped, per tab.
 
 ## 🔒 Privacy & accounts
@@ -38,7 +38,7 @@ tuitone plays YouTube Music out of the box — no account needed, no window ever
 * tuitone itself has **no telemetry or analytics**. Playback talks to YouTube Music; cover and lyrics fetches go to their respective CDNs; MPRIS and Discord are local IPC. Optional features (`ffmpeg`, `yt-dlp`, modules) only run when you use them.
 * The login cookie is a **full account session**: it is stored in `config.toml` with owner-only permissions (0600 on Unix), never printed or logged, and secrets always display as `(set, hidden)`. Never share it or commit it.
 * `.arch` modules are **untrusted JavaScript** by design (that is the ArchiveTune model): package validation (ZIP/size/sha256) is strict, credentials live in `<id>.settings.json` — review `provider.js` before installing a module.
-* The bundled Windows mpv is built by [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) (source: [mpv-player/mpv](https://github.com/mpv-player/mpv)); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+* The `libmpv-2.dll` shipped with the Windows release is built by [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) (source: [mpv-player/mpv](https://github.com/mpv-player/mpv)); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ### Signing in (optional)
 
@@ -74,20 +74,20 @@ What login unlocks:
 ### Prerequisites
 
 * **Rust 1.87+** — only for building from source (the Linux `zbus` dependency needs it)
-* **mpv** — playback backend (bundled in the Windows release)
+* **libmpv** — embedded playback backend (the `mpv` package provides it on Linux; on Windows `libmpv-2.dll` ships beside the exe). Building from source also needs the libmpv linker symlink (`libmpv-dev` on Debian/Ubuntu, the `mpv` package on Arch); on Windows/MSVC point `TUITONE_LIBMPV_DIR` at an mpv-dev tree (see `build.rs`)
 * optionally **yt-dlp** (last-resort stream fallback), **ffmpeg** (spectrum for DASH/HLS module streams), a **Discord desktop client** (Rich Presence), and a **D-Bus session bus** (MPRIS on Linux)
 
 ### Prebuilt binaries
 
-Grab the latest executable from [Releases](https://github.com/lciszewski27/tuitone/releases) — there are no archives:
+Grab the latest release from [Releases](https://github.com/lciszewski27/tuitone/releases):
 
 | Platform | File | Runtime requirements |
 |---|---|---|
-| Linux x86_64 | `tuitone-linux-x86_64` | `mpv` (and optionally `yt-dlp`) |
-| Windows x86_64 | `tuitone-windows-x86_64.exe` | none — **mpv is bundled** (optional `yt-dlp`) |
+| Linux x86_64 | `tuitone-linux-x86_64` | `libmpv` (the `mpv` package) and optionally `yt-dlp` |
+| Windows x86_64 | `tuitone-windows-x86_64.zip` | none — **libmpv is bundled** (optional `yt-dlp`) |
 
 On Linux, `chmod +x tuitone-linux-x86_64` and put it somewhere in `PATH`.
-On Windows just run the `.exe`: the bundled mpv is extracted to the tuitone cache directory (`%LOCALAPPDATA%\tuitone\tuitone\cache\bundled`) on first launch. An `mpv.exe` next to `tuitone.exe` wins over the bundled one, and a custom `[player] mpv_binary` always wins. Local builds use `mpv.exe` from `PATH` unless you set `TUITONE_BUNDLED_MPV` while building.
+On Windows, unzip and run `tuitone.exe` with `libmpv-2.dll` kept beside it (the loader looks there first). `[player] mpv_binary` is ignored since playback moved in-process; if libmpv cannot be loaded the TUI still starts and reports the error on first play (or use `--no-player`).
 
 For the MPRIS icon/name in desktop shells, install [`packaging/tuitone.desktop`](packaging/tuitone.desktop) + [`packaging/tuitone.svg`](packaging/tuitone.svg) into `~/.local/share/applications/` and `~/.local/share/icons/hicolor/scalable/apps/`.
 
@@ -102,7 +102,7 @@ cd tuitone
 cargo build --release
 
 # 3. Run it
-./target/release/tuitone                  # TUI (needs mpv)
+./target/release/tuitone                  # TUI (needs libmpv)
 ./target/release/tuitone --no-player      # demo mode, no audio (UI testing)
 ```
 
@@ -165,7 +165,7 @@ See [MODULES.md](MODULES.md) for the full authoring guide and [modules/example/]
 |---|---|
 | Language | Rust 1.87+ |
 | UI | ratatui + crossterm (Catppuccin Mocha theme, one module per screen) |
-| Playback | headless mpv daemon over JSON IPC (Unix socket / Windows named pipe), `--no-config` for determinism |
+| Playback | embedded libmpv (`libmpv2` bindings) on a dedicated thread, Tokio channels + property-observer events, `config=no` for determinism |
 | Streaming | InnerTube multi-client (VISIONOS → ANDROID_VR → ANDROID_MUSIC → WEB_REMIX+decipher → TVHTML5_SIMPLY → yt-dlp), ArchiveTune-style |
 | Modules | QuickJS (rquickjs) with sandboxed host APIs |
 | Desktop | MPRIS over D-Bus session bus via zbus (Linux); Discord Rich Presence IPC |
@@ -187,9 +187,8 @@ src/
   modules/       manifest.rs (spec validation) / package.rs (.arch ZIP+sha256)
                  runtime.rs (QuickJS + host APIs + Promise draining)
                  manager.rs (install/order/resolve/matcher)
-  player.rs      Headless mpv daemon (never opens a window; Unix socket / Windows named pipe) + demo mode
+  player.rs      Embedded libmpv on a dedicated thread (never opens a window; Tokio channels) + demo mode
   mpris.rs       MPRIS desktop integration over the D-Bus session bus (Linux; no-op elsewhere)
-  bundled.rs     Windows-only: extract the embedded mpv.exe on first launch
   spectrum.rs    Background decode (Symphonia + Opus, local file:// included) + FFT into 24 bands
   lyrics.rs      Lyrics providers (module → unison → lrc.red → lrclib → SimpMusic → KuGou) + source chooser
   discord.rs     Discord Rich Presence
@@ -212,8 +211,8 @@ UI conventions: every screen is a set of rounded cards; a card title never trunc
 ### Playback flow (ArchiveTune core model)
 
 1. User picks a track → `App::play_track` (also fetches thumbnail → cover art). Stream resolution and lyrics fetching run in background tasks, so the TUI keeps responding while a module/provider is queried.
-2. If modules are enabled: each enabled module runs `searchTracks(query, 10, ctx)` → best match (title/artist agreement, live/remix/cover markers) → `getTrackStreamUrl(id, quality, ctx)` → headless `mpv loadfile`. Module lyrics via `getLyrics`.
-3. Otherwise (or on module failure): `YtMusic::player_stream` tries the anonymous direct-URL clients (`VISIONOS` → `ANDROID_VR` → `ANDROID_MUSIC`, ArchiveTune's fallback order; visitorData primed once, each best-bitrate URL probe-validated with `Range: bytes=0-0` before use), then `WEB_REMIX` — requests include the player-JS `signatureTimestamp` (ArchiveTune `useSignatureTimestamp`), without which YouTube answers `UNPLAYABLE` and returns no `playbackTracking`. WEB_REMIX's ciphered formats are deciphered in-process (player-JS signature/`n` functions evaluated in QuickJS, NewPipe-style); only if every InnerTube path fails does resolution fall through to `yt-dlp -g`. The `playbackTracking` URL from whichever player response answered is carried over so history sync still works. At EOF, mpv's end-of-file edge (reported, or the loaded→unloaded transition) drives **Autoplay next**; if the queue ends and **Autoplay similar** is on, radio picks keep the music going.
+2. If modules are enabled: each enabled module runs `searchTracks(query, 10, ctx)` → best match (title/artist agreement, live/remix/cover markers) → `getTrackStreamUrl(id, quality, ctx)` → headless libmpv `loadfile`. Module lyrics via `getLyrics`.
+3. Otherwise (or on module failure): `YtMusic::player_stream` tries the anonymous direct-URL clients (`VISIONOS` → `ANDROID_VR` → `ANDROID_MUSIC`, ArchiveTune's fallback order; visitorData primed once, each best-bitrate URL probe-validated with `Range: bytes=0-0` before use), then `WEB_REMIX` — requests include the player-JS `signatureTimestamp` (ArchiveTune `useSignatureTimestamp`), without which YouTube answers `UNPLAYABLE` and returns no `playbackTracking`. WEB_REMIX's ciphered formats are deciphered in-process (player-JS signature/`n` functions evaluated in QuickJS, NewPipe-style); only if every InnerTube path fails does resolution fall through to `yt-dlp -g`. The `playbackTracking` URL from whichever player response answered is carried over so history sync still works. At EOF, libmpv's end-of-file edge (`EndFile` EOF event / `eof-reached`) drives **Autoplay next**; if the queue ends and **Autoplay similar** is on, radio picks keep the music going.
 4. Searching runs five parallel InnerTube queries; each tab keeps its continuation token, so scrolling near the end of a list fetches and appends the next page (`SearchResults::continuations` + `MusicProvider::search_more`).
 
 ## 📁 Files & configuration
@@ -230,9 +229,9 @@ UI conventions: every screen is a set of rounded cards; a card title never trunc
 
 - **Implemented**: YTM search + pagination, browse (album/playlist/artist incl. releases), stream resolution (direct clients → in-process decipher → yt-dlp), suggestions, account/history sync with session-expiry detection, lyrics (module → unison → lrc.red → lrclib → SimpMusic → KuGou, with a source-picker popup), cover art, module `fetch` host API, spectrum downloader, MPRIS, Discord RPC.
 - **Local files**: the `LocalProvider` is still a stub — tuitone currently plays YouTube Music and `.arch` providers only.
-- **Windows**: supported natively (named-pipe mpv IPC and Discord RPC). The Windows release is a single `.exe` with mpv embedded; `yt-dlp` remains optional.
+- **Windows**: supported natively (embedded libmpv via `libmpv-2.dll` beside the exe, Discord RPC over named pipes). The Windows release is a zip with `tuitone.exe` + `libmpv-2.dll`; `yt-dlp` remains optional.
 - YouTube Music uses private InnerTube endpoints; Google can change or break them at any time (the decipher and client profiles ride out most player changes; yt-dlp remains as a safety net). Login is optional and only needed for suggestions/history.
-- Release binaries are built by CI for Linux x86_64 and Windows x86_64 and published as bare executables (no zip/tar archives) with `SHA256SUMS`. macOS builds are disabled for now.
+- Release binaries are built by CI for Linux x86_64 (bare executable, needs a system libmpv) and Windows x86_64 (zip with the exe + `libmpv-2.dll`) and published with `SHA256SUMS`. The backend code is platform-generic (no Unix/Windows-specific playback paths), so macOS/BSD builds only need a libmpv to link against; they are not built by CI yet.
 
 ## 🤝 Contributing
 
@@ -247,7 +246,7 @@ cargo build --release
 
 Network-dependent tests are `#[ignore]`d so CI stays hermetic — run `cargo test -- --ignored` when touching the provider or spectrum (`cargo test -- --ignored spectrum::` needs fixtures under `/tmp/spec_test/`; see `AGENTS.md`). Conventions and invariants worth breaking nothing of are collected in [AGENTS.md](AGENTS.md).
 
-Release flow: bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, commit, then push a matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`). The **Release** workflow checks that the tag matches the crate version, builds the Linux binary and the single-file Windows executable (with bundled mpv), and publishes them with generated release notes.
+Release flow: bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, commit, then push a matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`). The **Release** workflow checks that the tag matches the crate version, builds the Linux binary and the Windows zip (exe + bundled `libmpv-2.dll`), and publishes them with generated release notes.
 
 Never paste a YouTube/Google cookie into an issue — it is a full account session. `tuitone login` stores it in `config.toml` with owner-only permissions on Unix.
 

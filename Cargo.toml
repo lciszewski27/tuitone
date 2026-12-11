@@ -50,6 +50,14 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 fuzzy-matcher = "0.3"
 textwrap = "0.16"
+# Embedded libmpv playback (src/player.rs). No "render" feature: tuitone
+# never opens a window, it only needs the client (audio) API. libmpv2-sys is
+# a direct dependency too: player.rs needs mpv_node FFI to set the
+# http-header-fields string list, which the safe API cannot express.
+# Linking: Linux/macOS/BSD use the system libmpv; Windows/MSVC generates an
+# import lib from TUITONE_LIBMPV_DIR in build.rs (see there).
+libmpv2 = { version = "7", default-features = false }
+libmpv2-sys = { version = "4", default-features = false }
 
 # MPRIS desktop integration (session bus) — Linux only; other platforms get
 # a no-op service with the same API (see src/mpris.rs).
@@ -57,13 +65,6 @@ textwrap = "0.16"
 # zbus 6 gates the #[zbus::interface] macro behind the "service" feature
 # (in 5.x it rode along with the default/tokio setup we had).
 zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
-
-# Bundled Windows mpv is embedded gzip-compressed by build.rs.
-[target.'cfg(windows)'.dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-
-[build-dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 opt-level = 3

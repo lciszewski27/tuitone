@@ -6,6 +6,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Changed
+- Playback backend migrated from an external `mpv` daemon (JSON IPC over a
+  Unix socket / Windows named pipe) to libmpv embedded in-process
+  (`libmpv2` bindings). A dedicated thread owns the player handle; the UI
+  talks to it over Tokio channels and playback state now arrives from
+  property-observer events instead of polling. Seeking, volume, pause,
+  streaming headers, DASH/HLS/FLAC demuxer hints, EOF/autoplay and error
+  reporting (via the same `mpv.log` tail) behave as before, and the
+  `Player` API is unchanged. `[player] mpv_binary` is now ignored.
+  Linux needs a system libmpv at runtime (the `mpv` package); the Windows
+  release is now a zip with `libmpv-2.dll` beside `tuitone.exe` instead
+  of a single exe with an embedded `mpv.exe`. The spectrum analyzer
+  (Symphonia) is untouched.
+
 ## [0.1.3] - 2026-12-11
 
 ### Changed

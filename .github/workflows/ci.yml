@@ -24,6 +24,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # tuitone links libmpv directly (embedded playback); the -dev package
+      # provides the libmpv.so linker symlink the test binaries need.
+      - name: Install libmpv (link dependency)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmpv-dev
+
       - name: Formatting
         run: cargo fmt --all -- --check
 

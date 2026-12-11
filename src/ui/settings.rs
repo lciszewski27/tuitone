@@ -351,7 +351,7 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         Line::from(dim_span("Discord RPC: set discord.client_id in config")),
         Line::from(vec![
             dim_span("Audio: "),
-            Span::styled("headless mpv daemon", Style::default().fg(GOOD)),
+            Span::styled("embedded libmpv", Style::default().fg(GOOD)),
             dim_span(" — never opens a window."),
         ]),
     ];

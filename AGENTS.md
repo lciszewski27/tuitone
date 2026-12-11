@@ -9,21 +9,23 @@ expensive to discover later.
 ```sh
 cargo build                 # debug binary at target/debug/tuitone
 ./target/debug/tuitone --help
-./target/debug/tuitone --no-player          # TUI without mpv (safe UI work)
+./target/debug/tuitone --no-player          # TUI without libmpv (safe UI work)
 ./target/debug/tuitone search "queen" -n 5  # provider smoke test
 cargo test                  # hermetic suite
 ```
 
 Prefer `--no-player` when iterating on the UI: it needs no audio device and no
-`mpv`. `RUST_LOG=debug` (or `--log debug`) surfaces provider/module decisions
+libmpv. Building links the system `libmpv` on Linux (the `mpv` package
+provides the runtime library; `libmpv-dev` the linker symlink CI installs).
+`RUST_LOG=debug` (or `--log debug`) surfaces provider/module decisions
 without changing code.
 
 ## What this project is
 
 `tuitone` is a cross-platform music TUI in Rust: YouTube Music is the default
 provider, and `.arch` QuickJS modules (the ArchiveTune module format) are first
-class audio sources. Playback is delegated to a headless `mpv` daemon; the app
-itself never opens a window.
+class audio sources. Playback is delegated to libmpv embedded in-process
+(headless: no window, no OSD); the app itself never opens one either.
 
 Reference implementations for behaviour we mirror live on this machine (not in
 this repo) under `Projects/Active/archivetune_tidal/` and
@@ -78,8 +80,8 @@ src/
   modules/         manifest.rs (validation) / package.rs (.arch ZIP+sha256)
                    runtime.rs (QuickJS + host APIs) / manager.rs
                    (install/order/resolve/matcher)
-  player.rs        headless mpv daemon over JSON IPC (Unix socket /
-                   Windows named pipe) + demo mode
+  player.rs        embedded libmpv on a dedicated thread (Tokio command/
+                   snapshot channels, property-observer events) + demo mode
   cover.rs         ratatui-image picker + thumbnail cache
   spectrum.rs      background decode + FFT into 24 bands
   lyrics.rs        lyrics provider chain
@@ -212,7 +214,14 @@ never weaken the ZIP/size/checksum validation, and keep credentials in
 
 ## Windows
 
-Native support is a real target: mpv IPC and Discord use named pipes, and the
-release embeds `mpv.exe`. Anything using `std::os::unix::*`, raw Unix sockets,
-`0700`/`0600` semantics, or `/`-rooted paths needs a `#[cfg(windows)]` branch
-and a `cargo check --all-targets` that still passes.
+Native support is a real target: Discord uses named pipes, and playback
+links libmpv in-process (the Windows release ships `libmpv-2.dll` beside the
+exe; `build.rs` generates the MSVC import lib from `TUITONE_LIBMPV_DIR`).
+The player backend itself is platform-generic Rust — no `cfg(unix)` paths —
+so macOS/BSD need only a libmpv to link. Anything using `std::os::unix::*`,
+raw Unix sockets, `0700`/`0600` semantics, or `/`-rooted paths elsewhere
+needs a `#[cfg(windows)]` branch and a `cargo check --all-targets` that
+still passes. Never read a `bool` property back through libmpv2
+(`get_property::<bool>` is unsound there — it reads into a 1-byte slot
+while mpv writes a C int); `pause`/`eof-reached` come from observed
+property events instead (see `refresh` in `player.rs`).

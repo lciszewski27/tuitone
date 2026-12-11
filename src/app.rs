@@ -1005,8 +1005,9 @@ impl App {
                     handled += 1;
                 }
             }
-            // mpv IPC is batched now (one connection per poll); the UI
-            // interpolates position in between.
+            // Playback snapshots arrive event-driven from the libmpv
+            // thread; poll() just drains them. The UI interpolates
+            // position in between.
             if self.last_player_poll.elapsed() >= std::time::Duration::from_millis(200) {
                 let (prev_state, prev_pos, prev_dur) = (
                     self.player.state.clone(),
@@ -1085,8 +1086,8 @@ impl App {
         if self.config_dirty {
             let _ = self.cfg.save();
         }
-        // Release the MPRIS bus name, clear Discord presence, then never
-        // leave the mpv daemon behind.
+        // Release the MPRIS bus name, clear Discord presence, then shut
+        // the embedded libmpv backend down.
         self.mpris = None;
         if let Some(tx) = self.discord_tx.take() {
             let _ = tx.send(crate::discord::PresenceMsg::Clear);
@@ -4496,7 +4497,7 @@ impl App {
     }
 
     /// Playback position with a short local extrapolation since the last mpv
-    /// poll (capped so a stalled IPC connection cannot run away). Used by the
+    /// poll (capped so a stalled backend cannot run away). Used by the
     /// progress bar and the spectrum — both update at the redraw rate.
     pub fn playback_position(&self) -> f64 {
         if self.player.state == PlayState::Playing {

@@ -23,7 +23,7 @@ jobs:
             artifact: tuitone-linux-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: tuitone-windows-x86_64.exe
+            artifact: tuitone-windows-x86_64.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -45,9 +45,21 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # The Windows executable is a single file: mpv.exe is embedded
-      # (gzip-compressed) by build.rs and unpacked to the cache on first run.
-      - name: Download mpv for Windows
+      # Linux: tuitone links the system libmpv; the -dev package provides
+      # the libmpv.so linker symlink. End users need the `mpv` package
+      # (libmpv.so.2) installed at runtime.
+      - name: Install libmpv (Linux link dependency)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmpv-dev
+
+      # Windows: tuitone embeds libmpv in-process, so the release ships
+      # libmpv-2.dll beside tuitone.exe. The mpv-dev archive provides the
+      # DLL + headers; build.rs generates an MSVC import lib from the
+      # headers (the archive's libmpv.dll.a is MinGW-only).
+      - name: Download libmpv for Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -55,17 +67,31 @@ jobs:
           $release = Invoke-RestMethod -Headers $headers `
             -Uri 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest'
           $asset = $release.assets |
-            Where-Object { $_.name -match '^mpv-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } |
+            Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } |
             Select-Object -First 1
-          if (-not $asset) { throw 'No x86_64 mpv asset found in the latest build' }
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv.7z
-          7z x mpv.7z mpv.exe -ompv -y
-          if (-not (Test-Path 'mpv\mpv.exe')) { throw 'mpv.exe missing from the archive' }
-          $mpv = (Resolve-Path 'mpv\mpv.exe').Path
-          Add-Content -Path $env:GITHUB_ENV -Value "TUITONE_BUNDLED_MPV=$mpv"
+          if (-not $asset) { throw 'No x86_64 mpv-dev asset found in the latest build' }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z
+          7z x mpv-dev.7z -ompv-dev -y
+          if (-not (Test-Path 'mpv-dev\libmpv-2.dll')) { throw 'libmpv-2.dll missing from the archive' }
+          if (-not (Test-Path 'mpv-dev\include\mpv\client.h')) { throw 'mpv headers missing from the archive' }
+          $dev = (Resolve-Path 'mpv-dev').Path
+          Add-Content -Path $env:GITHUB_ENV -Value "TUITONE_LIBMPV_DIR=$dev"
 
       - name: Build
+        if: runner.os != 'Windows'
         run: cargo build --locked --release --target ${{ matrix.target }}
+
+      # lib.exe (used by build.rs to generate mpv.lib) is only on PATH
+      # inside a Visual Studio developer environment.
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = (& $vswhere -latest -property installationPath).Trim()
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          cmd /s /c "`"$vcvars`" x64 && cargo build --locked --release --target ${{ matrix.target }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage executable (Unix)
         if: runner.os != 'Windows'
@@ -75,12 +101,16 @@ jobs:
           cp "target/${{ matrix.target }}/release/tuitone" "dist/${{ matrix.artifact }}"
           chmod +x "dist/${{ matrix.artifact }}"
 
+      # Windows ships as a zip: tuitone.exe + libmpv-2.dll side by side
+      # (the DLL must sit next to the exe for the loader to find it).
       - name: Stage executable (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/tuitone.exe" "dist/${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force dist\stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/tuitone.exe" "dist\stage\tuitone.exe"
+          Copy-Item "mpv-dev\libmpv-2.dll" "dist\stage\libmpv-2.dll"
+          Compress-Archive -Path "dist\stage\*" -DestinationPath "dist\${{ matrix.artifact }}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -108,7 +138,7 @@ jobs:
         with:
           files: |
             artifacts/tuitone-linux-x86_64
-            artifacts/tuitone-windows-x86_64.exe
+            artifacts/tuitone-windows-x86_64.zip
             artifacts/SHA256SUMS
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

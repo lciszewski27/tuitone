@@ -2,7 +2,6 @@
 //! YouTube Music by default + `.arch` (QuickJS) modules in the ArchiveTune style.
 
 mod app;
-mod bundled;
 mod canvas;
 mod config;
 mod core;
@@ -33,7 +32,7 @@ struct Cli {
     /// Log level (trace, debug, info, warn, error)
     #[arg(short, long, global = true, default_value = "warn")]
     log: String,
-    /// Run in demo mode without mpv (useful for UI testing)
+    /// Run in demo mode without libmpv (useful for UI testing)
     #[arg(long, global = true, default_value_t = false)]
     no_player: bool,
 

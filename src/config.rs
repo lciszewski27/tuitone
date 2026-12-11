@@ -169,9 +169,11 @@ impl Default for YtMusicConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerConfig {
-    /// "mpv" (default, multi-platform) or "none" (demo).
+    /// "mpv" (default; embedded libmpv, multi-platform) or "none" (demo).
     #[serde(default = "d_backend")]
     pub backend: String,
+    /// Ignored since the libmpv migration (playback no longer spawns an
+    /// mpv binary). Kept so existing config files keep parsing.
     #[serde(default = "d_mpv_bin")]
     pub mpv_binary: String,
     #[serde(default = "d_volume")]

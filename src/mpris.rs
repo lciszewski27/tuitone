@@ -437,7 +437,7 @@ mod platform {
     #[zbus::interface(name = "org.mpris.MediaPlayer2")]
     impl Root {
         /// Allow the desktop session to quit the player (`tuitone` exits
-        /// cleanly: session saved, mpv daemon stopped).
+        /// cleanly: session saved, playback shut down).
         #[zbus(property)]
         async fn can_quit(&self) -> bool {
             true
