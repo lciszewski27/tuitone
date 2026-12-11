@@ -557,6 +557,12 @@ fn backend_main(
             ("loop-playlist", "no"),
             ("keep-open", "no"),
             ("osd-level", "0"),
+            // Streams are resolved by the providers (yt-dlp fallback lives
+            // there, not in mpv): without this, a failed direct load makes
+            // mpv's ytdl_hook spawn yt-dlp on the same URL — a slow,
+            // confusing second failure that masks the real error in the
+            // log tail shown to the user.
+            ("ytdl", "no"),
             ("msg-level", "all=warn"),
             ("log-file", log_path.as_str()),
         ] {

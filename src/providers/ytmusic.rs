@@ -1328,15 +1328,20 @@ impl YtMusic {
         rewrite_n(url, &js)
     }
 
-    /// Validate a candidate stream URL with a 1-byte range request
-    /// (meiro's probe): dead/throttled URLs answer 403 here instead of
-    /// failing mysteriously inside mpv after playback "started".
+    /// Validate a candidate stream URL the way mpv will ask for it: an
+    /// open-ended range request (meiro's probe shape, but without the
+    /// bounded end). Some googlevideo tokens (issued intermittently by
+    /// VISIONOS) answer a bounded `bytes=0-N` or full GET with 403 while
+    /// accepting tiny probes — those can never play in mpv, whose first
+    /// streaming request is open-ended. Probing with the exact request
+    /// shape playback will use rejects them here so resolution falls
+    /// through to the next client instead of failing inside the player.
     async fn probe_url(&self, url: &str, user_agent: &str) -> bool {
         match self
             .http
             .get(url)
             .header(reqwest::header::USER_AGENT, user_agent)
-            .header("Range", "bytes=0-0")
+            .header("Range", "bytes=0-")
             .timeout(Duration::from_secs(8))
             .send()
             .await
@@ -3254,6 +3259,47 @@ mod tests {
             }
         }
         panic!("all resolutions fell back to yt-dlp or failed: {tried:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "network + libmpv test; run manually with --ignored. Override the track with TUITONE_LIVE_VIDEO_ID"]
+    async fn live_player_loads_resolved_stream() {
+        // End-to-end: provider resolution (probe included) must yield a
+        // URL the embedded libmpv backend can actually open — a URL can
+        // pass the reqwest probe (bounded Range) yet be rejected by
+        // mpv's streaming requests (open Range).
+        let _ = tracing_subscriber::fmt::try_init();
+        let video_id =
+            std::env::var("TUITONE_LIVE_VIDEO_ID").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
+        let y = YtMusic::new(
+            "en".into(),
+            "US",
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+            "yt-dlp".into(),
+            20,
+        )
+        .unwrap();
+        let info = y.player_stream(&video_id).await.expect("resolve stream");
+        eprintln!(
+            "resolved {} via {} (hint={:?}, headers={:?})\nurl: {}",
+            video_id, info.resolved_by, info.format_hint, info.headers, info.url
+        );
+        let mut p = crate::player::Player::new("mpv".into(), 80, false);
+        p.load(&info.url, &info.headers, info.format_hint.as_deref())
+            .await
+            .expect("libmpv loads the resolved stream");
+        assert!(
+            p.duration_secs.is_some_and(|d| d > 1.0),
+            "duration after load: {:?}",
+            p.duration_secs
+        );
+        p.quit_daemon().await;
     }
 
     #[tokio::test]
