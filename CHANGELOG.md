@@ -6,18 +6,20 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-11
+
+### Added
+- Resolved-stream format and bitrate shown next to the provider label
+  (status line, footer, queue rail), e.g. `ytmusic:VISIONOS · Opus ·
+  160 kbps`, derived from whatever the provider reported (mime codecs,
+  bitrate, googlevideo URL parameters). When nothing is known, only the
+  provider is shown.
+- GitHub issue/PR templates (bug reports warn against pasting cookie
+  values) and a measured "Performance & footprint" section in the README
+  (~18 MiB binary, ~60–71 MiB idle PSS), reproducible via
+  `scripts/benchmark.sh`.
+
 ### Changed
-- Source tree reorganized into per-feature directories with no behavior
-  changes: `app/` (split by concern: playback/search/browse/prepare/media/
-  keys/persistence/storyboard), `core/` (model + provider trait),
-  `player/` (async API + libmpv backend thread), `providers/` (local stub +
-  `ytmusic/` split into client/auth/decipher/parse), `modules/`
-  (`archive_tune/` format code vs `runtime/` QuickJS host, `native/`
-  reserved), `platform/media_controls/` (state + playwire service),
-  `history/` (session + history/liked/search-history files), and
-  `config/`, `cover/`, `discord/`, `lyrics/` (+parse), `spectrum/` (+bands)
-  as directory modules. CLI commands, config format, `.arch` format, and
-  on-disk data files are unchanged.
 - Playback backend migrated from an external `mpv` daemon (JSON IPC over a
   Unix socket / Windows named pipe) to libmpv embedded in-process
   (`libmpv2` bindings). A dedicated thread owns the player handle; the UI
@@ -38,6 +40,36 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   `[mpris]` → `[media]` (the old name still parses), the diagnostic
   subcommand is now `tuitone media` (`mpris` kept as an alias), and the
   crate MSRV is now Rust 1.95 (playwire 2.2's requirement).
+- Source tree reorganized into per-feature directories with no behavior
+  changes: `app/` (split by concern: playback/search/browse/prepare/media/
+  keys/persistence/storyboard), `core/` (model + provider trait),
+  `player/` (async API + libmpv backend thread), `providers/` (local stub +
+  `ytmusic/` split into client/auth/decipher/parse), `modules/`
+  (`archive_tune/` format code vs `runtime/` QuickJS host, `native/`
+  reserved), `platform/media_controls/` (state + playwire service),
+  `history/` (session + history/liked/search-history files), and
+  `config/`, `cover/`, `discord/`, `lyrics/` (+parse), `spectrum/` (+bands)
+  as directory modules. CLI commands, config format, `.arch` format, and
+  on-disk data files are unchanged.
+
+### Fixed
+- Intermittent playback failures on some VISIONOS-issued googlevideo
+  tokens: the provider probe now sends the same open-ended range request
+  mpv streams with (instead of a 1-byte bounded probe that bad tokens
+  accepted), so unplayable tokens are rejected during resolution and the
+  next client is tried; VISIONOS/ANDROID_VR also get one fresh-response
+  retry before the yt-dlp fallback. mpv's `ytdl_hook` is disabled in the
+  embedded backend (`ytdl=no`) so a failed direct load no longer spawns a
+  masking yt-dlp retry — error reports now show the real cause.
+- Signed-in configs resolving everything through yt-dlp: the saved
+  (account) `visitorData` was being fed to the anonymous clients, and
+  googlevideo 403s the tokens issued under it. Anonymous clients now
+  always use freshly primed anonymous visitorData (as ArchiveTune's MWEB
+  session does), restoring the fast direct-resolution path.
+- Album and playlist pages never showed cover art: their browse requests
+  carried no image URL and the browse-cover slot was never kicked for
+  non-artist pages. Covers now load from the album/playlist thumbnail
+  (falling back to the first track's).
 
 ## [0.1.3] - 2026-12-11
 
