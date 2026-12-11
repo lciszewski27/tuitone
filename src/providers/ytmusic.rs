@@ -740,10 +740,18 @@ impl YtMusic {
         }
         let mut h = self.headers_for(WEB_REMIX);
         // Stay anonymous even when a login cookie exists (meiro resolves
-        // audio anonymously, period).
+        // audio anonymously, period) — including the saved visitorData:
+        // tokens issued under the signed-in session's visitor id are
+        // rejected by googlevideo (403) when streamed, while anonymous
+        // ones play. ArchiveTune's MWEB session likewise never mixes the
+        // account visitorData into its anonymous client.
         h.remove(reqwest::header::AUTHORIZATION);
         h.remove(reqwest::header::COOKIE);
-        let body = json!({"context": self.context(WEB_REMIX)});
+        h.remove("X-Goog-Visitor-Id");
+        let mut body = json!({"context": self.context(WEB_REMIX)});
+        if let Some(client) = body["context"]["client"].as_object_mut() {
+            client.remove("visitorData");
+        }
         let r: Value = self
             .http
             .post(VISITOR_ID_URL)
@@ -1166,7 +1174,14 @@ impl YtMusic {
         // clients return ciphered-only formats). Keep it across the fallback
         // instead of dropping the listen just because the stream path differs.
         let mut playback_tracking: Option<String> = None;
-        for client in clients {
+        // The chained retry matters: whether a player response's
+        // googlevideo tokens accept mpv's open-ended streaming requests
+        // varies per response (a whole response can come back with
+        // tokens that 403 beyond a bounded first chunk). A second draw
+        // of VISIONOS/ANDROID_VR — fresh response, fresh tokens — lands
+        // a playable set far more often than falling through to the
+        // multi-second yt-dlp subprocess.
+        for client in clients.into_iter().chain([VISIONOS, ANDROID_VR]) {
             match self.player_response_with(video_id, client).await {
                 Ok((Some(mut info), tracking)) => {
                     playback_tracking = playback_tracking.or(tracking);
@@ -1346,8 +1361,21 @@ impl YtMusic {
             .send()
             .await
         {
-            Ok(resp) => matches!(resp.status().as_u16(), 200 | 206),
-            Err(_) => false,
+            Ok(resp) => {
+                let ok = matches!(resp.status().as_u16(), 200 | 206);
+                tracing::debug!(
+                    "probe {} -> {} (http {:?}) host={}",
+                    if ok { "accepted" } else { "rejected" },
+                    resp.status(),
+                    resp.version(),
+                    url.split('/').nth(2).unwrap_or("?")
+                );
+                ok
+            }
+            Err(e) => {
+                tracing::debug!("probe rejected (request error: {e})");
+                false
+            }
         }
     }
 
@@ -1379,14 +1407,25 @@ impl YtMusic {
         let mut body = self.player_body(video_id, client, sts);
         let mut headers = self.headers_for(client);
         // Anonymous clients need visitorData continuity or YouTube
-        // bot-checks them (LOGIN_REQUIRED "confirm you're not a bot").
-        // Saved visitorData (signed-in configs) already rides along via
-        // context()/headers_for; fetch an anonymous one otherwise.
-        if !client.cookie_auth && self.visitor_data.is_empty() {
-            if let Some(vd) = self.anon_visitor_data().await {
-                body["context"]["client"]["visitorData"] = json!(vd);
-                if let Ok(v) = vd.parse::<reqwest::header::HeaderValue>() {
-                    headers.insert("X-Goog-Visitor-Id", v);
+        // bot-checks them (LOGIN_REQUIRED "confirm you're not a bot") —
+        // and it must be *anonymous* visitorData: the saved value from a
+        // signed-in config makes googlevideo 403 the issued tokens on
+        // open-range streaming requests, so every anonymous resolution
+        // fell through to yt-dlp. Override whatever context()/
+        // headers_for put in, in both directions.
+        if !client.cookie_auth {
+            match self.anon_visitor_data().await {
+                Some(vd) => {
+                    body["context"]["client"]["visitorData"] = json!(vd);
+                    if let Ok(v) = vd.parse::<reqwest::header::HeaderValue>() {
+                        headers.insert("X-Goog-Visitor-Id", v);
+                    }
+                }
+                None => {
+                    if let Some(c) = body["context"]["client"].as_object_mut() {
+                        c.remove("visitorData");
+                    }
+                    headers.remove("X-Goog-Visitor-Id");
                 }
             }
         }
