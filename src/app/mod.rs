@@ -1197,6 +1197,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn album_browse_kicks_cover_from_image_url() {
+        // Regression: opening an album/playlist page never kicked its
+        // cover into browse_cover (only the artist page handled images),
+        // so the cover area stayed on the ♪ placeholder. The slot key is
+        // set synchronously by the kick; the fetch itself runs in the
+        // background and may fail (example.com) without affecting this.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.browse_seq = 7;
+        let mut track = test_track();
+        track.thumbnail_url = Some("https://example.com/track=w60-h60".into());
+        let _ = app.browse_tx.send(BrowseMsg {
+            seq: 7,
+            kind: BrowseKind::Album,
+            mode: BrowseMode::View,
+            label: "Album".into(),
+            subtitle: "Artist".into(),
+            seed_id: String::new(),
+            releases: Vec::new(),
+            image_url: Some("https://example.com/album=w60-h60".into()),
+            result: Ok(vec![track]),
+        });
+        assert!(app.poll_browse().await);
+        assert_eq!(app.screen, Screen::Browse);
+        let slot = app.browse_cover.lock().unwrap();
+        assert_eq!(
+            slot.key.as_deref(),
+            Some("https://example.com/album=w500-h500")
+        );
+    }
+
     #[test]
     fn storyboard_spec_picks_largest_level() {
         let spec = "https://i.ytimg.com/sb/VID/storyboard3_L$L/$N.jpg?sqp=x|48#27#120#10#10#5000#0#default#0#0#0|80#45#120#10#10#5000#0#default#0#0#0";

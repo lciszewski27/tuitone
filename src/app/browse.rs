@@ -74,7 +74,7 @@ impl App {
             label: &a.title,
             subtitle: &a.artists.join(", "),
             seed_id: "",
-            image_url: None,
+            image_url: a.thumbnail_url.clone(),
         });
     }
 
@@ -91,7 +91,7 @@ impl App {
             label: &p.title,
             subtitle: p.author.as_deref().unwrap_or(""),
             seed_id: "",
-            image_url: None,
+            image_url: p.thumbnail_url.clone(),
         });
     }
 
@@ -319,7 +319,7 @@ impl App {
                 label: &label,
                 subtitle: &subtitle,
                 seed_id: "",
-                image_url: None,
+                image_url: t.thumbnail_url.clone(),
             });
             return;
         }
@@ -414,7 +414,7 @@ impl App {
                         subtitle: a.artists.join(", "),
                         seed_id: String::new(),
                         releases: Vec::new(),
-                        image_url: None,
+                        image_url: a.thumbnail_url.clone(),
                         result,
                     });
                 }
@@ -666,6 +666,20 @@ impl App {
                             self.browse_is_artist = false;
                             self.browse_albums.clear();
                             self.browse_eps.clear();
+                            // Album/playlist page cover: the requested
+                            // image, else the first track's thumbnail.
+                            let cover_url = msg
+                                .image_url
+                                .clone()
+                                .or_else(|| tracks.first().and_then(|t| t.thumbnail_url.clone()));
+                            match cover_url.as_deref() {
+                                Some(url) => {
+                                    self.kick_browse_image(&self.browse_cover.clone(), url);
+                                }
+                                None => {
+                                    self.clear_browse_image(&self.browse_cover.clone());
+                                }
+                            }
                             self.browse_tracks = tracks;
                             self.status = format!(
                                 "{} {} — {n} tracks · Enter play · a queue · Esc back",

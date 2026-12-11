@@ -1,7 +1,108 @@
 //! Playback flow: resolving/starting tracks, queue transport, spectrum restart.
 
 use super::*;
+use crate::core::StreamInfo;
 use crate::history::fmt_dur;
+
+/// Short `Format · NNN kbps` label for a resolved stream, from whatever
+/// the provider reported: the mime type (including its `codecs="…"`
+/// parameter, e.g. YouTube's `audio/webm; codecs="opus"`), falling back
+/// to the `mime=` query parameter googlevideo URLs carry, plus the
+/// bitrate when known. `None` when nothing usable is known (e.g. the
+/// yt-dlp `-g` path reports neither) — callers then show the provider
+/// alone rather than guessing.
+pub(super) fn stream_label(info: &StreamInfo) -> Option<String> {
+    let mime = info
+        .mime_type
+        .clone()
+        .or_else(|| url_query_param(&info.url, "mime"));
+    let mime_l = mime.as_deref().unwrap_or("").to_lowercase();
+    // Codec token: prefer the mime `codecs="…"` parameter, then a real
+    // codec name in `codecs` (ytmusic puts its quality label there —
+    // "AUDIO_QUALITY_MEDIUM" must not be mistaken for a codec).
+    let from_mime = mime
+        .as_deref()
+        .and_then(|m| m.split("codecs=").nth(1))
+        .map(|c| c.trim().trim_matches('"').to_string());
+    let from_field = info.codecs.as_deref().filter(|c| {
+        let c = c.to_lowercase();
+        c.contains("opus")
+            || c.contains("vorbis")
+            || c.contains("mp4a")
+            || c.contains("aac")
+            || c.contains("flac")
+            || c.contains("mp3")
+    });
+    let codec_raw = from_mime.or_else(|| from_field.map(str::to_string));
+    let format = codec_label(codec_raw.as_deref()).or_else(|| {
+        if mime_l.contains("opus") {
+            Some("Opus".to_string())
+        } else if mime_l.contains("flac") {
+            Some("FLAC".to_string())
+        } else if mime_l.contains("webm") {
+            Some("WebM".to_string())
+        } else if mime_l.contains("mp4") || mime_l.contains("m4a") {
+            Some("AAC".to_string())
+        } else if mime_l.contains("mpeg") {
+            Some("MP3".to_string())
+        } else if mime_l.contains("ogg") {
+            Some("Vorbis".to_string())
+        } else if mime_l.contains("x-mpegurl") || mime_l.contains("dash") {
+            Some("HLS/DASH".to_string())
+        } else {
+            info.format_hint
+                .as_deref()
+                .map(|h| h.to_uppercase())
+                .filter(|h| !h.is_empty())
+        }
+    });
+    let kbps = info
+        .bitrate
+        .filter(|b| *b > 0)
+        .map(|b| (u64::from(b) + 500) / 1000);
+    match (format, kbps) {
+        (Some(f), Some(k)) => Some(format!("{f} · {k} kbps")),
+        (Some(f), None) => Some(f),
+        (None, Some(k)) => Some(format!("{k} kbps")),
+        (None, None) => None,
+    }
+}
+
+fn codec_label(codec: Option<&str>) -> Option<String> {
+    let c = codec?.to_lowercase();
+    if c.contains("opus") {
+        Some("Opus".to_string())
+    } else if c.contains("vorbis") {
+        Some("Vorbis".to_string())
+    } else if c.contains("flac") {
+        Some("FLAC".to_string())
+    } else if c.contains("mp4a") || c.contains("aac") {
+        Some("AAC".to_string())
+    } else if c.contains("mp3") {
+        Some("MP3".to_string())
+    } else if c.contains("av01") || c.contains("av1") {
+        Some("AV1".to_string())
+    } else {
+        None
+    }
+}
+
+fn url_query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split('?').nth(1)?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(
+                    v.replace("%2F", "/")
+                        .replace("%2f", "/")
+                        .replace("%3A", ":")
+                        .replace("%3a", ":"),
+                );
+            }
+        }
+    }
+    None
+}
 
 impl App {
     /// (Re)start the real-time spectrum analyzer for a resolved stream.
@@ -81,14 +182,22 @@ impl App {
                         Ok(()) => {
                             self.autoplay_guard = false;
                             self.current = Some(msg.track.clone());
-                            self.current_info = Some(note.clone());
+                            // Provider + format/bitrate when known, e.g.
+                            // "ytmusic:VISIONOS · Opus · 160 kbps" — shown
+                            // next to PLAYING in the queue rail and footer.
+                            let display_note = match stream_label(&info) {
+                                Some(label) => format!("{note} · {label}"),
+                                None => note.clone(),
+                            };
+                            self.current_info = Some(display_note.clone());
                             if let Some(pos) = self.resume_from.take() {
                                 let _ = self.player.seek(pos).await;
                                 self.player.position_secs = pos.max(0.0);
                                 self.last_listen_pos = pos.max(0.0);
-                                self.status = format!("Resumed from {} ({note})", fmt_dur(pos));
+                                self.status =
+                                    format!("Resumed from {} ({display_note})", fmt_dur(pos));
                             } else {
-                                self.status = format!("Playing ({note})");
+                                self.status = format!("Playing ({display_note})");
                             }
                             self.restart_spectrum(
                                 &info.url,
@@ -431,5 +540,69 @@ impl App {
     #[allow(dead_code)]
     pub fn is_demo(&self) -> bool {
         self.no_player
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(
+        mime: Option<&str>,
+        codecs: Option<&str>,
+        bitrate: Option<u32>,
+        url: &str,
+    ) -> StreamInfo {
+        StreamInfo {
+            url: url.to_string(),
+            mime_type: mime.map(str::to_string),
+            codecs: codecs.map(str::to_string),
+            bitrate,
+            sample_rate: None,
+            headers: Default::default(),
+            expires_at_ms: None,
+            resolved_by: "ytmusic:VISIONOS".into(),
+            format_hint: None,
+            playback_tracking: None,
+            storyboard_spec: None,
+        }
+    }
+
+    #[test]
+    fn stream_label_reads_codec_param_and_bitrate() {
+        // YouTube adaptive format as stream_info_from records it:
+        // mime carries codecs="opus", `codecs` holds the quality label.
+        let i = info(
+            Some("audio/webm; codecs=\"opus\""),
+            Some("AUDIO_QUALITY_MEDIUM"),
+            Some(159_900),
+            "https://rr.example/videoplayback?itag=251",
+        );
+        assert_eq!(stream_label(&i).as_deref(), Some("Opus · 160 kbps"));
+    }
+
+    #[test]
+    fn stream_label_falls_back_to_url_mime_param() {
+        // yt-dlp -g style: no mime/bitrate fields, URL carries mime=.
+        let i = info(
+            None,
+            None,
+            None,
+            "https://rr.example/videoplayback?itag=140&mime=audio%2Fmp4&clen=42",
+        );
+        assert_eq!(stream_label(&i).as_deref(), Some("AAC"));
+    }
+
+    #[test]
+    fn stream_label_none_when_nothing_known() {
+        let i = info(None, None, None, "file:///tone.flac");
+        assert_eq!(stream_label(&i), None);
+        let i = info(
+            None,
+            Some("AUDIO_QUALITY_HIGH"),
+            Some(128_000),
+            "https://x/y",
+        );
+        assert_eq!(stream_label(&i).as_deref(), Some("128 kbps"));
     }
 }
