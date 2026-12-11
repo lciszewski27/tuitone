@@ -66,10 +66,12 @@ timeout_secs = 12
 enabled = false
 client_id = ""
 
-# Desktop media integration (Linux): publishes org.mpris.MediaPlayer2.tuitone
-# on the D-Bus session bus — GNOME/KDE media controls, media keys, playerctl.
-# Toggleable in Settings → "Media keys (MPRIS)". Inactive with --no-player.
-[mpris]
+# OS media controls via playwire: MPRIS on Linux (publishes
+# org.mpris.MediaPlayer2.tuitone on the D-Bus session bus — GNOME/KDE
+# widgets, media keys, playerctl), SMTC on Windows, Now Playing on macOS.
+# Toggleable in Settings → "Media keys (OS controls)". Inactive with
+# --no-player. (The legacy [mpris] section name is still accepted.)
+[media]
 enabled = true
 
 # Real-time spectrum (own background decode of the played stream).

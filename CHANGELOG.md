@@ -19,6 +19,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   release is now a zip with `libmpv-2.dll` beside `tuitone.exe` instead
   of a single exe with an embedded `mpv.exe`. The spectrum analyzer
   (Symphonia) is untouched.
+- Desktop media controls migrated from the hand-rolled Linux-only MPRIS
+  service to [`playwire`](https://github.com/SFG5453/playwire): MPRIS on
+  Linux (same `org.mpris.MediaPlayer2.tuitone` identity), SMTC on Windows
+  (attached to the console window), Now Playing on macOS — so media keys
+  and OS widgets work on every platform. Config section renamed
+  `[mpris]` → `[media]` (the old name still parses), the diagnostic
+  subcommand is now `tuitone media` (`mpris` kept as an alias), and the
+  crate MSRV is now Rust 1.95 (playwire 2.2's requirement).
 
 ## [0.1.3] - 2026-12-11
 

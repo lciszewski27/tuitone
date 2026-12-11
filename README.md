@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/lciszewski27/tuitone/actions/workflows/ci.yml/badge.svg)](https://github.com/lciszewski27/tuitone/actions/workflows/ci.yml)
 [![Release](https://github.com/lciszewski27/tuitone/actions/workflows/release.yml/badge.svg)](https://github.com/lciszewski27/tuitone/actions/workflows/release.yml)
-![Rust](https://img.shields.io/badge/rust-1.87%2B-orange.svg?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg?style=flat-square&logo=rust&logoColor=white)
 ![License](https://img.shields.io/github/license/lciszewski27/tuitone?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg?style=flat-square)
 
@@ -27,7 +27,7 @@ tuitone plays YouTube Music out of the box — no account needed, no window ever
 *   🎤 **Karaoke lyrics:** module lyrics first, then unison (Better Lyrics) → lrc.red → lrclib → SimpMusic → KuGou, all queried in parallel in your configured order (the first hit shows by default; press `L` when it looks wrong and a popup shows every source with a 4-line preview to pick from). Word-timed TTML with backing vocals, line-timed LRC, plain fallback. The current word lights up; past lines dim. Unison lyrics end with the required credit line (“Lyrics from Unison · submitted by …”) including the submitter’s curator link.
 *   📊 **Live FFT spectrum:** a background thread re-decodes the playing stream (Symphonia + pure-Rust Opus, ffmpeg for manifests) into 24 log-spaced bands. FLAC works on every path, and the label always says what is actually drawn — `live FFT`, `decoding…`, `paused` — never fake bars over silence.
 *   🗂️ **Artist pages & browsing:** logo, Top 5, Albums/EPs/Singles parsed from the artist page; selecting a release previews its artwork and tracklist instantly (cached). `A`/`B` jump to the current track's artist/album from anywhere.
-*   🎛️ **Desktop media controls (MPRIS, Linux):** `org.mpris.MediaPlayer2.tuitone` on the session bus — GNOME/KDE widgets, media keys and `playerctl` can play/pause/skip/seek/set volume/quit, with full metadata and spec-shaped `PropertiesChanged` signals. Diagnose with `tuitone mpris`.
+*   🎛️ **Desktop media controls (all platforms, via [playwire](https://github.com/SFG5453/playwire)):** MPRIS on Linux (`org.mpris.MediaPlayer2.tuitone` — GNOME/KDE widgets, media keys, `playerctl`), SMTC on Windows (media overlay + hardware keys), Now Playing on macOS. Play/pause/skip/seek (and volume on Linux) with full metadata. Diagnose with `tuitone media`.
 *   💬 **Discord Rich Presence (optional):** *Listening to* with track, artist, album art, live progress and an “Open in YouTube Music” button — needs a free client ID from the Discord Developer Portal. `tuitone discord` diagnoses the whole setup.
 *   🔒 **Optional Google login (ArchiveTune-style):** paste a YTM cookie (`LOGIN_INFO` + `SAPISID`, SAPISIDHASH-signed) or OAuth token to unlock a personalized *For you* feed, search suggestions/recommendations, and **history sync** — listens land in your YouTube Music history after 30 s, even for module streams. Expired sessions are detected and reported instead of silently retrying.
 *   ⚡ **Nothing blocks the UI:** search, browse, stream resolution, lyrics, covers and the spectrum all run in the background behind channels; playback runs on a dedicated libmpv thread that pushes state over a channel (property-observer events, no IPC polling); the backend is headless by construction (`config=no`, no window, no OSD — your interactive mpv.conf cannot leak in and loop your tracks).
@@ -35,7 +35,7 @@ tuitone plays YouTube Music out of the box — no account needed, no window ever
 
 ## 🔒 Privacy & accounts
 
-* tuitone itself has **no telemetry or analytics**. Playback talks to YouTube Music; cover and lyrics fetches go to their respective CDNs; MPRIS and Discord are local IPC. Optional features (`ffmpeg`, `yt-dlp`, modules) only run when you use them.
+* tuitone itself has **no telemetry or analytics**. Playback talks to YouTube Music; cover and lyrics fetches go to their respective CDNs; OS media controls and Discord are local IPC. Optional features (`ffmpeg`, `yt-dlp`, modules) only run when you use them.
 * The login cookie is a **full account session**: it is stored in `config.toml` with owner-only permissions (0600 on Unix), never printed or logged, and secrets always display as `(set, hidden)`. Never share it or commit it.
 * `.arch` modules are **untrusted JavaScript** by design (that is the ArchiveTune model): package validation (ZIP/size/sha256) is strict, credentials live in `<id>.settings.json` — review `provider.js` before installing a module.
 * The `libmpv-2.dll` shipped with the Windows release is built by [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) (source: [mpv-player/mpv](https://github.com/mpv-player/mpv)); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
@@ -73,9 +73,9 @@ What login unlocks:
 
 ### Prerequisites
 
-* **Rust 1.87+** — only for building from source (the Linux `zbus` dependency needs it)
+* **Rust 1.95+** — only for building from source (`playwire` 2.2's MSRV)
 * **libmpv** — embedded playback backend (the `mpv` package provides it on Linux; on Windows `libmpv-2.dll` ships beside the exe). Building from source also needs the libmpv linker symlink (`libmpv-dev` on Debian/Ubuntu, the `mpv` package on Arch); on Windows/MSVC point `TUITONE_LIBMPV_DIR` at an mpv-dev tree (see `build.rs`)
-* optionally **yt-dlp** (last-resort stream fallback), **ffmpeg** (spectrum for DASH/HLS module streams), a **Discord desktop client** (Rich Presence), and a **D-Bus session bus** (MPRIS on Linux)
+* optionally **yt-dlp** (last-resort stream fallback), **ffmpeg** (spectrum for DASH/HLS module streams), a **Discord desktop client** (Rich Presence), and a **D-Bus session bus on Linux** (for MPRIS)
 
 ### Prebuilt binaries
 
@@ -89,7 +89,7 @@ Grab the latest release from [Releases](https://github.com/lciszewski27/tuitone/
 On Linux, `chmod +x tuitone-linux-x86_64` and put it somewhere in `PATH`.
 On Windows, unzip and run `tuitone.exe` with `libmpv-2.dll` kept beside it (the loader looks there first). `[player] mpv_binary` is ignored since playback moved in-process; if libmpv cannot be loaded the TUI still starts and reports the error on first play (or use `--no-player`).
 
-For the MPRIS icon/name in desktop shells, install [`packaging/tuitone.desktop`](packaging/tuitone.desktop) + [`packaging/tuitone.svg`](packaging/tuitone.svg) into `~/.local/share/applications/` and `~/.local/share/icons/hicolor/scalable/apps/`.
+For the Linux media-widget icon/name, install [`packaging/tuitone.desktop`](packaging/tuitone.desktop) + [`packaging/tuitone.svg`](packaging/tuitone.svg) into `~/.local/share/applications/` and `~/.local/share/icons/hicolor/scalable/apps/`.
 
 ### From source
 
@@ -117,7 +117,7 @@ tuitone browse MPREb_EvUaRykfAC1                 # album/playlist/artist tracks 
 tuitone lyrics "Metallica" "Master of Puppets" --duration 515
 tuitone spectrum "https://example/audio.m4a" --format m4a
 tuitone modules                                  # list installed .arch modules
-tuitone mpris                                    # diagnose desktop media controls (Linux)
+tuitone media                                    # diagnose OS media controls (playwire)
 tuitone discord                                  # diagnose Discord Rich Presence
 tuitone module-resolve "Master of Puppets - Metallica"   # why YTM instead of the module?
 tuitone module-config <id>                       # show module settings (secrets stay hidden)
@@ -163,12 +163,12 @@ See [MODULES.md](MODULES.md) for the full authoring guide and [modules/example/]
 
 | Layer | Choice |
 |---|---|
-| Language | Rust 1.87+ |
+| Language | Rust 1.95+ |
 | UI | ratatui + crossterm (Catppuccin Mocha theme, one module per screen) |
 | Playback | embedded libmpv (`libmpv2` bindings) on a dedicated thread, Tokio channels + property-observer events, `config=no` for determinism |
 | Streaming | InnerTube multi-client (VISIONOS → ANDROID_VR → ANDROID_MUSIC → WEB_REMIX+decipher → TVHTML5_SIMPLY → yt-dlp), ArchiveTune-style |
 | Modules | QuickJS (rquickjs) with sandboxed host APIs |
-| Desktop | MPRIS over D-Bus session bus via zbus (Linux); Discord Rich Presence IPC |
+| Desktop | OS media controls via playwire (MPRIS on Linux, SMTC on Windows, Now Playing on macOS); Discord Rich Presence IPC |
 | Analysis | Symphonia (+ pure-Rust Opus) decode → 24-band FFT spectrum; ffmpeg fallback for manifests |
 
 ### Project structure
@@ -177,7 +177,7 @@ See [MODULES.md](MODULES.md) for the full authoring guide and [modules/example/]
 src/
   main.rs        CLI (tui / login / account / history / suggest / search / package / check /
                  inspect / modules / module-test / module-resolve / browse / module-config /
-                 lyrics / spectrum / discord / mpris)
+                 lyrics / spectrum / discord / media)
   app.rs         App state, queue, key handling, search→resolve→play flow, cover fetch
   config.rs      TOML config + XDG (Linux) / AppData (Windows) paths
   core.rs        Track/Album/Artist/Playlist/ArtistRelease/StreamInfo/Lyrics + MusicProvider trait
@@ -188,7 +188,7 @@ src/
                  runtime.rs (QuickJS + host APIs + Promise draining)
                  manager.rs (install/order/resolve/matcher)
   player.rs      Embedded libmpv on a dedicated thread (never opens a window; Tokio channels) + demo mode
-  mpris.rs       MPRIS desktop integration over the D-Bus session bus (Linux; no-op elsewhere)
+  media_controls.rs  OS media controls via playwire (MPRIS/SMTC/Now Playing)
   spectrum.rs    Background decode (Symphonia + Opus, local file:// included) + FFT into 24 bands
   lyrics.rs      Lyrics providers (module → unison → lrc.red → lrclib → SimpMusic → KuGou) + source chooser
   discord.rs     Discord Rich Presence
@@ -223,11 +223,11 @@ UI conventions: every screen is a set of rounded cards; a card title never trunc
 - Session: `~/.local/share/tuitone/session.json` (current track, queue + position, volume, modules on/off — restored on launch, opens on Now Playing)
 - Search history: `~/.local/share/tuitone/search_history.json` (recent searches on the empty search screen)
 - Listening history: `~/.local/share/tuitone/history.json` (local "Recently played"; synced to YouTube Music when signed in — check with `tuitone history [--remote]` or Library → `r`)
-- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/seek_step_secs/volume_step`, `[ui] show_lyrics_pane`, `[spectrum] enabled`, `[mpris] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
+- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/seek_step_secs/volume_step`, `[ui] show_lyrics_pane`, `[spectrum] enabled`, `[media] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
 
 ## 📊 Status & known gaps
 
-- **Implemented**: YTM search + pagination, browse (album/playlist/artist incl. releases), stream resolution (direct clients → in-process decipher → yt-dlp), suggestions, account/history sync with session-expiry detection, lyrics (module → unison → lrc.red → lrclib → SimpMusic → KuGou, with a source-picker popup), cover art, module `fetch` host API, spectrum downloader, MPRIS, Discord RPC.
+- **Implemented**: YTM search + pagination, browse (album/playlist/artist incl. releases), stream resolution (direct clients → in-process decipher → yt-dlp), suggestions, account/history sync with session-expiry detection, lyrics (module → unison → lrc.red → lrclib → SimpMusic → KuGou, with a source-picker popup), cover art, module `fetch` host API, spectrum downloader, OS media controls, Discord RPC.
 - **Local files**: the `LocalProvider` is still a stub — tuitone currently plays YouTube Music and `.arch` providers only.
 - **Windows**: supported natively (embedded libmpv via `libmpv-2.dll` beside the exe, Discord RPC over named pipes). The Windows release is a zip with `tuitone.exe` + `libmpv-2.dll`; `yt-dlp` remains optional.
 - YouTube Music uses private InnerTube endpoints; Google can change or break them at any time (the decipher and client profiles ride out most player changes; yt-dlp remains as a safety net). Login is optional and only needed for suggestions/history.

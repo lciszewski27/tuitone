@@ -8,7 +8,8 @@ license = "MIT"
 repository = "https://github.com/lciszewski27/tuitone"
 keywords = ["tui", "music", "youtube-music", "ratatui", "quickjs"]
 categories = ["multimedia", "command-line-utilities"]
-rust-version = "1.87"
+# 1.95 is playwire 2.2's MSRV (edition 2024); the rest of tuitone needs far less.
+rust-version = "1.95"
 
 [[bin]]
 name = "tuitone"
@@ -59,12 +60,10 @@ textwrap = "0.16"
 libmpv2 = { version = "7", default-features = false }
 libmpv2-sys = { version = "4", default-features = false }
 
-# MPRIS desktop integration (session bus) — Linux only; other platforms get
-# a no-op service with the same API (see src/mpris.rs).
-[target.'cfg(target_os = "linux")'.dependencies]
-# zbus 6 gates the #[zbus::interface] macro behind the "service" feature
-# (in 5.x it rode along with the default/tokio setup we had).
-zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+# OS media-controls integration (MPRIS on Linux, SMTC on Windows, Now
+# Playing on macOS) via playwire — one API on every platform; it pulls in
+# zbus / windows-rs / objc2 per target as needed (see src/media_controls.rs).
+playwire = "2.2"
 
 [profile.release]
 opt-level = 3

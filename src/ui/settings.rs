@@ -69,12 +69,8 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             on_off(app.cfg.ui.show_lyrics_pane).to_string(),
         ),
         (
-            "Media keys (MPRIS)",
-            if cfg!(target_os = "linux") {
-                on_off(app.cfg.mpris.enabled).to_string()
-            } else {
-                "Linux only".to_string()
-            },
+            "Media keys (OS controls)",
+            on_off(app.cfg.media.enabled).to_string(),
         ),
         (
             "Canvas animation",
@@ -337,7 +333,7 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         help("r", "sync YT Music history (Library only)"),
         help("l", "like / unlike current track"),
         help("L", "choose lyrics source (if several)"),
-        help("MPRIS", "media keys · desktop controls (Linux)"),
+        help("media controls", "media keys · desktop controls"),
         help("5 · ,", "Settings & Modules status"),
         help("Tab (Settings)", "Settings: focus modules"),
         help("q · Ctrl+C", "quit"),

@@ -224,12 +224,12 @@ pub struct App {
     /// When the player state/position was last polled. Between polls the
     /// position is extrapolated so the visualizer/progress move every frame.
     last_player_poll: std::time::Instant,
-    /// MPRIS desktop integration (Linux session bus). `None` = disabled,
+    /// OS media-controls integration (playwire). `None` = disabled,
     /// demo mode, or already stopped from Settings. Commands from desktop
-    /// clients arrive on `mpris_cmd_rx` and run here on the event loop.
-    mpris: Option<crate::mpris::MprisService>,
-    mpris_cmd_tx: tokio::sync::mpsc::UnboundedSender<crate::mpris::MediaCommand>,
-    mpris_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::mpris::MediaCommand>,
+    /// clients arrive on `media_cmd_rx` and run here on the event loop.
+    media: Option<crate::media_controls::MediaService>,
+    media_cmd_tx: tokio::sync::mpsc::UnboundedSender<crate::media_controls::MediaCommand>,
+    media_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::media_controls::MediaCommand>,
     /// Background search replies (searching used to await the provider
     /// inline, freezing the TUI until YouTube answered).
     search_tx: tokio::sync::mpsc::UnboundedSender<SearchMsg>,
@@ -519,7 +519,7 @@ async fn resolve_playback(
     Vec<crate::modules::manager::ModuleAttempt>,
     Result<(StreamInfo, String)>,
 ) {
-    // A track that already carries a direct stream URL (MPRIS OpenUri
+    // A track that already carries a direct stream URL (media OpenUri
     // handoff, local files) plays as-is — no module search or provider
     // resolve round-trip (which would fail on the URL-as-id).
     if let Some(url) = track.stream_url.as_deref().filter(|u| !u.is_empty()) {
@@ -706,7 +706,7 @@ impl App {
         let (history_tx, history_rx) = tokio::sync::mpsc::unbounded_channel();
         let (search_tx, search_rx) = tokio::sync::mpsc::unbounded_channel();
         let (browse_tx, browse_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (mpris_cmd_tx, mpris_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (media_cmd_tx, media_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         // Fetch the home feed once in the background: personalized when
         // signed in, trending otherwise. Startup never waits on the network.
         let (home_tx, home_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -744,10 +744,10 @@ impl App {
         } else {
             None
         };
-        // MPRIS on the session bus (Linux). Demo mode stays bus-free so
-        // unit tests and `--no-player` UI work never claim a bus name.
-        let mpris = if cfg.mpris.enabled && !no_player {
-            Some(crate::mpris::start(mpris_cmd_tx.clone()))
+        // OS media controls via playwire. Demo mode stays service-free so
+        // unit tests and `--no-player` UI work never touch the OS.
+        let media = if cfg.media.enabled && !no_player {
+            Some(crate::media_controls::start(media_cmd_tx.clone()))
         } else {
             None
         };
@@ -846,9 +846,9 @@ impl App {
             module_attempts: Vec::new(),
             mute_prev_volume: None,
             last_player_poll: std::time::Instant::now(),
-            mpris,
-            mpris_cmd_tx,
-            mpris_cmd_rx,
+            media,
+            media_cmd_tx,
+            media_cmd_rx,
             search_tx,
             search_rx,
             browse_tx,
@@ -879,7 +879,7 @@ impl App {
         };
         // Publish the restored session (if any) right away: desktop media
         // controls should show the last track even before space is pressed.
-        app.sync_mpris();
+        app.sync_media();
         Ok(app)
     }
 
@@ -1040,11 +1040,11 @@ impl App {
             dirty |= self.poll_play().await;
             dirty |= self.poll_tracking();
             dirty |= self.poll_account_history();
-            dirty |= self.poll_mpris_commands().await;
+            dirty |= self.poll_media_commands().await;
             dirty |= self.maybe_register_history().await;
-            // Publish playback state to desktop clients (MPRIS diffing
-            // suppresses signal spam; position updates stay silent).
-            self.sync_mpris();
+            // Publish playback state to the OS media service (playwire
+            // diffs internally; position updates stay silent).
+            self.sync_media();
             // Checkpoint the session (position etc.) about every 30 s —
             // wall-clock based, no longer tied to the repaint rate.
             if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
@@ -1086,9 +1086,9 @@ impl App {
         if self.config_dirty {
             let _ = self.cfg.save();
         }
-        // Release the MPRIS bus name, clear Discord presence, then shut
+        // Detach the OS media controls, clear Discord presence, then shut
         // the embedded libmpv backend down.
-        self.mpris = None;
+        self.media = None;
         if let Some(tx) = self.discord_tx.take() {
             let _ = tx.send(crate::discord::PresenceMsg::Clear);
         }
@@ -1153,14 +1153,14 @@ impl App {
         }
     }
 
-    /// Publish the current playback state to desktop media controls
-    /// (no-op when MPRIS is off). Called every loop iteration; the
-    /// service suppresses `PropertiesChanged` spam internally.
-    fn sync_mpris(&self) {
-        let Some(svc) = &self.mpris else {
+    /// Publish the current playback state to the OS media controls
+    /// (no-op when disabled). Called every loop iteration; playwire
+    /// suppresses redundant updates internally.
+    fn sync_media(&self) {
+        let Some(svc) = &self.media else {
             return;
         };
-        use crate::mpris::{PlaybackStatus, Snapshot};
+        use crate::media_controls::{PlaybackStatus, Snapshot};
         let status = match self.player.state {
             PlayState::Playing => PlaybackStatus::Playing,
             PlayState::Paused => PlaybackStatus::Paused,
@@ -1182,7 +1182,11 @@ impl App {
                         .as_deref()
                         .map(crate::cover::hq_thumb)
                         .filter(|u| !u.is_empty()),
-                    crate::mpris::track_object_path(if t.id.is_empty() { &t.title } else { &t.id }),
+                    if t.id.is_empty() {
+                        t.title.clone()
+                    } else {
+                        t.id.clone()
+                    },
                     dur.map(|d| (d * 1_000_000.0) as i64),
                 )
             }
@@ -1192,7 +1196,7 @@ impl App {
                 None,
                 None,
                 None,
-                crate::mpris::no_track_path(),
+                String::new(),
                 None,
             ),
         };
@@ -1217,19 +1221,16 @@ impl App {
             volume: (self.cfg.player.volume.min(100) as f64) / 100.0,
             can_go_next,
             can_go_previous: self.queue_pos.map(|i| i > 0).unwrap_or(false),
-            can_play: has_track,
-            can_pause: has_track && self.player.state != PlayState::Stopped,
             can_seek: has_track && length_us.is_some(),
-            can_control: has_track,
         });
     }
 
     /// Resume playback for a Play command: unpause normally, but reload
-    /// the (kept) current track after an MPRIS Stop unloaded it in mpv.
-    async fn mpris_play(&mut self) {
+    /// the (kept) current track after a media-controls Stop unloaded it.
+    async fn media_play(&mut self) {
         if self.player.state == PlayState::Stopped {
             if let Some(t) = self.current.clone() {
-                if t.provider == "mpris" {
+                if t.provider == "remote" {
                     if let Some(url) = t.stream_url.clone() {
                         self.open_uri(url).await;
                         return;
@@ -1252,7 +1253,7 @@ impl App {
             || uri.starts_with("https://")
             || uri.starts_with("file://"))
         {
-            self.status = "MPRIS OpenUri: unsupported URI scheme".into();
+            self.status = "media OpenUri: unsupported URI scheme".into();
             return;
         }
         // Cancel any in-flight provider resolution for the previous track.
@@ -1281,7 +1282,7 @@ impl App {
             explicit: None,
             isrc: None,
             thumbnail_url: None,
-            provider: "mpris".into(),
+            provider: "remote".into(),
             stream_url: Some(uri.clone()),
         };
         if !self.queue.iter().any(|x| x.id == track.id) {
@@ -1300,14 +1301,14 @@ impl App {
             Ok(()) => {
                 self.autoplay_guard = false;
                 self.current = Some(track);
-                self.current_info = Some("via MPRIS".into());
+                self.current_info = Some("via media controls".into());
                 self.restart_spectrum(&uri, &headers, hint);
-                self.status = "Playing (via MPRIS)".into();
+                self.status = "Playing (via media controls)".into();
                 self.save_session();
                 self.send_presence();
             }
             Err(e) => {
-                self.status = format!("MPRIS OpenUri failed: {e:#}");
+                self.status = format!("media OpenUri failed: {e:#}");
                 // Resolution is over: release the guard (it used to stay
                 // set forever after a failure, killing autoplay until a
                 // manual play happened to succeed) and suppress this EOF
@@ -1316,17 +1317,17 @@ impl App {
                 self.eof_suppressed = true;
             }
         }
-        self.sync_mpris();
+        self.sync_media();
     }
 
     /// Execute commands received from desktop media clients.
-    async fn poll_mpris_commands(&mut self) -> bool {
-        use crate::mpris::MediaCommand as Cmd;
+    async fn poll_media_commands(&mut self) -> bool {
+        use crate::media_controls::MediaCommand as Cmd;
         let mut any = false;
-        while let Ok(cmd) = self.mpris_cmd_rx.try_recv() {
+        while let Ok(cmd) = self.media_cmd_rx.try_recv() {
             any = true;
             match cmd {
-                Cmd::Play => self.mpris_play().await,
+                Cmd::Play => self.media_play().await,
                 Cmd::Pause => {
                     if self.player.state == PlayState::Playing {
                         let _ = self.player.set_paused(true).await;
@@ -1335,7 +1336,7 @@ impl App {
                 }
                 Cmd::PlayPause => {
                     if self.player.state == PlayState::Stopped && self.current.is_some() {
-                        self.mpris_play().await;
+                        self.media_play().await;
                     } else {
                         let _ = self.player.toggle().await;
                         self.send_presence();
@@ -1388,7 +1389,7 @@ impl App {
             }
         }
         if any {
-            self.sync_mpris();
+            self.sync_media();
         }
         any
     }
@@ -4429,24 +4430,23 @@ impl App {
                 self.config_dirty = true;
             }
             9 => {
-                self.cfg.mpris.enabled = !self.cfg.mpris.enabled;
-                if self.cfg.mpris.enabled {
-                    if !cfg!(target_os = "linux") {
+                self.cfg.media.enabled = !self.cfg.media.enabled;
+                if self.cfg.media.enabled {
+                    if self.no_player {
                         self.status =
-                            "MPRIS: ON (Linux/D-Bus only — inactive on this platform)".into();
-                    } else if self.no_player {
-                        self.status = "MPRIS: ON (inactive in --no-player demo mode)".into();
+                            "media controls: ON (inactive in --no-player demo mode)".into();
                     } else {
-                        if self.mpris.is_none() {
-                            self.mpris = Some(crate::mpris::start(self.mpris_cmd_tx.clone()));
+                        if self.media.is_none() {
+                            self.media =
+                                Some(crate::media_controls::start(self.media_cmd_tx.clone()));
                         }
-                        self.status = "MPRIS: ON (org.mpris.MediaPlayer2.tuitone)".into();
+                        self.status = "media controls: ON".into();
                     }
                 } else {
-                    // Dropping the service closes its channel, which ends
-                    // the D-Bus task and releases the bus name.
-                    self.mpris = None;
-                    self.status = "MPRIS: OFF".into();
+                    // Dropping the service detaches from the OS media
+                    // service (releases the D-Bus name / SMTC registration).
+                    self.media = None;
+                    self.status = "media controls: OFF".into();
                 }
                 self.config_dirty = true;
             }

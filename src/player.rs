@@ -285,7 +285,7 @@ impl Player {
         Ok(())
     }
 
-    /// Explicit pause/resume (MPRIS Play/Pause must not toggle blindly).
+    /// Explicit pause/resume (OS media Play/Pause must not toggle blindly).
     pub async fn set_paused(&mut self, paused: bool) -> Result<()> {
         if self.demo {
             self.state = match (paused, self.state.clone()) {
@@ -357,7 +357,7 @@ impl Player {
         await_reply(rrx).await
     }
 
-    /// Absolute seek (MPRIS `SetPosition`).
+    /// Absolute seek (MPRIS `SetPosition` / media-widget scrubbing).
     pub async fn seek_to(&mut self, pos_secs: f64) -> Result<()> {
         let pos_secs = pos_secs.max(0.0);
         if self.demo {

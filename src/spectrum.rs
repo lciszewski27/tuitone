@@ -513,7 +513,7 @@ fn analyze_ffmpeg(
         };
         carry.extend_from_slice(&buf[..n]);
         let usable = carry.len() - carry.len() % 4;
-        for chunk in carry[..usable].chunks_exact(4) {
+        for chunk in carry[..usable].as_chunks::<4>().0 {
             mono.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
             if mono.len() >= FFT_SIZE {
                 let window: Vec<f32> = mono.drain(..FFT_SIZE).collect();

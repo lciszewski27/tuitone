@@ -8,8 +8,8 @@ mod core;
 mod cover;
 mod discord;
 mod lyrics;
+mod media_controls;
 mod modules;
-mod mpris;
 mod player;
 mod providers;
 mod spectrum;
@@ -76,8 +76,9 @@ enum Commands {
     Modules,
     /// Diagnose Discord Rich Presence (socket, client, test activity)
     Discord,
-    /// Diagnose MPRIS desktop integration (session bus, player name)
-    Mpris,
+    /// Diagnose OS media-controls integration (playwire backend)
+    #[command(alias = "mpris")]
+    Media,
     /// Sign in with a YouTube Music cookie (ArchiveTune-style) or Google token
     Login {
         /// Google OAuth access token (starts with "ya29."), alternative to a cookie
@@ -681,19 +682,19 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Commands::Mpris) => {
+        Some(Commands::Media) => {
             let cfg = config::Config::load(cli.config.as_deref())?;
-            for line in crate::mpris::probe(cfg.mpris.enabled).await {
+            for line in crate::media_controls::probe(cfg.media.enabled).await {
                 println!("{line}");
             }
-            if cfg.mpris.enabled {
+            if cfg.media.enabled {
                 println!(
                     "hint: start the TUI, then control it with media keys, \
                      `playerctl -p tuitone play-pause`, or your desktop's media widget"
                 );
             } else {
                 println!(
-                    "hint: MPRIS is OFF — set enabled = true under [mpris] in {} (or toggle it in Settings)",
+                    "hint: media controls is OFF — set enabled = true under [media] in {} (or toggle it in Settings)",
                     config::config_dir().join("config.toml").display()
                 );
             }

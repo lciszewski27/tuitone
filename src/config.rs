@@ -44,8 +44,10 @@ pub struct Config {
     pub lyrics: LyricsConfig,
     #[serde(default)]
     pub spectrum: SpectrumConfig,
-    #[serde(default)]
-    pub mpris: MprisConfig,
+    /// OS media controls (playwire). The `[media]` section; the legacy
+    /// `[mpris]` section name is still accepted.
+    #[serde(default, alias = "mpris")]
+    pub media: MediaConfig,
     #[serde(default)]
     pub canvas: CanvasConfig,
     /// Resolved config path (`--config` or the default). Set by `load`;
@@ -340,15 +342,16 @@ impl Default for SpectrumConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MprisConfig {
-    /// Publish playback on the D-Bus session bus as
-    /// `org.mpris.MediaPlayer2.tuitone` (GNOME/KDE media controls, media
-    /// keys, `playerctl`). Linux only; ignored on other platforms and
-    /// when running with `--no-player`.
+pub struct MediaConfig {
+    /// Publish playback to the OS media controls via playwire (MPRIS on
+    /// Linux — same `org.mpris.MediaPlayer2.tuitone` identity as before —
+    /// SMTC on Windows, Now Playing on macOS), and receive media keys /
+    /// widget commands from there. Ignored when running with
+    /// `--no-player`.
     #[serde(default = "d_true")]
     pub enabled: bool,
 }
-impl Default for MprisConfig {
+impl Default for MediaConfig {
     fn default() -> Self {
         Self { enabled: true }
     }
@@ -365,7 +368,7 @@ impl Default for Config {
             discord: DiscordConfig::default(),
             lyrics: LyricsConfig::default(),
             spectrum: SpectrumConfig::default(),
-            mpris: MprisConfig::default(),
+            media: MediaConfig::default(),
             canvas: CanvasConfig::default(),
             config_path: None,
         }
