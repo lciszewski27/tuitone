@@ -214,6 +214,29 @@ src/
 
 UI conventions: every screen is a set of rounded cards; a card title never truncates a key hint mid-word (`theme::fit_title` drops the hint first); panes wider than ~90–96 cells sit side by side, narrower ones stack vertically. Each screen is snapshot-tested with ratatui's `TestBackend` at 110 and 70 columns.
 
+## ⚡ Performance & footprint
+
+Measured on the maintainer's machine (AMD Ryzen 5 5600X, 16 GiB RAM, Linux,
+2026-12-11) with the release binary — your numbers will vary, especially
+anything network-bound. Reproduce with [`scripts/benchmark.sh`](scripts/benchmark.sh).
+
+| Metric | Measured |
+|---|---|
+| Release binary size | ~18 MiB (stripped, LTO) |
+| CLI spawn (`tuitone --help`, median of 15) | ~74 ms (mostly dynamic-linker work on the large dependency closure) |
+| TUI spawn → first frame (`--no-player`, via pty) | ~0.3 s |
+| Idle memory, demo mode (`--no-player`, nothing playing) | ~64 MiB PSS median (54–64 MiB; ~116 MiB RSS incl. shared pages) |
+| Idle memory, libmpv attached (nothing playing) | ~60–71 MiB PSS median across runs (~112–123 MiB RSS) |
+| `tuitone search queen -n 5` | ~0.7–0.9 s (dominated by the YouTube Music round-trip) |
+| Hermetic test suite | 104 tests in ~0.3 s (excluding compile time) |
+
+Notes: PSS (proportional set size) is the honest footprint — RSS counts
+shared-library pages (libmpv, ffmpeg, TLS) in full for every process.
+Startup spikes above these medians briefly while the home feed, cover art,
+and session queue load; the medians above are steady-state idle samples
+over ~9 s. Playback itself is delegated to the linked libmpv, and the
+spectrum adds a background decode thread only while a stream plays.
+
 ### Playback flow (ArchiveTune core model)
 
 1. User picks a track → `App::play_track` (also fetches thumbnail → cover art). Stream resolution and lyrics fetching run in background tasks, so the TUI keeps responding while a module/provider is queried.

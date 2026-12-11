@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest an enhancement for tuitone.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What are you trying to do that tuitone does not let you do today?
+      placeholder: |
+        When I ..., I expect to be able to ..., but tuitone currently ...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      placeholder: |
+        Describe the behavior you would like (keyboard flow, screen placement,
+        config key name if relevant, etc.). If this mirrors ArchiveTune or
+        YouTube Music web behavior, say so — tuitone follows those references.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      placeholder: |
+        Workarounds you use today, related features in other players, or why
+        module (.arch) providers cannot already cover this.
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This fits the existing architecture (providers / .arch modules / TUI screens) rather than needing a new backend.
+        - label: This is about an .arch module's behavior, not tuitone core (describe the module instead if so).
