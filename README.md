@@ -178,20 +178,26 @@ src/
   main.rs        CLI (tui / login / account / history / suggest / search / package / check /
                  inspect / modules / module-test / module-resolve / browse / module-config /
                  lyrics / spectrum / discord / media)
-  app.rs         App state, queue, key handling, search→resolve→play flow, cover fetch
-  config.rs      TOML config + XDG (Linux) / AppData (Windows) paths
-  core.rs        Track/Album/Artist/Playlist/ArtistRelease/StreamInfo/Lyrics + MusicProvider trait
-  cover.rs       Cover art: ratatui-image probe (Kitty/Sixel/iTerm2/halfblocks) + thumb cache
-  providers/     ytmusic.rs (ArchiveTune-core-style multi-client + auth, suggestions,
-                 home feed, history sync, in-process decipher, yt-dlp last resort), local stub
-  modules/       manifest.rs (spec validation) / package.rs (.arch ZIP+sha256)
-                 runtime.rs (QuickJS + host APIs + Promise draining)
-                 manager.rs (install/order/resolve/matcher)
-  player.rs      Embedded libmpv on a dedicated thread (never opens a window; Tokio channels) + demo mode
-  media_controls.rs  OS media controls via playwire (MPRIS/SMTC/Now Playing)
-  spectrum.rs    Background decode (Symphonia + Opus, local file:// included) + FFT into 24 bands
-  lyrics.rs      Lyrics providers (module → unison → lrc.red → lrclib → SimpMusic → KuGou) + source chooser
-  discord.rs     Discord Rich Presence
+  app/           App state split by concern (mod.rs struct + new/run loop; playback, search,
+                 browse, prepare, media, keys, persistence, storyboard modules)
+  config/        TOML config + XDG (Linux) / AppData (Windows) paths
+  core/          model.rs (Track/Album/Artist/Playlist/ArtistRelease/StreamInfo/Lyrics) +
+                 provider.rs (MusicProvider trait)
+  cover/         Cover art: ratatui-image probe (Kitty/Sixel/iTerm2/halfblocks) + thumb cache
+  providers/     mod.rs + local.rs stub; ytmusic/ (ArchiveTune-core-style multi-client in
+                 client.rs, auth in auth.rs, in-process decipher in decipher.rs, response
+                 parsing in parse.rs; suggestions, home feed, history sync, yt-dlp last resort)
+  modules/       archive_tune/ (manifest.rs spec validation / package.rs .arch ZIP+sha256 /
+                 manager.rs install/order/resolve/matcher), runtime/ (QuickJS + host APIs +
+                 Promise draining), native/ (reserved for a future native API)
+  player/        mod.rs (async Player API + demo mode) / backend.rs (embedded libmpv on a
+                 dedicated thread, never opens a window; Tokio channels)
+  platform/      media_controls/ (state.rs + playwire service: MPRIS/SMTC/Now Playing)
+  history/       Session restore state + search-history/liked/listening-history files
+  spectrum/      mod.rs background decode (Symphonia + Opus, local file:// included) + bands.rs FFT into 24 bands
+  lyrics/        mod.rs lyrics providers (module → unison → lrc.red → lrclib → SimpMusic → KuGou) + source chooser; parse.rs LRC/TTML parsing
+  discord/       Discord Rich Presence
+  canvas.rs      Storyboard/canvas video frames for the Now Playing pane
   ui/            Repaint layer, one module per concern:
     mod.rs         `draw` + the screen dispatch, responsive root layout
     theme.rs       palette, card blocks, width-aware title fitting, text truncation

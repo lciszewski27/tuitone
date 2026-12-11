@@ -1,8 +1,8 @@
 //! Module management: installing `.arch` files, settings, priorities.
 
 use super::package::{load_arch, InstalledModule};
-use super::runtime::{JsModule, SongContext};
 use crate::core::{Lyrics, StreamInfo, Track};
+use crate::modules::runtime::{JsModule, SongContext};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

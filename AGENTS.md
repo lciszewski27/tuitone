@@ -70,22 +70,32 @@ src/
   main.rs          clap CLI: tui, login, account, history, suggest, search,
                    package, check, inspect, modules, module-test,
                    module-resolve, browse, module-config, lyrics, spectrum
-  app.rs           App state, event loop, key handling, background message
-                   channels, queue/play flow, persistence
-  config.rs        TOML config + XDG/AppData paths, defaults (`d_*` fns)
-  core.rs          Track/Album/Artist/Playlist/StreamInfo/Lyrics +
-                   the `MusicProvider` trait every source implements
-  providers/       ytmusic.rs (InnerTube clients, auth, history sync,
-                   yt-dlp fallback), local stub
-  modules/         manifest.rs (validation) / package.rs (.arch ZIP+sha256)
-                   runtime.rs (QuickJS + host APIs) / manager.rs
-                   (install/order/resolve/matcher)
-  player.rs        embedded libmpv on a dedicated thread (Tokio command/
-                   snapshot channels, property-observer events) + demo mode
-  cover.rs         ratatui-image picker + thumbnail cache
-  spectrum.rs      background decode + FFT into 24 bands
-  lyrics.rs        lyrics provider chain
-  discord.rs       Rich Presence
+  app/             App state split by concern: mod.rs (struct, new/run loop),
+                   playback.rs, search.rs, browse.rs, prepare.rs (lyrics/
+                   covers/canvas), media.rs, keys.rs, persistence.rs,
+                   storyboard.rs; background message channels, queue/play flow
+  config/          TOML config + XDG/AppData paths, defaults (`d_*` fns)
+  core/            model.rs (Track/Album/Artist/Playlist/StreamInfo/Lyrics) +
+                   provider.rs (the `MusicProvider` trait every source implements)
+  providers/       mod.rs (default provider) / local.rs stub /
+                   ytmusic/ (mod.rs = client impl + fallback order,
+                   client.rs profiles, auth.rs cookies/SAPISIDHASH,
+                   decipher.rs player-JS extraction, parse.rs responses;
+                   history sync, yt-dlp fallback)
+  modules/         archive_tune/ (manifest.rs validation / package.rs .arch
+                   ZIP+sha256 / manager.rs install/order/resolve/matcher) +
+                   runtime/ (QuickJS + host APIs) + native/ (reserved)
+  player/          mod.rs (async Player API + demo mode) / backend.rs
+                   (embedded libmpv on a dedicated thread; Tokio command/
+                   snapshot channels, property-observer events)
+  platform/        media_controls/ (state.rs snapshot/commands +
+                   mod.rs playwire service: MPRIS/SMTC/Now Playing)
+  history/         session state + search-history/liked/listening-history files
+  cover/           ratatui-image picker + thumbnail cache
+  spectrum/        mod.rs (background decode) + bands.rs (24-band FFT)
+  lyrics/          mod.rs (provider chain) + parse.rs (LRC/TTML parsing)
+  discord/         Rich Presence
+  canvas.rs        storyboard/canvas video frames for the Now Playing pane
   ui/              one module per screen (see below)
 ```
 
@@ -96,7 +106,7 @@ src/
 - `header.rs`, `search.rs`, `queue.rs`, `library.rs`, `settings.rs`, `now.rs` —
   one screen each, exporting a single `pub(super) fn draw_*`.
 - `visualizer.rs` — spectrum bars/labels/colors **and** synced-lyrics rendering.
-- `player.rs` — the now-playing footer.
+- `player.rs` (in `ui/`) — the now-playing footer.
 - `mod.rs` — `draw()`, the screen dispatch, and the cross-screen snapshot tests.
 
 Add a new screen as a new module + one dispatch arm; do not grow `mod.rs`.
@@ -224,4 +234,4 @@ needs a `#[cfg(windows)]` branch and a `cargo check --all-targets` that
 still passes. Never read a `bool` property back through libmpv2
 (`get_property::<bool>` is unsound there — it reads into a 1-byte slot
 while mpv writes a C int); `pause`/`eof-reached` come from observed
-property events instead (see `refresh` in `player.rs`).
+property events instead (see `refresh` in `player/backend.rs`).

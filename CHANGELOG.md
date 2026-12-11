@@ -7,6 +7,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Changed
+- Source tree reorganized into per-feature directories with no behavior
+  changes: `app/` (split by concern: playback/search/browse/prepare/media/
+  keys/persistence/storyboard), `core/` (model + provider trait),
+  `player/` (async API + libmpv backend thread), `providers/` (local stub +
+  `ytmusic/` split into client/auth/decipher/parse), `modules/`
+  (`archive_tune/` format code vs `runtime/` QuickJS host, `native/`
+  reserved), `platform/media_controls/` (state + playwire service),
+  `history/` (session + history/liked/search-history files), and
+  `config/`, `cover/`, `discord/`, `lyrics/` (+parse), `spectrum/` (+bands)
+  as directory modules. CLI commands, config format, `.arch` format, and
+  on-disk data files are unchanged.
 - Playback backend migrated from an external `mpv` daemon (JSON IPC over a
   Unix socket / Windows named pipe) to libmpv embedded in-process
   (`libmpv2` bindings). A dedicated thread owns the player handle; the UI

@@ -7,9 +7,10 @@ mod config;
 mod core;
 mod cover;
 mod discord;
+mod history;
 mod lyrics;
-mod media_controls;
 mod modules;
+mod platform;
 mod player;
 mod providers;
 mod spectrum;
@@ -224,13 +225,15 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Some(Commands::Package { src, out }) => {
-            let sha =
-                modules::package::pack_dir(std::path::Path::new(&src), std::path::Path::new(&out))?;
+            let sha = modules::archive_tune::package::pack_dir(
+                std::path::Path::new(&src),
+                std::path::Path::new(&out),
+            )?;
             println!("OK: {out} (provider.js sha256: {sha})");
             Ok(())
         }
         Some(Commands::Check { file }) | Some(Commands::Inspect { file }) => {
-            let m = modules::package::load_arch(std::path::Path::new(&file))?;
+            let m = modules::archive_tune::package::load_arch(std::path::Path::new(&file))?;
             println!("id:       {}", m.manifest.module.id);
             println!("name:     {}", m.name());
             println!("version:  {}", m.manifest.module.version);
@@ -254,7 +257,7 @@ async fn main() -> Result<()> {
                 modules::runtime::JsModule::new(m.provider_js.clone(), m.settings_values.clone());
             let exports = js.exports()?;
             println!("exports:  {}", exports.join(", "));
-            match modules::manager::verify_capabilities(&m, &exports) {
+            match modules::archive_tune::manager::verify_capabilities(&m, &exports) {
                 Ok(()) => {}
                 Err(e) => println!("ERROR: {e:#}"),
             }
@@ -328,7 +331,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Modules) => {
-            let mut mm = modules::manager::ModuleManager::new(config::modules_dir());
+            let mut mm = modules::archive_tune::manager::ModuleManager::new(config::modules_dir());
             let _ = mm.load_from_disk();
             if mm.modules.is_empty() {
                 println!("No modules in {}", config::modules_dir().display());
@@ -345,7 +348,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::ModuleTest { file, query }) => {
-            let m = modules::package::load_arch(std::path::Path::new(&file))?;
+            let m = modules::archive_tune::package::load_arch(std::path::Path::new(&file))?;
             let storage = config::modules_dir().join(format!("{}.storage.json", m.id()));
             let js = modules::runtime::JsModule::with_storage(
                 m.provider_js.clone(),
@@ -390,7 +393,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::ModuleResolve { module, query }) => {
-            let mut mm = modules::manager::ModuleManager::new(config::modules_dir());
+            let mut mm = modules::archive_tune::manager::ModuleManager::new(config::modules_dir());
             mm.load_from_disk()?;
             if mm.modules.is_empty() {
                 println!(
@@ -500,7 +503,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::ModuleConfig { id, key, value }) => {
-            let mut mm = modules::manager::ModuleManager::new(config::modules_dir());
+            let mut mm = modules::archive_tune::manager::ModuleManager::new(config::modules_dir());
             mm.load_from_disk()?;
             let m = mm.modules.iter().find(|m| m.id() == id).context(format!(
                 "module '{id}' is not installed (see `tuitone modules`; dir: {})",
@@ -684,7 +687,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Media) => {
             let cfg = config::Config::load(cli.config.as_deref())?;
-            for line in crate::media_controls::probe(cfg.media.enabled).await {
+            for line in crate::platform::media_controls::probe(cfg.media.enabled).await {
                 println!("{line}");
             }
             if cfg.media.enabled {
