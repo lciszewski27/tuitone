@@ -470,7 +470,16 @@ impl Config {
         if p.exists() {
             let txt = std::fs::read_to_string(&p)
                 .with_context(|| format!("cannot read {}", p.display()))?;
-            cfg = toml::from_str(&txt).context("invalid config.toml")?;
+            let mut table: toml::Table = toml::from_str(&txt).context("invalid config.toml")?;
+            // Self-heal files a legacy save broke (see `drop_legacy_mpris`):
+            // both `[media]` and its alias `[mpris]` present would
+            // otherwise fail as a duplicate `media` field.
+            if table.contains_key("media") {
+                drop_legacy_mpris(&mut table);
+            }
+            cfg = toml::Value::Table(table)
+                .try_into()
+                .context("invalid config.toml")?;
         } else if path.is_none() {
             // Write a default config on first launch (owner-only: it will
             // eventually hold the session cookie).
@@ -495,10 +504,25 @@ impl Config {
             .and_then(|s| toml::from_str(&s).ok())
             .unwrap_or_default();
         let mine: toml::Table = toml::from_str(&toml::to_string(self)?).unwrap_or_default();
+        // We always write the canonical `[media]` table; a legacy
+        // `[mpris]` table in the file must go, or the merged result
+        // has both and the next load dies on a duplicate field.
+        if mine.contains_key("media") {
+            drop_legacy_mpris(&mut table);
+        }
         merge_toml(&mut table, mine);
         write_private(&p, &toml::to_string_pretty(&table)?)?;
         Ok(())
     }
+}
+
+/// Remove the legacy `[mpris]` table. `[mpris]` was the pre-rename name
+/// of `[media]` and is kept as a serde alias on load, but having both
+/// tables in one file is a duplicate-field error. Callers invoke this
+/// only when the canonical `[media]` table is (being) written, so a
+/// lone legacy table still loads through the alias.
+fn drop_legacy_mpris(table: &mut toml::Table) {
+    table.remove("mpris");
 }
 
 fn merge_toml(base: &mut toml::Table, over: toml::Table) {
@@ -572,5 +596,54 @@ mod tests {
         let cfg: Config = toml::from_str("[player]\nvolume = 90\n").unwrap();
         assert_eq!(cfg.player.repeat_mode(), RepeatMode::Off);
         assert!(!cfg.player.shuffle);
+    }
+
+    fn temp_config(name: &str, contents: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "tuitone-config-test-{}-{name}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&p, contents).unwrap();
+        p
+    }
+
+    #[test]
+    fn load_heals_file_with_both_media_and_legacy_mpris() {
+        // Regression: a save used to merge [media] into a legacy file
+        // while keeping [mpris], bricking the next load with
+        // "duplicate field `media`". The canonical table wins.
+        let p = temp_config(
+            "both",
+            "[media]\nenabled = true\n[mpris]\nenabled = false\n",
+        );
+        let cfg = Config::load(p.to_str()).unwrap();
+        assert!(cfg.media.enabled);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn load_accepts_lone_legacy_mpris_table() {
+        let p = temp_config("legacy", "[mpris]\nenabled = false\n");
+        let cfg = Config::load(p.to_str()).unwrap();
+        assert!(!cfg.media.enabled);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn save_drops_legacy_mpris_instead_of_duplicating_media() {
+        let p = temp_config("save", "[mpris]\nenabled = false\n");
+        let cfg = Config::load(p.to_str()).unwrap();
+        assert!(!cfg.media.enabled);
+        cfg.save().unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            !text.contains("[mpris]"),
+            "legacy table survived save:\n{text}"
+        );
+        assert!(text.contains("[media]"), "canonical table missing:\n{text}");
+        // And the saved file loads again, keeping the legacy value.
+        let reloaded = Config::load(p.to_str()).unwrap();
+        assert!(!reloaded.media.enabled);
+        let _ = std::fs::remove_file(&p);
     }
 }
