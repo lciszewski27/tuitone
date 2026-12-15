@@ -28,6 +28,15 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   left-clicking one opens its song, curator, or source page in the system
   browser.
 
+### Fixed
+- Discord Rich Presence never connected on Windows: the
+  `discord-rich-presence` crate opened `\\?\pipe\discord-ipc-N`, a path form
+  `CreateFile` rejects for named pipes. RPC now uses an in-house IPC client
+  (`\\.\pipe\...` on Windows, Unix socket elsewhere, one shared framing and
+  handshake), and activity timestamps are sent in milliseconds as the IPC
+  schema requires (seconds were read by Discord as 1970 dates, breaking the
+  elapsed timer on every platform).
+
 ## [0.1.5] - 2026-12-15
 
 ### Added
