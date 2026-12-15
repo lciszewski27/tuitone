@@ -148,18 +148,18 @@ impl App {
             }
             // Unison requires its credit at the END of the lyrics:
             // append it after a blank separator line, one synced line
-            // per credit line ("submitted by …" gets its own row), all
+            // per credit row ("submitted by …" gets its own row), all
             // flagged `credit` so they render dim gray instead of being
-            // karaoke-highlighted. Plain lyrics get the same text via
-            // display_text instead.
+            // karaoke-highlighted. Each row carries its link target so
+            // the UI can make it clickable without printing the URL.
             if !self.lyrics_lines.is_empty() {
-                if let Some(credit) = crate::lyrics::attribution_line(l) {
+                if let Some(rows) = crate::lyrics::attribution_rows(l) {
                     let t = self
                         .lyrics_lines
                         .last()
                         .map(|x| x.end_secs.unwrap_or(x.time_secs))
                         .unwrap_or(0.0);
-                    let mut push_credit = |text: &str| {
+                    let mut push_credit = |text: &str, link: Option<String>| {
                         self.lyrics_lines.push(crate::lyrics::LrcLine {
                             time_secs: t,
                             end_secs: None,
@@ -167,11 +167,12 @@ impl App {
                             words: Vec::new(),
                             backing: None,
                             credit: true,
+                            link,
                         });
                     };
-                    push_credit("");
-                    for line in credit.lines() {
-                        push_credit(line);
+                    push_credit("", None);
+                    for row in rows {
+                        push_credit(&row.text, row.url);
                     }
                 }
             }

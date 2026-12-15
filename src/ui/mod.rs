@@ -35,6 +35,9 @@ use search::draw_search;
 use settings::{draw_help, draw_settings};
 
 pub fn draw(f: &mut Frame, app: &crate::app::App) {
+    // Links from the previous frame are stale; widgets re-register the
+    // ones they actually draw (and keep visible) below.
+    app.clear_click_targets();
     f.render_widget(
         Block::default().style(Style::default().bg(BG).fg(TEXT)),
         f.area(),
@@ -42,9 +45,9 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(8),
-            Constraint::Length(6),
+            Constraint::Length(5),
         ])
         .split(f.area());
 
@@ -62,8 +65,10 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
 
     draw_player(f, app, root[2]);
 
-    // Modal popups render last, over everything else.
+    // Modal popups render last, over everything else; while one is open
+    // links underneath must not be clickable through it.
     if app.lyrics_overlay {
+        app.clear_click_targets();
         visualizer::draw_lyrics_overlay(f, app);
     }
 }
@@ -121,29 +126,12 @@ mod tests {
         // their full width instead of being truncated to a few cells.
         let settings = render_screen(crate::app::Screen::Settings, 70, 24).await;
         assert!(settings.contains("Autoplay next track"), "{settings}");
-        assert!(settings.contains("Spectrum visualizer"), "{settings}");
+        assert!(settings.contains("Modules & status"), "{settings}");
         let help = render_screen(crate::app::Screen::Help, 70, 24).await;
         assert!(help.contains("search (←/→ · Del · Ctrl+W edit)"), "{help}");
         let library = render_screen(crate::app::Screen::Library, 70, 24).await;
         assert!(library.contains("Favorites"), "{library}");
         assert!(library.contains("Recently played"), "{library}");
-    }
-
-    #[test]
-    fn fit_title_drops_the_hint_before_chopping_it() {
-        // Roomy: label + hint.
-        assert_eq!(
-            fit_title("Queue (3)", Some("x remove"), 40),
-            "Queue (3) · x remove"
-        );
-        // Tight: hint is dropped, label stays whole.
-        assert_eq!(
-            fit_title("Queue (3)", Some("↑↓ select · Enter play"), 14),
-            "Queue (3)"
-        );
-        // Too tight even for the label: truncated with an ellipsis.
-        let t = fit_title("Recently played (12)", None, 12);
-        assert!(t.ends_with('…') && textwrap::core::display_width(&t) <= 12);
     }
 
     #[tokio::test]
@@ -300,8 +288,8 @@ mod tests {
 
     #[tokio::test]
     async fn track_durations_right_align() {
-        // Durations form a right-hand column: both tracks' [m:ss] end at
-        // the same column despite very different title lengths.
+        // Durations form a right-hand column: both tracks' m:ss labels end
+        // at the same column despite very different title lengths.
         let mut app = crate::app::App::new(crate::config::Config::default(), true)
             .await
             .unwrap();
@@ -331,21 +319,28 @@ mod tests {
             },
         ];
         let text = buffer_text(&render_custom(&app, 110, 30).await, 110, 30);
-        let cols: Vec<usize> = ["[3:45]", "[1:05]"]
+        let cols: Vec<usize> = ["3:45", "1:05"]
             .iter()
             .map(|d| {
                 let line = text.lines().find(|l| l.contains(d)).expect(d);
-                line.rfind(']').expect("closing bracket")
+                // Byte offsets differ because box-drawing glyphs are
+                // multibyte; compare display columns instead.
+                let at = line.rfind(d).expect(d);
+                textwrap::core::display_width(&line[..at]) + textwrap::core::display_width(d)
             })
             .collect();
         assert_eq!(
             cols[0], cols[1],
             "durations must share a right column:\n{text}"
         );
-        // Unknown durations hide the column instead of showing [--:--].
+        // Unknown durations hide the column instead of showing a placeholder.
+        let unknown_row = text
+            .lines()
+            .find(|l| l.contains("No duration known"))
+            .expect("unknown-duration row");
         assert!(
-            !text.contains("[--:--]"),
-            "no placeholder durations:\n{text}"
+            !unknown_row.contains("--:--"),
+            "no placeholder duration on the row:\n{unknown_row}"
         );
     }
 
@@ -361,10 +356,7 @@ mod tests {
         for y in 0..30u16 {
             for x in 0..109u16 {
                 let c = &buf[(x, y)];
-                if c.symbol() == "O"
-                    && buf[(x + 1, y)].symbol() == "N"
-                    && c.bg == ratatui::style::Color::Rgb(166, 227, 161)
-                {
+                if c.symbol() == "O" && buf[(x + 1, y)].symbol() == "N" && c.bg == GOOD {
                     found = true;
                 }
             }
@@ -408,7 +400,7 @@ mod tests {
         // Queue is the list plus a Now Playing rail, at both sizes.
         for (w, h) in [(110, 30), (70, 24)] {
             let text = render_screen(crate::app::Screen::Queue, w, h).await;
-            assert!(text.contains("Queue ("), "queue list title at {w}:\n{text}");
+            assert!(text.contains("Queue ·"), "queue list title at {w}:\n{text}");
             assert!(
                 text.contains("Now Playing"),
                 "now-playing rail at {w}:\n{text}"
@@ -454,10 +446,16 @@ mod tests {
         ];
         for (w, h) in [(110, 30), (70, 24)] {
             let text = buffer_text(&render_custom(&app, w, h).await, w, h);
-            assert!(text.contains("Album: Master of Puppets"), "{text}");
+            assert!(text.contains("Album"), "{text}");
+            assert!(text.contains("Master of Puppets"), "{text}");
             assert!(text.contains("Battery"), "{text}");
-            assert!(text.contains("[5:13]"), "duration shown at {w}:\n{text}");
-            // The hint fits at 110; at 70 fit_title drops it whole (by
+            // Album identity lives in the artwork header: artist, count and
+            // runtime beside the cover, above the "Tracks" rule.
+            assert!(text.contains("Metallica"), "{text}");
+            assert!(text.contains("2 tracks"), "{text}");
+            assert!(text.contains("Tracks"), "{text}");
+            assert!(text.contains("5:13"), "duration shown at {w}:\n{text}");
+            // The hint fits at 110; at 70 card_hint drops it whole (by
             // design) rather than clipping it mid-word.
             if w >= 100 {
                 assert!(text.contains("Enter play"), "hints at {w}:\n{text}");
@@ -504,7 +502,7 @@ mod tests {
         app.browse_preview_track = Some(top);
         for (w, h) in [(110, 30), (70, 24)] {
             let text = buffer_text(&render_custom(&app, w, h).await, w, h);
-            assert!(text.contains("Artist: Metallica"), "{text}");
+            assert!(text.contains("Artist · Metallica"), "{text}");
             assert!(text.contains("Top tracks"), "{text}");
             assert!(
                 text.contains("Nothing Else Matters"),
@@ -553,9 +551,9 @@ mod tests {
             "animated frame expected, got {g:?}"
         );
         app.player.state = PlayState::Paused;
-        assert_eq!(playing_glyph(&app, true), "▂ ▂");
+        assert_eq!(playing_glyph(&app, true), "▐▐ ");
         app.player.state = PlayState::Stopped;
-        assert_eq!(playing_glyph(&app, true), "───");
+        assert_eq!(playing_glyph(&app, true), "▪  ");
     }
 
     #[test]

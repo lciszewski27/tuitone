@@ -1,20 +1,20 @@
-//! Now Playing: cover art, synced lyrics, and the spectrum visualizer.
+//! Now Playing: a hero card (cover art, track identity, progress), a compact
+//! spectrum strip, and the synced lyrics pane.
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
-    style::Style,
-    widgets::{Block, Paragraph},
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Paragraph},
     Frame,
 };
 
 use super::theme::*;
-use super::visualizer::{
-    big_spectrum, draw_lyrics_off, draw_synced_lyrics, spectrum_title, square_placeholder,
-};
+use super::visualizer::{big_spectrum, draw_lyrics_off, draw_synced_lyrics, spectrum_title};
 
-pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
+pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: Rect) {
     // Side-by-side cover+lyrics needs ~90 cells; below that the panes
-    // stack (cover/spectrum on top, lyrics below) instead of squeezing
+    // stack (hero/spectrum on top, lyrics below) instead of squeezing
     // both columns — same rule as Settings/Library (AGENTS.md UI rule 2).
     let wide = area.width >= 90;
     let cols = Layout::default()
@@ -30,102 +30,210 @@ pub(super) fn draw_now_playing(f: &mut Frame, app: &crate::app::App, area: ratat
         })
         .split(area);
 
-    let cover_title = match &app.current {
-        Some(t) => format!("♪ {} — {}", t.title, t.artist_line()),
-        None => "♪ Nothing playing".to_string(),
-    };
-    let (pos, _) = app.progress();
-    let spec_title = spectrum_title(app);
-
-    // Text-only terminals (no Kitty/Sixel/iTerm2): hide the cover pane
-    // entirely and give all left-column space to a big multi-row
-    // spectrum — unless the animated canvas is live, which renders
-    // fine as halfblock glyphs and takes the cover pane (ArchiveTune
-    // canvas-style motion loop: BetterLyrics/Tidal/Apple video frames,
-    // storyboard fallback).
-    let canvas_ready = app.canvas_active();
-    if !crate::cover::full_image_support() && !canvas_ready {
-        let block = card(spec_title);
-        let inner = block.inner(cols[0]);
-        f.render_widget(block, cols[0]);
-        if inner.width >= 8 && inner.height >= 3 {
-            let rows = big_spectrum(app, inner.width as usize, inner.height as usize);
-            f.render_widget(Paragraph::new(rows), inner);
-        }
-        if app.cfg.ui.show_lyrics_pane {
-            draw_synced_lyrics(f, app, cols[1], pos);
-        } else {
-            draw_lyrics_off(f, cols[1]);
-        }
-        return;
-    }
-
-    // Left: big cover (all remaining space) + EQ strip. The strip shrinks
-    // on short panes (stacked layout) so the cover keeps ≥3 rows; on very
-    // short panes the cover card is dropped entirely and the spectrum
-    // takes the whole left pane instead of an empty bordered box.
-    let show_cover = cols[0].height >= 10;
+    // Left: hero on top, spectrum strip pinned below it. The strip stays
+    // even on short panes so the screen always shows live audio.
     let spec_h = if cols[0].height >= 24 {
         6
-    } else if cols[0].height >= 14 {
-        5
+    } else if cols[0].height >= 12 {
+        4
     } else {
         3
     };
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(if show_cover {
-            [Constraint::Min(4), Constraint::Length(spec_h)]
-        } else {
-            [Constraint::Length(0), Constraint::Min(3)]
-        })
+        .constraints([Constraint::Min(4), Constraint::Length(spec_h)])
         .split(cols[0]);
 
-    let has_cover = app.cover.lock().map(|s| s.proto.is_some()).unwrap_or(false);
-    if canvas_ready {
-        // Animated canvas replaces the static cover while it plays.
-        let block = card(fit_title(&cover_title, Some("canvas"), left[0].width));
-        let inner = block.inner(left[0]);
-        f.render_widget(block, left[0]);
-        f.render_widget(Block::default().style(Style::default().bg(BG)), inner);
-        if let Ok(mut slot) = app.canvas.lock() {
-            crate::cover::render_cover(f, inner, slot.proto.as_mut());
-        }
-    } else if has_cover {
-        let block = card(fit_title(&cover_title, None, left[0].width));
-        let inner = block.inner(left[0]);
-        f.render_widget(block, left[0]);
-        // Pixel protocols write graphics outside ratatui's cell diff, so a
-        // previous frame's image is not cleared by the next one. Erase the
-        // area explicitly before drawing the current image.
-        f.render_widget(Block::default().style(Style::default().bg(BG)), inner);
-        if let Ok(mut slot) = app.cover.lock() {
-            crate::cover::render_cover(f, inner, slot.proto.as_mut());
-        }
+    draw_hero(f, app, left[0], wide);
+    draw_spectrum_strip(f, app, left[1]);
+
+    // Right: synced lyrics with the current line pinned to the middle.
+    if app.cfg.ui.show_lyrics_pane {
+        let (pos, _) = app.progress();
+        draw_synced_lyrics(f, app, cols[1], pos);
     } else {
-        let block = card(fit_title(&cover_title, None, left[0].width));
-        let inner = block.inner(left[0]);
-        f.render_widget(block, left[0]);
-        if inner.width >= 8 && inner.height >= 5 {
-            let rows = square_placeholder(inner.width as usize, inner.height as usize, "no cover");
-            f.render_widget(Paragraph::new(rows), inner);
-        }
+        draw_lyrics_off(f, cols[1]);
+    }
+}
+
+fn draw_hero(f: &mut Frame, app: &crate::app::App, area: Rect, wide: bool) {
+    let title = match &app.current {
+        Some(t) => t.title.clone(),
+        None => "Nothing playing".to_string(),
+    };
+    let block = card_hint(
+        "Now Playing",
+        Some(if wide { "Space pause" } else { "" }),
+        false,
+        area.width,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 8 || inner.height < 2 {
+        return;
     }
 
-    // Compact multi-row spectrum. It used to be a 5-row card with a single
-    // line of glyphs inside, so it took space without looking like a spectrum.
-    let block = card(spec_title);
-    let inner = block.inner(left[1]);
-    f.render_widget(block, left[1]);
+    let (pos, dur) = app.progress();
+    let ratio = match dur {
+        Some(d) if d > 0.0 => (pos / d).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let (state_label, state_c) = match app.player.state {
+        crate::player::PlayState::Playing => ("PLAYING", GOOD),
+        crate::player::PlayState::Paused => ("PAUSED", WARN),
+        crate::player::PlayState::Stopped => ("STOPPED", DIM),
+    };
+
+    let (artist, album) = match &app.current {
+        Some(t) => (
+            t.artist_line(),
+            t.album
+                .clone()
+                .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(&t.title)),
+        ),
+        None => ("Press / and search to start".to_string(), None),
+    };
+    let w = inner.width as usize;
+
+    // The text block is built first: title, artist, (album), progress,
+    // and — only when wide — the state line. Narrow terminals drop the
+    // optional lines instead of squeezing artwork and text into 4 rows.
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            truncate_text(&title, w),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            truncate_text(&artist, w),
+            Style::default().fg(SUBTEXT),
+        )),
+    ];
+    if inner.height >= 4 {
+        let mut meta: Vec<Span> = Vec::new();
+        if let Some(album) = album {
+            meta.push(Span::styled(album, Style::default().fg(ACCENT2)));
+        }
+        if wide && inner.height >= 5 {
+            if let Some(d) = dur {
+                if !meta.is_empty() {
+                    meta.push(dim_span("  ·  "));
+                }
+                meta.push(dim_span(fmt_clock(d)));
+            }
+        }
+        if !meta.is_empty() {
+            lines.push(Line::from(truncate_spans(meta, w)));
+        }
+    }
+    // Progress: times at both ends, bar in between.
+    let pos_s = fmt_clock(pos);
+    let dur_s = dur.map(fmt_clock).unwrap_or_else(|| "--:--".into());
+    let bar_w = w.saturating_sub(pos_s.len() + dur_s.len() + 3).max(6);
+    let mut progress = vec![Span::styled(
+        format!("{pos_s} "),
+        Style::default().fg(SUBTEXT),
+    )];
+    progress.extend(progress_bar(ratio, bar_w));
+    progress.push(Span::styled(format!(" {dur_s}"), Style::default().fg(DIM)));
+    lines.push(Line::from(progress));
+    if wide && inner.height >= 6 {
+        let mut state = vec![pill(state_label, state_c)];
+        if let Some(info) = app.current_info.as_deref().filter(|s| !s.is_empty()) {
+            state.push(Span::styled(
+                format!("  {info}"),
+                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+            ));
+        }
+        lines.push(Line::from(truncate_spans(state, w)));
+    }
+
+    // Artwork takes whatever height is left over, but only when it can be
+    // a meaningful square; otherwise the text owns the card and centers.
+    let text_h = lines.len() as u16;
+    let free = inner.height.saturating_sub(text_h + 1);
+    let show_art = free >= 6 && inner.width >= 16;
+    let (art_area, text_area) = if show_art {
+        (
+            Some(Rect {
+                height: free,
+                ..inner
+            }),
+            Rect {
+                y: inner.y + free + 1,
+                height: text_h,
+                ..inner
+            },
+        )
+    } else {
+        (
+            None,
+            Rect {
+                y: inner.y + inner.height.saturating_sub(text_h) / 2,
+                height: text_h,
+                ..inner
+            },
+        )
+    };
+
+    if let Some(rows0) = art_area {
+        let art = centered_square(rows0);
+        let canvas_ready = app.canvas_active();
+        let has_cover = app.cover.lock().map(|s| s.proto.is_some()).unwrap_or(false);
+        if (canvas_ready || has_cover) && art.width >= 4 && art.height >= 2 {
+            f.render_widget(Block::default().style(Style::default().bg(PANEL)), art);
+            if canvas_ready {
+                if let Ok(mut slot) = app.canvas.lock() {
+                    crate::cover::render_cover(f, art, slot.proto.as_mut());
+                }
+            } else if let Ok(mut slot) = app.cover.lock() {
+                crate::cover::render_cover(f, art, slot.proto.as_mut());
+            }
+        } else if art.width >= 8 && art.height >= 3 {
+            let tile = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL));
+            let tile_inner = tile.inner(art);
+            f.render_widget(tile, art);
+            let hint = if tile_inner.width >= 24 {
+                "Album art appears here."
+            } else {
+                ""
+            };
+            empty_state(f, tile_inner, "♪", "No cover art", hint);
+        }
+    }
+    f.render_widget(Paragraph::new(lines), text_area);
+}
+
+fn draw_spectrum_strip(f: &mut Frame, app: &crate::app::App, area: Rect) {
+    let block = card(spectrum_title(app));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
     if inner.width >= 8 && inner.height >= 1 {
         let rows = big_spectrum(app, inner.width as usize, inner.height as usize);
         f.render_widget(Paragraph::new(rows), inner);
     }
+}
 
-    // Right: synced lyrics with current-line highlight, auto-scrolled.
-    if app.cfg.ui.show_lyrics_pane {
-        draw_synced_lyrics(f, app, cols[1], pos);
+/// Largest square (in cells, 2:1 cell aspect) that fits `area`, centered.
+fn centered_square(area: Rect) -> Rect {
+    let h = (area.width as u32 / 2).min(area.height as u32) as u16;
+    let w = (h * 2).min(area.width);
+    Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn fmt_clock(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
     } else {
-        draw_lyrics_off(f, cols[1]);
+        format!("{}:{:02}", s / 60, s % 60)
     }
 }

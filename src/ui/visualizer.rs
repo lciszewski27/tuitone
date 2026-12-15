@@ -1,9 +1,10 @@
 //! Lyrics rendering and the spectrum visualizer (bars, colours, labels).
 
 use ratatui::{
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::{Paragraph, Widget, Wrap},
     Frame,
 };
 
@@ -11,14 +12,22 @@ use super::theme::*;
 use crate::player::PlayState;
 
 pub(super) fn spectrum_color(amp: f64) -> Color {
-    const LOW: (u8, u8, u8) = (166, 227, 161); // GOOD green
-    const MID: (u8, u8, u8) = (137, 180, 250); // ACCENT blue
-    const HIGH: (u8, u8, u8) = (243, 139, 168); // PINK
+    // Palette endpoints come from the theme, so a re-theme never leaves the
+    // analyzer on stale colours.
+    fn rgb(c: Color) -> (u8, u8, u8) {
+        match c {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => (255, 255, 255),
+        }
+    }
+    let low = rgb(GOOD);
+    let mid = rgb(ACCENT);
+    let high = rgb(PINK);
     let a = amp.clamp(0.0, 1.0);
     let (from, to, t) = if a < 0.5 {
-        (LOW, MID, a / 0.5)
+        (low, mid, a / 0.5)
     } else {
-        (MID, HIGH, (a - 0.5) / 0.5)
+        (mid, high, (a - 0.5) / 0.5)
     };
     let mix = |f: u8, t: u8, k: f64| (f as f64 + (t as f64 - f as f64) * k).round() as u8;
     Color::Rgb(
@@ -170,13 +179,132 @@ pub(super) fn square_placeholder(width: usize, height: usize, label: &str) -> Ve
     rows
 }
 
+/// Link styling for clickable credit labels (accent + underline).
+fn link_style() -> Style {
+    Style::default()
+        .fg(ACCENT)
+        .add_modifier(Modifier::ITALIC | Modifier::UNDERLINED)
+}
+
+fn dim_credit_style() -> Style {
+    Style::default().fg(DIM).add_modifier(Modifier::ITALIC)
+}
+
+/// Styled credit label: the contextual prefix stays quiet, the clickable
+/// name (service or submitter) is accent + underlined.
+fn credit_spans(text: &str, linked: bool) -> Vec<Span<'static>> {
+    if !linked {
+        return vec![Span::styled(text.to_string(), dim_credit_style())];
+    }
+    for prefix in ["submitted by ", "Lyrics from "] {
+        if let Some(name) = text.strip_prefix(prefix) {
+            return vec![
+                Span::styled(prefix.to_string(), dim_credit_style()),
+                Span::styled(name.to_string(), link_style()),
+            ];
+        }
+    }
+    vec![Span::styled(text.to_string(), link_style())]
+}
+
+/// Compact "via <author>" footer + link for non-Unison sources. The URL
+/// is the click target, not text: long source URLs used to be printed
+/// and truncated in the pane.
+fn via_line(l: &crate::core::Lyrics) -> (String, Option<String>) {
+    if crate::lyrics::attribution_rows(l).is_some() {
+        return (String::new(), None);
+    }
+    let author = l
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            l.source_url
+                .as_deref()
+                .and_then(|u| url::Url::parse(u).ok())
+                .and_then(|u| u.host_str().map(ToString::to_string))
+        })
+        .unwrap_or_else(|| "?".to_string());
+    let url = l
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToString::to_string);
+    (format!("via {author}"), url)
+}
+
+/// Register click targets for the visible credit labels. Widgets cannot
+/// read back the frame buffer, so the same paragraph is rendered into a
+/// throwaway buffer to find where the labels (possibly centered or
+/// wrapped) actually landed, then those cell rects become click targets.
+fn register_links(
+    app: &crate::app::App,
+    area: Rect,
+    para: &Paragraph,
+    labels: &[(String, String)],
+) {
+    if labels.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut probe = ratatui::buffer::Buffer::empty(area);
+    para.clone().render(area, &mut probe);
+    for (label, url) in labels {
+        let label = label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        'rows: for y in (area.top()..area.bottom()).rev() {
+            let mut row = String::new();
+            let mut starts: Vec<(usize, u16)> = Vec::new();
+            let mut x = area.left();
+            while x < area.right() {
+                let sym = probe[(x, y)].symbol();
+                if sym.is_empty() {
+                    x += 1;
+                    continue;
+                }
+                starts.push((row.len(), x));
+                row.push_str(sym);
+                let w = textwrap::core::display_width(sym).max(1) as u16;
+                x = x.saturating_add(w);
+            }
+            if let Some(byte) = row.find(label) {
+                if let Some(&(_, x0)) = starts.iter().find(|(b, _)| *b == byte) {
+                    let w = textwrap::core::display_width(label) as u16;
+                    if w > 0 && x0.saturating_add(w) <= area.right() {
+                        app.register_link(Rect::new(x0, y, w, 1), url);
+                        break 'rows;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn draw_synced_lyrics(
     f: &mut Frame,
     app: &crate::app::App,
     area: ratatui::layout::Rect,
     pos_secs: f64,
 ) {
-    let block = card("Lyrics");
+    let has_links = app.lyrics.as_ref().is_some_and(|l| {
+        l.source_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            || l.author_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+    });
+    let hint = match (app.lyrics_choices.len() > 1, has_links) {
+        (true, true) => Some("L source · click credit"),
+        (true, false) => Some("L source"),
+        (false, true) => Some("click credit to open"),
+        (false, false) => None,
+    };
+    let block = card_hint("Lyrics", hint, false, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 4 || inner.height < 2 {
@@ -192,6 +320,7 @@ pub(super) fn draw_synced_lyrics(
         // starts, blank padding keeps it centred instead of stuck at the top.
         let (start, pad) = lyric_window(app.lyrics_lines.len(), cur, view_h);
         let mut rows: Vec<Line> = Vec::new();
+        let mut links: Vec<(String, String)> = Vec::new();
         for _ in 0..pad {
             rows.push(Line::from(""));
         }
@@ -200,20 +329,37 @@ pub(super) fn draw_synced_lyrics(
                 break;
             }
             let is_cur = i == cur;
+            // Distance-based emphasis: the current line owns the accent,
+            // neighbours stay readable, far lines recede.
+            let distance = i.abs_diff(cur);
+            let past = i < cur;
+            let far_style = if past || distance > 3 {
+                Style::default().fg(DIM)
+            } else {
+                Style::default().fg(SUBTEXT)
+            };
             if l.credit {
-                // Attribution lines (blank separator + Unison credit):
-                // always dim gray — separated from the sung text by the
-                // blank line and never karaoke-highlighted.
-                rows.push(Line::from(Span::styled(
-                    truncate_text(&format!("  {}", l.text), max_w),
-                    Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-                )));
+                // Attribution rows (blank separator + Unison credit):
+                // never karaoke-highlighted. Rows with a link are accent
+                // underlined and clickable; the URL itself is not text.
+                let url = l.link.as_deref().map(str::trim).filter(|u| !u.is_empty());
+                if let Some(url) = url {
+                    links.push((l.text.trim().to_string(), url.to_string()));
+                }
+                let spans = if url.is_some() && !l.text.trim().is_empty() {
+                    let mut spans = vec![Span::styled("  ".to_string(), dim_credit_style())];
+                    spans.extend(credit_spans(l.text.trim(), true));
+                    truncate_spans(spans, max_w)
+                } else {
+                    vec![Span::styled(
+                        truncate_text(&format!("  {}", l.text), max_w),
+                        dim_credit_style(),
+                    )]
+                };
+                rows.push(Line::from(spans));
             } else if is_cur && !l.words.is_empty() {
                 let cw = crate::lyrics::current_word(l, pos_secs);
-                let mut spans = vec![Span::styled(
-                    "\u{25B6} ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                )];
+                let mut spans: Vec<Span> = Vec::new();
                 for (wi, w) in l.words.iter().enumerate() {
                     let sung =
                         Some(wi) == cw || cw.map(|c| wi < c).unwrap_or(false) || w.end <= pos_secs;
@@ -228,7 +374,7 @@ pub(super) fn draw_synced_lyrics(
                         } else if sung {
                             Style::default().fg(GOOD)
                         } else {
-                            Style::default().fg(TEXT)
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
                         },
                     ));
                     spans.push(Span::raw(" "));
@@ -237,83 +383,94 @@ pub(super) fn draw_synced_lyrics(
                 if let Some(b) = l.backing.as_ref() {
                     if !b.is_empty() && rows.len() < view_h {
                         rows.push(Line::from(vec![Span::styled(
-                            truncate_text(&format!("  \u{266A} {b}"), max_w),
+                            truncate_text(&format!("♪ {b}"), max_w),
                             Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
                         )]));
                     }
                 }
             } else if is_cur {
-                rows.push(Line::from(vec![
-                    Span::styled(
-                        "\u{25B6} ",
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        truncate_text(&l.text, max_w.saturating_sub(2)),
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(ACCENT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-            } else if cur > i {
-                rows.push(Line::from(vec![Span::styled(
-                    truncate_text(&format!("  {}", l.text), max_w),
-                    Style::default().fg(DIM),
-                )]));
+                rows.push(Line::from(Span::styled(
+                    truncate_text(&l.text, max_w),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )));
             } else {
-                rows.push(Line::from(vec![Span::styled(
-                    truncate_text(&format!("  {}", l.text), max_w),
-                    Style::default().fg(TEXT),
-                )]));
+                rows.push(Line::from(Span::styled(
+                    truncate_text(&l.text, max_w),
+                    far_style,
+                )));
             }
         }
         // Unison's required credit is already the last synced line
         // (App::apply_lyrics); the "via …" footer is for other sources.
-        let credit = app
-            .lyrics
-            .as_ref()
-            .map(|l| {
-                if crate::lyrics::attribution_line(l).is_some() {
-                    String::new()
-                } else {
-                    format!(
-                        "via {} {}",
-                        l.author.clone().unwrap_or_else(|| "?".into()),
-                        l.source_url.clone().unwrap_or_default()
-                    )
-                }
-            })
-            .unwrap_or_default();
-        if rows.len() + 1 < view_h && !credit.trim().is_empty() {
+        let (credit, credit_url) = app.lyrics.as_ref().map(via_line).unwrap_or_default();
+        if rows.len() + 1 < view_h && !credit.is_empty() {
             rows.push(Line::from(""));
-            rows.push(Line::from(dim_span(truncate_text(&credit, max_w))));
+            let url = credit_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty());
+            if let Some(url) = url {
+                links.push((credit.clone(), url.to_string()));
+            }
+            rows.push(Line::from(Span::styled(
+                truncate_text(&credit, max_w),
+                if url.is_some() {
+                    link_style()
+                } else {
+                    dim_credit_style()
+                },
+            )));
         }
-        f.render_widget(Paragraph::new(rows), inner);
+        let para = Paragraph::new(rows).alignment(ratatui::layout::Alignment::Center);
+        register_links(app, inner, &para, &links);
+        f.render_widget(para, inner);
     } else if let Some(l) = app.lyrics.as_ref() {
-        // display_text already ends with the Unison credit when present;
-        // the "via …" footer covers the other sources.
-        let credit = if crate::lyrics::attribution_line(l).is_some() {
-            String::new()
-        } else {
-            format!(
-                "via {} {}",
-                l.author.clone().unwrap_or_else(|| "?".into()),
-                l.source_url.clone().unwrap_or_default()
-            )
-        };
-        let mut rows: Vec<Line> = crate::lyrics::display_text(l, &app.lyrics_lines)
+        // Unison credit rows (compact labels + click links) and the "via
+        // …" footer for other sources. Long source URLs are never printed
+        // in the pane, only used as click targets.
+        let body = crate::lyrics::display_body(l, &app.lyrics_lines);
+        let mut rows: Vec<Line> = body
             .lines()
             .map(|s| Line::from(Span::styled(s.to_string(), Style::default().fg(TEXT))))
             .collect();
         if rows.is_empty() {
             rows.push(Line::from(dim_span("Lyrics are empty.")));
         }
-        if !credit.trim().is_empty() {
-            rows.push(Line::from(""));
-            rows.push(Line::from(dim_span(credit)));
+        let mut links: Vec<(String, String)> = Vec::new();
+        if let Some(credits) = crate::lyrics::attribution_rows(l) {
+            if !body.is_empty() {
+                rows.push(Line::from(""));
+            }
+            for c in credits {
+                let url = c.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+                if let Some(url) = url {
+                    links.push((c.text.clone(), url.to_string()));
+                }
+                rows.push(Line::from(credit_spans(&c.text, url.is_some())));
+            }
+        } else {
+            let (credit, url) = via_line(l);
+            if !credit.is_empty() {
+                rows.push(Line::from(""));
+                let url = url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+                if let Some(url) = url {
+                    links.push((credit.clone(), url.to_string()));
+                }
+                rows.push(Line::from(Span::styled(
+                    credit,
+                    if url.is_some() {
+                        link_style()
+                    } else {
+                        dim_credit_style()
+                    },
+                )));
+            }
         }
-        f.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), inner);
+        let para = Paragraph::new(rows)
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: false });
+        register_links(app, inner, &para, &links);
+        f.render_widget(para, inner);
     } else if app.lyrics_pending {
         // Fetch in flight: animate instead of claiming "no lyrics" —
         // the providers are still answering (parallel, shared budget).
@@ -323,33 +480,20 @@ pub(super) fn draw_synced_lyrics(
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let frame = SPINNER[((ms / 90) as usize) % SPINNER.len()];
-        let dots = ".".repeat(((ms / 400) as usize) % 3 + 1);
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(vec![
-                    Span::styled(
-                        format!("{frame} "),
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("fetching lyrics{dots}"), Style::default().fg(TEXT)),
-                ]),
-                Line::from(dim_span(
-                    "unison \u{00B7} lrc.red \u{00B7} lrclib \u{00B7} SimpMusic \u{00B7} KuGou",
-                )),
-            ])
-            .wrap(Wrap { trim: false }),
+        empty_state(
+            f,
             inner,
+            frame,
+            "Fetching lyrics …",
+            "unison · lrc.red · lrclib · SimpMusic · KuGou",
         );
     } else {
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(dim_span("No lyrics for this track.")),
-                Line::from(dim_span(
-                    "Sources: module \u{2192} unison \u{2192} lrc.red \u{2192} lrclib \u{2192} SimpMusic \u{2192} KuGou \u{00B7} L picks source",
-                )),
-            ])
-            .wrap(Wrap { trim: false }),
+        empty_state(
+            f,
             inner,
+            "♫",
+            "No lyrics for this track",
+            "L picks a source when several exist.",
         );
     }
 }
@@ -461,13 +605,11 @@ pub(super) fn draw_lyrics_overlay(f: &mut Frame, app: &crate::app::App) {
 
     f.render_widget(Clear, popup);
     f.render_widget(
-        Paragraph::new(lines).block(card_state(
-            fit_title(
-                "Lyrics source",
-                Some("↑↓ choose · Enter select · Esc keep"),
-                width,
-            ),
+        Paragraph::new(lines).block(card_hint(
+            "Lyrics source",
+            Some("↑↓ choose · Enter select · Esc keep"),
             true,
+            width,
         )),
         popup,
     );
@@ -477,18 +619,12 @@ pub(super) fn draw_lyrics_off(f: &mut Frame, area: ratatui::layout::Rect) {
     let block = card("Lyrics");
     let inner = block.inner(area);
     f.render_widget(block, area);
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "Lyrics pane is off.",
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(dim_span("Press , (Settings) → “Lyrics pane” → Enter.")),
-        ])
-        .alignment(ratatui::layout::Alignment::Center),
+    empty_state(
+        f,
         inner,
+        "♪",
+        "Lyrics pane is off",
+        "Press , → Lyrics pane → Enter to turn it on.",
     );
 }
 

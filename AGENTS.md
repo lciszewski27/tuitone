@@ -101,8 +101,8 @@ src/
 
 `ui/` is split by concern, and the split is load-bearing:
 
-- `theme.rs` — palette consts (`pub(super)`), `card`, `card_state`,
-  `fit_title`, `truncate_text`, `truncate_spans`. **All styling lives here.**
+- `theme.rs` — palette consts (`pub(super)`), `card`, `card_hint`,
+  `truncate_text`, `truncate_spans`. **All styling lives here.**
 - `header.rs`, `search.rs`, `queue.rs`, `library.rs`, `settings.rs`, `now.rs` —
   one screen each, exporting a single `pub(super) fn draw_*`.
 - `visualizer.rs` — spectrum bars/labels/colors **and** synced-lyrics rendering.
@@ -116,10 +116,10 @@ Add a new screen as a new module + one dispatch arm; do not grow `mod.rs`.
 These were fixed after they caused real bugs; keep them.
 
 1. **Never clip a hint mid-word.** Card titles built from a label plus key
-   hints must go through `theme::fit_title(&label, Some(hint), width)`. It
-   drops the hint entirely before truncating `label`, because
-   `n/p next/p╮` is worse than no hint. `card(format!(...))` with a hint is a
-   smell.
+   hints must go through `theme::card_hint(title, Some(hint), focused, width)`.
+   It drops the hint entirely before truncating `title`, because
+   `n/p next/p╮` is worse than no hint. `card(format!("… · …"))` with a hint is
+   a smell.
 2. **Responsive panes.** Side-by-side splits need room for their columns: 96
    cells for Settings/Library, 90 for the two-column Help. Below the threshold
    they stack vertically (see `draw_settings`, `draw_library`, `draw_help`).

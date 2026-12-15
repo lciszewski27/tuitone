@@ -1,16 +1,17 @@
 //! Browse screen: an opened album/artist/playlist from Search.
 //!
-//! Albums and playlists are a single tracklist. Artists get a fuller
-//! page (like Spotify's artist view): logo + Top 5 + Albums/EPs on the
-//! left, and a live preview on the right — highlighting an album/EP
+//! Albums and playlists open with a square artwork header (title, artist,
+//! track count and runtime beside it) over the tracklist. Artists get a
+//! fuller page (like Spotify's artist view): logo + Top 5 + Albums/EPs on
+//! the left, and a live preview on the right — highlighting an album/EP
 //! shows its artwork and tracklist there, Tab moves keyboard focus
 //! into the preview, Enter plays.
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, List, ListItem, Paragraph},
+    widgets::{Block, BorderType, Borders, List, ListItem, Paragraph},
     Frame,
 };
 
@@ -43,20 +44,50 @@ fn draw_browse_list(f: &mut Frame, app: &crate::app::App, area: Rect) {
     } else {
         &app.browse_kind_label
     };
-    let title = if app.browse_title.is_empty() {
-        "Browse".to_string()
-    } else {
-        format!("{kind}: {}", app.browse_title)
-    };
-    let mut hint = format!("{} tracks", app.browse_tracks.len());
-    if !app.browse_subtitle.is_empty() {
-        hint = format!("{} · {hint}", app.browse_subtitle);
+    let block = card_hint(
+        kind.to_string(),
+        Some("Enter play · A all · Esc back"),
+        true,
+        area.width,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 8 || inner.height < 2 {
+        return;
     }
-    hint.push_str(" · Enter play · a queue · A all · Esc back");
 
-    let visible = area.height.saturating_sub(2) as usize;
+    // Album/playlist header: artwork beside the identity. Only when there
+    // is room for both the cover and a few track rows.
+    let header_h = if inner.height >= 9 && inner.width >= 40 {
+        (inner.height / 3).clamp(4, 10)
+    } else {
+        0
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(header_h), Constraint::Min(1)])
+        .split(inner);
+    if header_h > 0 {
+        draw_browse_header(f, app, rows[0]);
+        f.render_widget(
+            Paragraph::new(section_rule("Tracks", rows[1].width as usize)),
+            Rect {
+                height: 1,
+                ..rows[1]
+            },
+        );
+    }
+    let list_area = if header_h > 0 {
+        Rect {
+            y: rows[1].y + 1,
+            height: rows[1].height.saturating_sub(1),
+            ..rows[1]
+        }
+    } else {
+        rows[1]
+    };
+    let visible = list_area.height as usize;
     let start = scroll_start(app.browse_tracks.len(), app.browse_sel, visible);
-    let inner_w = area.width.saturating_sub(2) as usize;
     let items: Vec<ListItem> = app
         .browse_tracks
         .iter()
@@ -66,59 +97,139 @@ fn draw_browse_list(f: &mut Frame, app: &crate::app::App, area: Rect) {
         .map(|(i, t)| {
             let cur = app.current.as_ref().map(|c| c.id == t.id).unwrap_or(false);
             let sel = i == app.browse_sel;
-            let glyph = playing_glyph(app, cur);
-            let style = if sel {
-                Style::default().bg(SEL_BG).fg(Color::White)
-            } else if cur {
-                Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(TEXT)
-            };
             let spans = vec![
+                selection_bar(sel),
                 Span::styled(
-                    format!("{glyph} {:>2}  ", i + 1),
+                    playing_glyph(app, cur),
                     Style::default().fg(if cur { GOOD } else { DIM }),
                 ),
-                Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    format!("  — {}", t.artist_line()),
-                    Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                    format!(" {:>2}  ", i + 1),
+                    Style::default().fg(if cur { GOOD } else { DIM }),
                 ),
+                Span::styled(
+                    t.title.clone(),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+                dim_span(" · "),
+                Span::styled(t.artist_line(), row_secondary_style(sel)),
             ];
             let line = match row_duration(app, t, cur) {
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(ACCENT2),
-                    inner_w,
+                    Style::default().fg(SUBTEXT),
+                    list_area.width as usize,
                 )),
                 None => Line::from(spans),
             };
-            ListItem::new(line).style(style)
+            ListItem::new(line).style(row_style(sel, cur))
         })
         .collect();
+    if items.is_empty() {
+        empty_state(
+            f,
+            list_area,
+            "♪",
+            "No tracks",
+            "Esc returns to the search results.",
+        );
+    } else {
+        f.render_widget(List::new(items), list_area);
+    }
+}
+
+/// Album/playlist header: square artwork on the left, identity centered
+/// beside it. Uses the slot filled by `poll_browse` when the page opens.
+fn draw_browse_header(f: &mut Frame, app: &crate::app::App, area: Rect) {
+    let h = area.height;
+    let cover_w = (h * 2).min(area.width.saturating_sub(20)).max(6);
+    let show_cover = area.width >= 40 && cover_w >= 8;
+    let text_area = if show_cover {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(cover_w + 2), Constraint::Min(16)])
+            .split(area);
+        let slot = Rect {
+            width: cover_w,
+            height: h,
+            ..cols[0]
+        };
+        draw_square_cover(f, &app.browse_cover, slot);
+        cols[1]
+    } else {
+        area
+    };
+
+    let tw = text_area.width as usize;
+    let total: u64 = app
+        .browse_tracks
+        .iter()
+        .filter_map(|t| t.duration_secs)
+        .map(|s| s as u64)
+        .sum();
+    let mut lines = vec![Line::from(Span::styled(
+        truncate_text(&app.browse_title, tw),
+        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+    ))];
+    if !app.browse_subtitle.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_text(&app.browse_subtitle, tw),
+            Style::default().fg(SUBTEXT),
+        )));
+    }
+    lines.push(Line::from(dim_span(truncate_text(
+        &format!(
+            "{} tracks  ·  {}",
+            app.browse_tracks.len(),
+            fmt_total(total)
+        ),
+        tw,
+    ))));
+    let used = lines.len() as u16;
     f.render_widget(
-        List::new(if items.is_empty() {
-            vec![ListItem::new(dim_span(
-                "No tracks — Esc returns to search results.",
-            ))]
-        } else {
-            items
-        })
-        .block(card_state(fit_title(&title, Some(&hint), area.width), true)),
-        area,
+        Paragraph::new(lines),
+        Rect {
+            y: text_area.y + text_area.height.saturating_sub(used) / 2,
+            height: used.min(text_area.height),
+            ..text_area
+        },
     );
 }
 
+/// Square artwork tile for the album header: image when loaded, a framed
+/// placeholder while loading, and a quiet "No art" state on failure.
+fn draw_square_cover(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Rect) {
+    let (has, pending) = slot
+        .lock()
+        .map(|s| (s.proto.is_some(), s.pending))
+        .unwrap_or((false, false));
+    if has {
+        f.render_widget(Block::default().style(Style::default().bg(PANEL)), rect);
+        if let Ok(mut s) = slot.lock() {
+            crate::cover::render_cover(f, rect, s.proto.as_mut());
+        }
+        return;
+    }
+    let tile = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .style(Style::default().bg(PANEL));
+    let inner = tile.inner(rect);
+    f.render_widget(tile, rect);
+    if pending {
+        empty_state(f, inner, "…", "Loading", "");
+    } else {
+        empty_state(f, inner, "♪", "No art", "");
+    }
+}
+
 /// Render one browse image slot (logo or release cover), or a ♪ tile.
-/// Unlike the big Now Playing cover, browse slots also render under
-/// the halfblocks protocol (like the Search Details preview): the
-/// slot rects are small enough that halfblocks stay readable, and a
-/// ♪ tile where an image could be drawn looks broken.
 fn draw_cover_slot(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Rect) {
     let has = slot.lock().map(|s| s.proto.is_some()).unwrap_or(false);
     if has {
-        f.render_widget(Block::default().style(Style::default().bg(BG)), rect);
+        f.render_widget(Block::default().style(Style::default().bg(PANEL)), rect);
         if let Ok(mut s) = slot.lock() {
             crate::cover::render_cover(f, rect, s.proto.as_mut());
         }
@@ -135,17 +246,14 @@ fn draw_cover_slot(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Rect
 }
 
 fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
-    let title = format!("Artist: {}", app.browse_title);
+    let title = format!("Artist · {}", app.browse_title);
     let hint = format!(
         "{} top · {} albums · {} EPs",
         app.browse_tracks.len(),
         app.browse_albums.len(),
         app.browse_eps.len()
     );
-    let block = card_state(
-        fit_title(&title, Some(&hint), area.width),
-        !app.browse_pane_right,
-    );
+    let block = card_hint(title, Some(&hint), !app.browse_pane_right, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 10 || inner.height < 4 {
@@ -168,7 +276,7 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
     };
     let logo_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(logo_w), Constraint::Min(0)])
+        .constraints([Constraint::Length(logo_w + 2), Constraint::Min(0)])
         .split(rows[0]);
     draw_cover_slot(f, &app.browse_logo, logo_cols[0]);
     let mut logo_lines = vec![Line::from(Span::styled(
@@ -187,16 +295,13 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
     let mut items: Vec<ListItem> = Vec::new();
     let mut sel_item: Option<usize> = None;
     let mut selectable = 0usize;
-    let header = |label: &str, count: usize, items: &mut Vec<ListItem>| {
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled(
-                label.to_string(),
-                Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
-            ),
-            dim_span(format!("  ({count})")),
-        ])));
-    };
     let list_w = rows[1].width as usize;
+    let header = |label: &str, count: usize, items: &mut Vec<ListItem>| {
+        items.push(ListItem::new(section_rule(
+            &format!("{label} · {count}"),
+            list_w,
+        )));
+    };
     if !app.browse_tracks.is_empty() {
         header("Top tracks", app.browse_tracks.len(), &mut items);
         for (i, t) in app.browse_tracks.iter().enumerate() {
@@ -206,36 +311,41 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 sel_item = Some(items.len());
             }
             selectable += 1;
-            let glyph = playing_glyph(app, cur);
-            let style = row_style(sel_here, app.browse_pane_right, cur);
+            let focused = !app.browse_pane_right;
             let spans = vec![
+                selection_bar(sel_here && focused),
                 Span::styled(
-                    format!("{glyph} {:>2}  ", i + 1),
+                    playing_glyph(app, cur),
+                    Style::default().fg(if cur { GOOD } else { DIM }),
+                ),
+                Span::styled(
+                    format!(" {:>2}  ", i + 1),
                     Style::default().fg(if cur { GOOD } else { DIM }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    title_style(style, sel_here, app.browse_pane_right),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                 ),
+                dim_span(" · "),
                 Span::styled(
-                    format!("  — {}", t.artist_line()),
-                    Style::default().fg(if sel_here && !app.browse_pane_right {
-                        SUBTEXT
-                    } else {
-                        DIM
-                    }),
+                    t.artist_line(),
+                    Style::default().fg(if sel_here && focused { SUBTEXT } else { DIM }),
                 ),
             ];
             let line = match row_duration(app, t, cur) {
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(ACCENT2),
+                    Style::default().fg(SUBTEXT),
                     list_w,
                 )),
                 None => Line::from(spans),
             };
-            items.push(ListItem::new(line).style(style));
+            items.push(ListItem::new(line).style(browse_row_style(
+                sel_here,
+                app.browse_pane_right,
+                cur,
+            )));
         }
     }
     for (label, rels) in [("Albums", &app.browse_albums), ("EPs", &app.browse_eps)] {
@@ -249,31 +359,40 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 sel_item = Some(items.len());
             }
             selectable += 1;
-            let style = row_style(sel_here, app.browse_pane_right, false);
+            let focused = !app.browse_pane_right;
             let mut meta = rel.kind.clone();
             if let Some(y) = rel.year {
                 meta.push_str(&format!(" · {y}"));
             }
             let spans = vec![
-                Span::styled(format!("   {:>2}  ", i + 1), Style::default().fg(DIM)),
+                selection_bar(sel_here && focused),
+                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
                 Span::styled(
                     rel.title.clone(),
-                    title_style(style, sel_here, app.browse_pane_right),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                 ),
+                dim_span(" · "),
                 Span::styled(
-                    format!("  — {meta}"),
-                    Style::default().fg(if sel_here && !app.browse_pane_right {
-                        SUBTEXT
-                    } else {
-                        DIM
-                    }),
+                    meta,
+                    Style::default().fg(if sel_here && focused { SUBTEXT } else { DIM }),
                 ),
             ];
-            items.push(ListItem::new(Line::from(spans)).style(style));
+            items.push(ListItem::new(Line::from(spans)).style(browse_row_style(
+                sel_here,
+                app.browse_pane_right,
+                false,
+            )));
         }
     }
     if items.is_empty() {
-        items.push(ListItem::new(dim_span("No tracks, albums or EPs found.")));
+        empty_state(
+            f,
+            rows[1],
+            "♪",
+            "No tracks, albums or EPs",
+            "Try another artist.",
+        );
+        return;
     }
     let visible = rows[1].height as usize;
     let start = scroll_start(items.len(), sel_item.unwrap_or(0), visible.max(1));
@@ -281,9 +400,9 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
     f.render_widget(List::new(window), rows[1]);
 }
 
-fn row_style(sel_here: bool, pane_right: bool, cur: bool) -> Style {
+fn browse_row_style(sel_here: bool, pane_right: bool, cur: bool) -> Style {
     if sel_here && !pane_right {
-        Style::default().bg(SEL_BG).fg(Color::White)
+        Style::default().bg(SEL_BG).fg(TEXT)
     } else if cur {
         Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
     } else {
@@ -291,22 +410,14 @@ fn row_style(sel_here: bool, pane_right: bool, cur: bool) -> Style {
     }
 }
 
-fn title_style(base: Style, sel_here: bool, pane_right: bool) -> Style {
-    // In the unfocused pane the selection is shown as accent text
-    // instead of the SEL_BG bar (the bar means "you are here").
-    if sel_here && pane_right {
-        Style::default().fg(ACCENT2)
-    } else {
-        base
-    }
-}
-
 fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
     // Top-track preview: the highlighted song's details + artwork.
     if let Some(t) = &app.browse_preview_track {
-        let block = card_state(
-            fit_title(&t.title, Some("Top track"), area.width),
+        let block = card_hint(
+            t.title.clone(),
+            Some("Top track"),
             app.browse_pane_right,
+            area.width,
         );
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -325,19 +436,19 @@ fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 truncate_text(&t.title, tw),
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             )),
-            Line::from(dim_span(truncate_text(
-                &format!("Artist: {}", t.artist_line()),
-                tw,
-            ))),
+            Line::from(Span::styled(
+                truncate_text(&t.artist_line(), tw),
+                Style::default().fg(SUBTEXT),
+            )),
         ];
         if let Some(album) = t.album.as_deref().filter(|a| !a.is_empty()) {
             lines.push(Line::from(Span::styled(
-                truncate_text(&format!("Album: {album}"), tw),
+                truncate_text(album, tw),
                 Style::default().fg(ACCENT2),
             )));
         }
         lines.push(Line::from(dim_span(truncate_text(
-            &format!("Duration: {}", t.duration_str()),
+            &format!("Duration  {}", t.duration_str()),
             tw,
         ))));
         lines.push(Line::from(""));
@@ -361,10 +472,7 @@ fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
         }
         sub.push_str(&y.to_string());
     }
-    let block = card_state(
-        fit_title(&title, Some(&sub), area.width),
-        app.browse_pane_right,
-    );
+    let block = card_hint(title, Some(&sub), app.browse_pane_right, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 8 || inner.height < 3 {
@@ -372,24 +480,22 @@ fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
     }
 
     if app.browse_preview_loading && app.browse_preview_tracks.is_empty() {
-        let mut lines: Vec<Line> = vec![Line::from(dim_span("Loading tracks …"))];
-        if inner.height >= 8 {
-            lines.insert(0, Line::from(""));
-        }
-        f.render_widget(Paragraph::new(lines), inner);
+        empty_state(
+            f,
+            inner,
+            "…",
+            "Loading tracks",
+            "The provider is answering.",
+        );
         return;
     }
     if app.browse_preview_tracks.is_empty() {
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "Select an album or EP",
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(dim_span("Its artwork and tracklist appear here.")),
-                Line::from(dim_span("↑↓ in the left list to preview.")),
-            ]),
+        empty_state(
+            f,
             inner,
+            "♪",
+            "Select an album or EP",
+            "Its artwork and tracklist appear here.",
         );
         return;
     }
@@ -429,16 +535,23 @@ fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
         .map(|(i, t)| {
             let cur = app.current.as_ref().map(|c| c.id == t.id).unwrap_or(false);
             let sel = i == app.browse_preview_sel;
-            let glyph = playing_glyph(app, cur);
-            let style = row_style(sel, !focused, cur);
             let spans = vec![
+                selection_bar(sel && focused),
                 Span::styled(
-                    format!("{glyph} {:>2}  ", i + 1),
+                    playing_glyph(app, cur),
                     Style::default().fg(if cur { GOOD } else { DIM }),
                 ),
-                Span::styled(t.title.clone(), title_style(style, sel, !focused)),
                 Span::styled(
-                    format!("  — {}", t.artist_line()),
+                    format!(" {:>2}  ", i + 1),
+                    Style::default().fg(if cur { GOOD } else { DIM }),
+                ),
+                Span::styled(
+                    t.title.clone(),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+                dim_span(" · "),
+                Span::styled(
+                    t.artist_line(),
                     Style::default().fg(if sel && focused { SUBTEXT } else { DIM }),
                 ),
             ];
@@ -446,13 +559,21 @@ fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(ACCENT2),
+                    Style::default().fg(SUBTEXT),
                     list_w,
                 )),
                 None => Line::from(spans),
             };
-            ListItem::new(line).style(style)
+            ListItem::new(line).style(browse_row_style(sel, !focused, cur))
         })
         .collect();
     f.render_widget(List::new(items), list_area);
+}
+
+fn fmt_total(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
 }

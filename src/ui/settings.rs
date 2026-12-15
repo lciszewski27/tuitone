@@ -2,14 +2,40 @@
 
 use ratatui::{
     layout::{Constraint, Direction, Layout},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{List, ListItem, Paragraph, Wrap},
     Frame,
 };
 
+use super::search::scroll_start;
 use super::theme::*;
 use crate::app::SettingsFocus;
+
+/// Section header before each group of options (index into the settings rows).
+const SECTIONS: &[(usize, &str)] = &[
+    (0, "Playback"),
+    (4, "Modules"),
+    (5, "Account"),
+    (7, "Controls"),
+    (9, "Interface"),
+];
+
+const DESCRIPTIONS: [&str; crate::app::SETTINGS_ROWS] = [
+    "When the queue ends, keep playing related tracks.",
+    "At the queue end, add similar tracks instead of stopping.",
+    "Off, repeat the whole queue, or repeat one track.",
+    "Randomize what plays next.",
+    "Load QuickJS .arch modules as extra audio sources.",
+    "Report listens to your YouTube Music account history.",
+    "Seconds a track must play before it counts as a listen.",
+    "Seconds the ←/→ keys jump.",
+    "How much +/- changes the volume per press.",
+    "Live FFT bars on Now Playing and in the footer.",
+    "Show the synced lyrics pane on Now Playing.",
+    "MPRIS / SMTC / Now Playing desktop controls.",
+    "Animated video canvas in the Now Playing cover pane.",
+];
 
 pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
     // Side-by-side needs room for the label+value columns; on narrow
@@ -23,7 +49,7 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             Direction::Vertical
         })
         .constraints(if wide {
-            [Constraint::Percentage(52), Constraint::Percentage(48)]
+            [Constraint::Percentage(54), Constraint::Percentage(46)]
         } else {
             [Constraint::Min(12), Constraint::Percentage(45)]
         })
@@ -82,106 +108,154 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             on_off(app.cfg.ui.show_canvas).to_string(),
         ),
     ];
-    // Width-aware two-column layout: value right-aligned, long labels
-    // truncated instead of pushing the value out of the card.
-    let inner_w = cols[0].width.saturating_sub(2) as usize;
-    let value_col = 18usize.min(inner_w / 2);
-    let label_col = inner_w.saturating_sub(value_col + 2);
-    let items: Vec<ListItem> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, (label, value))| {
-            let sel = i == app.settings_sel && app.settings_focus == SettingsFocus::Options;
-            let style = if sel {
-                Style::default().bg(SEL_BG).fg(Color::White)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            let value_style = if value.starts_with("ON")
-                || value == "ALL"
-                || value == "ONE"
-                || value.ends_with(" s")
-                || value.parse::<u8>().is_ok()
-            {
-                Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(DIM)
-            };
-            // Boolean values render as toggle pills (filled when ON,
-            // recessed when OFF) — scannable at a glance, like a switch.
-            let value_span = if value == "ON" {
-                Span::styled(
-                    " ON ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(GOOD)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else if value == "OFF" {
-                Span::styled(
-                    " OFF ",
-                    Style::default()
-                        .fg(SUBTEXT)
-                        .bg(SURFACE)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(truncate_text(value, value_col), value_style)
-            };
-            let label = truncate_text(label, label_col.saturating_sub(2));
-            let pad = label_col.saturating_sub(textwrap::core::display_width(&label));
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("  {label}{}", " ".repeat(pad)),
-                    style.add_modifier(Modifier::BOLD),
-                ),
-                value_span,
-            ]))
-            .style(style)
-        })
-        .collect();
-    let block = card_state(
-        fit_title(
-            "Settings",
-            Some(if app.settings_focus == SettingsFocus::Options {
-                "↑↓ move · Enter toggle · Tab modules"
-            } else {
-                "Tab back to options"
-            }),
-            cols[0].width,
-        ),
-        app.settings_focus == SettingsFocus::Options,
+
+    let focus = app.settings_focus == SettingsFocus::Options;
+    let block = card_hint(
+        "Settings",
+        Some(if focus {
+            "↑↓ move · Enter toggle · Tab modules"
+        } else {
+            "Tab back to options"
+        }),
+        focus,
+        cols[0].width,
     );
-    f.render_widget(List::new(items).block(block), cols[0]);
+    let inner = block.inner(cols[0]);
+    f.render_widget(block, cols[0]);
+    if inner.width < 12 || inner.height < 3 {
+        return;
+    }
+    // Reserve two rows for the selected option's description.
+    let show_desc = inner.height >= 8;
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if show_desc {
+            [Constraint::Min(3), Constraint::Length(2)]
+        } else {
+            [Constraint::Min(3), Constraint::Length(0)]
+        })
+        .split(inner);
+    let list_area = parts[0];
+
+    let w = list_area.width as usize;
+    let value_col = 16usize.min(w / 2).max(6);
+    let label_col = w.saturating_sub(value_col + 2);
+    let mut visual: Vec<(usize, ListItem)> = Vec::new();
+    for (i, (label, value)) in rows.iter().enumerate() {
+        if let Some((_, name)) = SECTIONS.iter().find(|(at, _)| *at == i) {
+            visual.push((usize::MAX, ListItem::new(section_rule(name, w))));
+        }
+        let sel = i == app.settings_sel && focus;
+        let base = row_style(sel, false);
+        let line = with_right(
+            vec![
+                selection_bar(sel),
+                Span::styled(
+                    truncate_text(label, label_col),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+            ],
+            vec![settings_value(value)],
+            w,
+        );
+        visual.push((i, ListItem::new(Line::from(line)).style(base)));
+    }
+    let selected_visual = visual
+        .iter()
+        .position(|(i, _)| *i == app.settings_sel)
+        .unwrap_or(0);
+    let visible = list_area.height as usize;
+    let start = scroll_start(visual.len(), selected_visual, visible);
+    let window: Vec<ListItem> = visual
+        .into_iter()
+        .skip(start)
+        .take(visible.max(1))
+        .map(|(_, item)| item)
+        .collect();
+    f.render_widget(List::new(window), list_area);
+
+    if show_desc {
+        let desc = DESCRIPTIONS
+            .get(app.settings_sel)
+            .copied()
+            .unwrap_or_default();
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "─".repeat(parts[1].width as usize),
+                    Style::default().fg(BORDER),
+                )),
+                Line::from(dim_span(truncate_text(desc, parts[1].width as usize))),
+            ]),
+            parts[1],
+        );
+    }
 
     draw_modules_panel(f, app, cols[1]);
 }
 
+/// Render a settings value as a right-aligned control: a filled pill for
+/// booleans, accent text for steppers, plain text for enums.
+fn settings_value(value: &str) -> Span<'static> {
+    if value == "ON" {
+        on_off_pill(true)
+    } else if value == "OFF" {
+        on_off_pill(false)
+    } else if value.starts_with("ON ·") {
+        Span::styled(
+            value.to_string(),
+            Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
+        )
+    } else if value.ends_with(" s") || value.parse::<u8>().is_ok() {
+        Span::styled(
+            value.to_string(),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(value.to_string(), Style::default().fg(SUBTEXT))
+    }
+}
+
 fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
     let focus = app.settings_focus == SettingsFocus::Modules;
+    let block = card_hint(
+        "Modules & status",
+        Some(if focus {
+            "↑↓ · Enter toggle"
+        } else {
+            "Tab to focus"
+        }),
+        focus,
+        area.width,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 8 || inner.height < 3 {
+        return;
+    }
+    let w = inner.width as usize;
     let mut lines: Vec<Line> = vec![
         Line::from(vec![
-            dim_span("Status: "),
+            Span::styled("Status  ", Style::default().fg(DIM)),
+            if app.use_modules {
+                pill("ENABLED", GOOD)
+            } else {
+                pill("DISABLED", WARN)
+            },
             Span::styled(
-                if app.use_modules {
-                    "ENABLED"
-                } else {
-                    "DISABLED (enable in Settings)"
-                },
-                Style::default()
-                    .fg(if app.use_modules { GOOD } else { WARN })
-                    .add_modifier(Modifier::BOLD),
+                format!("  {} installed", app.modules.modules.len()),
+                Style::default().fg(DIM),
             ),
         ]),
-        Line::from(dim_span("Dir: ~/.local/share/tuitone/modules/ (<id>.arch)")),
-        Line::from(dim_span(if focus {
-            "↑↓ select · Enter enable/disable · ←/→ off/on · Tab options"
-        } else {
-            "Tab to focus modules · then Enter to disable one"
-        })),
+        Line::from(dim_span(truncate_text(
+            "~/.local/share/tuitone/modules/ · <id>.arch",
+            w,
+        ))),
         Line::from(""),
+        section_rule("Installed", w),
     ];
     if app.modules.modules.is_empty() {
+        lines.push(Line::from(""));
         lines.push(Line::from(vec![
             dim_span("No modules installed. Demo: "),
             Span::styled("modules/example/", Style::default().fg(WARN)),
@@ -192,32 +266,38 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
         .min(app.modules.modules.len().saturating_sub(1));
     for (i, m) in app.modules.modules.iter().enumerate() {
         let enabled = app.modules.is_enabled(m);
-        let dot = if enabled { "●" } else { "○" };
-        let dot_c = if enabled { GOOD } else { DIM };
-        let row_style = if focus && i == selected {
-            Style::default().bg(SEL_BG).fg(Color::White)
+        let is_sel = focus && i == selected;
+        let row = if is_sel {
+            Style::default().bg(SEL_BG).fg(TEXT)
         } else {
             Style::default().fg(TEXT)
         };
-        let cursor = if focus && i == selected { "› " } else { "  " };
         lines.push(
             Line::from(vec![
-                Span::styled(cursor, Style::default().fg(ACCENT2)),
-                Span::styled(format!("{dot} "), Style::default().fg(dot_c)),
+                selection_bar(is_sel),
+                Span::styled(
+                    if enabled { "● " } else { "○ " },
+                    Style::default().fg(if enabled { GOOD } else { DIM }),
+                ),
                 Span::styled(
                     m.name(),
                     Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                 ),
-                dim_span(format!(
-                    "  {} v{} · {}{}",
-                    m.id(),
-                    m.manifest.module.version,
-                    m.manifest.module.capabilities.join(", "),
-                    if enabled { "" } else { " · DISABLED" }
-                )),
+                dim_span(format!("  v{}", m.manifest.module.version)),
             ])
-            .style(row_style),
+            .style(row),
         );
+        lines.push(Line::from(Span::styled(
+            truncate_text(
+                &format!(
+                    "   {} · {}",
+                    m.id(),
+                    m.manifest.module.capabilities.join(" · ")
+                ),
+                w,
+            ),
+            Style::default().fg(DIM),
+        )));
         let effective = m.effective_settings();
         let missing: Vec<String> = m
             .manifest
@@ -236,7 +316,7 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
             .collect();
         if !missing.is_empty() {
             lines.push(Line::from(Span::styled(
-                format!("     ! missing required settings: {}", missing.join(", ")),
+                truncate_text(&format!("   ! missing settings: {}", missing.join(", ")), w),
                 Style::default().fg(WARN),
             )));
         }
@@ -244,22 +324,19 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
     if !app.modules.load_errors.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Load errors:",
+            "Load errors",
             Style::default().fg(PINK).add_modifier(Modifier::BOLD),
         )));
         for (file, err) in &app.modules.load_errors {
             lines.push(Line::from(Span::styled(
-                format!("  ✗ {file}: {err}"),
+                truncate_text(&format!("  ✗ {file}: {err}"), w),
                 Style::default().fg(PINK),
             )));
         }
     }
     if !app.module_attempts.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Last playback resolution:",
-            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
-        )));
+        lines.push(section_rule("Last resolution", w));
         for a in &app.module_attempts {
             let (mark, col) = if a.ok { ("✓", GOOD) } else { ("✗", PINK) };
             lines.push(Line::from(vec![
@@ -267,23 +344,11 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
                     format!("  {mark} {} ", a.module_id),
                     Style::default().fg(col),
                 ),
-                dim_span(a.detail.clone()),
+                dim_span(truncate_text(&a.detail, w.saturating_sub(6))),
             ]));
         }
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card_state(
-                if focus {
-                    "Modules · Enter enable/disable"
-                } else {
-                    "Modules & Status · Tab to focus"
-                },
-                focus,
-            ))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
@@ -302,16 +367,11 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
             [Constraint::Min(8), Constraint::Min(8)]
         })
         .split(area);
-    // Key column is sized to the longest key; the description gets the rest.
-    let key_w = 15usize;
-    let desc_w = cols[0].width.saturating_sub(key_w as u16 + 5) as usize;
+    let key_w = 10usize;
+    let desc_w = cols[0].width.saturating_sub(key_w as u16 + 10) as usize;
     let help = |key: &str, desc: &str| help_row(key, desc, key_w, desc_w);
     let left = vec![
-        Line::from(Span::styled(
-            "Navigate & play",
-            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
+        section_rule("Navigate & play", cols[0].width.saturating_sub(4) as usize),
         help("/", "search (←/→ · Del · Ctrl+W edit)"),
         help("Enter", "play highlighted track"),
         help("j/k · ↑/↓", "move selection"),
@@ -321,6 +381,7 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         help("1–6 · ,", "screens"),
         help("1", "Now Playing (cover, lyrics)"),
         Line::from(""),
+        section_rule("Transport", cols[0].width.saturating_sub(4) as usize),
         help("Space", "pause / resume"),
         help("n · p", "next / previous track"),
         help("r", "repeat off → all → one"),
@@ -331,31 +392,31 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         help("B", "album page of current track"),
     ];
     let right = vec![
-        Line::from(Span::styled(
-            "Library & system",
-            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
+        section_rule("Library & system", cols[1].width.saturating_sub(4) as usize),
         help("+/- · m", "volume up / down · mute toggle"),
         help("a", "queue highlighted (Search/Library)"),
         help("x · c", "remove · clear queue (Queue only)"),
         help("r", "sync YT Music history (Library only)"),
         help("l", "like / unlike current track"),
         help("L", "choose lyrics source (if several)"),
-        help("media controls", "media keys · desktop controls"),
+        help("click", "open a lyrics credit link"),
+        help("media keys", "MPRIS · SMTC desktop controls"),
         help("5 · ,", "Settings & Modules status"),
-        help("Tab (Settings)", "Settings: focus modules"),
+        help("Tab", "Settings: focus the modules panel"),
         help("q · Ctrl+C", "quit"),
         Line::from(""),
-        Line::from(dim_span("Files:")),
+        section_rule("Files", cols[1].width.saturating_sub(4) as usize),
         Line::from(dim_span("  config   ~/.config/tuitone/config.toml")),
         Line::from(dim_span("  modules  ~/.local/share/tuitone/modules/")),
         Line::from(dim_span("  liked    ~/.local/share/tuitone/liked.json")),
         Line::from(dim_span("  session  ~/.local/share/tuitone/session.json")),
         Line::from(""),
-        Line::from(dim_span("Discord RPC: set discord.client_id in config")),
         Line::from(vec![
-            dim_span("Audio: "),
+            dim_span("Discord RPC  "),
+            Span::styled("discord.client_id in config", Style::default().fg(SUBTEXT)),
+        ]),
+        Line::from(vec![
+            dim_span("Audio        "),
             Span::styled("embedded libmpv", Style::default().fg(GOOD)),
             dim_span(" — never opens a window."),
         ]),
@@ -364,40 +425,38 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
     // columns by the same offset (j/k/↑/↓/PgUp/PgDn/g/G on this screen).
     let scroll = (app.help_scroll, 0);
     f.render_widget(
-        Paragraph::new(left).scroll(scroll).block(card(fit_title(
+        Paragraph::new(left).scroll(scroll).block(card_hint(
             "Help — keys",
             Some("↑↓ scroll · Esc back"),
+            false,
             cols[0].width,
-        ))),
+        )),
         cols[0],
     );
     f.render_widget(
-        Paragraph::new(right).scroll(scroll).block(card(fit_title(
+        Paragraph::new(right).scroll(scroll).block(card_hint(
             "Library & audio",
-            None,
+            Some("? toggle help"),
+            false,
             cols[1].width,
-        ))),
+        )),
         cols[1],
     );
 }
 
 fn help_row(key: &str, desc: &str, key_w: usize, desc_w: usize) -> Line<'static> {
-    // Truncate the description rather than letting it wrap into the next
-    // key line (which made the two-column help unreadable at 100 columns).
-    let padded_key = format!(" {key:<key_w$}");
+    // Key badges: a raised chip, then padding to a fixed description column,
+    // then the action. Without the padding every row's description started
+    // one key-length further right, which made the table look ragged.
+    let key = truncate_text(key, key_w);
+    let gap = key_w.saturating_sub(textwrap::core::display_width(&key)) + 3;
     Line::from(vec![
-        Span::styled(
-            padded_key,
-            // TEXT on SURFACE: black-on-dark chips were ~2:1 contrast.
-            Style::default()
-                .fg(TEXT)
-                .bg(SURFACE)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
+        Span::raw(" "),
+        key_chip(&key),
+        Span::raw(" ".repeat(gap)),
         Span::styled(
             truncate_text(desc, desc_w.max(8)),
-            Style::default().fg(TEXT),
+            Style::default().fg(SUBTEXT),
         ),
     ])
 }

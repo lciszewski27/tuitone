@@ -24,6 +24,15 @@ mod storyboard;
 
 use crate::history::{fmt_dur, load_history, load_liked, load_search_history, load_session};
 
+/// Normal click tracking + SGR coordinates only. Crossterm's
+/// EnableMouseCapture also turns on 1003 motion reporting, which floods
+/// the event loop whenever the pointer moves. Windows uses crossterm's
+/// native capture path instead.
+#[cfg(not(windows))]
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+#[cfg(not(windows))]
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Search,
@@ -281,6 +290,17 @@ pub struct App {
     /// Storyboard spec of the current stream, kept so enabling the
     /// canvas toggle mid-track can re-kick the fallback source.
     pub current_storyboard_spec: Option<String>,
+    /// Clickable link regions from the last drawn frame (lyrics credits).
+    /// The UI clears and repopulates them on every draw; a left click
+    /// opens the URL in the system browser.
+    pub click_targets: std::sync::Mutex<Vec<ClickTarget>>,
+}
+
+/// A clickable link drawn in the last frame, in terminal cell coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickTarget {
+    pub rect: ratatui::layout::Rect,
+    pub url: String,
 }
 
 /// One image slot for the Browse screen (artist logo / release cover),
@@ -289,6 +309,8 @@ pub struct App {
 pub struct BrowseImageSlot {
     pub key: Option<String>,
     pub proto: Option<ratatui_image::protocol::StatefulProtocol>,
+    /// Fetch in flight: the UI shows "loading" instead of "no art".
+    pub pending: bool,
 }
 
 /// Animated canvas state for Now Playing: frames (BetterLyrics /
@@ -724,6 +746,7 @@ impl App {
             browse_cover: Arc::new(std::sync::Mutex::new(BrowseImageSlot::default())),
             canvas: Arc::new(std::sync::Mutex::new(CanvasSlot::default())),
             current_storyboard_spec: None,
+            click_targets: std::sync::Mutex::new(Vec::new()),
         };
         // Publish the restored session (if any) right away: desktop media
         // controls should show the last track even before space is pressed.
@@ -731,14 +754,72 @@ impl App {
         Ok(app)
     }
 
-    /// One terminal event: keys go to the key handler, resizes just mark
-    /// the frame dirty (the caller repaints after handling).
-    async fn handle_terminal_event(&mut self) {
+    /// Drop the previous frame's click targets (called at the start of
+    /// every draw, before widgets register the links they render).
+    pub fn clear_click_targets(&self) {
+        if let Ok(mut targets) = self.click_targets.lock() {
+            targets.clear();
+        }
+    }
+
+    /// Record a clickable link rect for the current frame.
+    pub fn register_link(&self, rect: ratatui::layout::Rect, url: &str) {
+        let url = url.trim();
+        if rect.width == 0 || rect.height == 0 || url.is_empty() {
+            return;
+        }
+        if let Ok(mut targets) = self.click_targets.lock() {
+            targets.push(ClickTarget {
+                rect,
+                url: url.to_string(),
+            });
+        }
+    }
+
+    /// The link under a terminal cell, if any.
+    pub fn link_at(&self, column: u16, row: u16) -> Option<String> {
+        let targets = self.click_targets.lock().ok()?;
+        targets
+            .iter()
+            .rev()
+            .find(|t| {
+                column >= t.rect.x
+                    && column < t.rect.x.saturating_add(t.rect.width)
+                    && row >= t.rect.y
+                    && row < t.rect.y.saturating_add(t.rect.height)
+            })
+            .map(|t| t.url.clone())
+    }
+
+    /// Left-click on a registered link opens it in the system browser.
+    /// Returns whether anything changed (so the caller redraws).
+    fn on_mouse(&mut self, m: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return false;
+        }
+        let Some(url) = self.link_at(m.column, m.row) else {
+            return false;
+        };
+        match crate::platform::open_url(&url) {
+            Ok(()) => self.status = "Opened link in browser".into(),
+            Err(e) => self.status = format!("Could not open link: {e}"),
+        }
+        true
+    }
+
+    /// One terminal event: keys go to the key handler, mouse clicks may
+    /// follow a link, resizes mark the frame dirty. Returns whether the
+    /// frame needs a redraw.
+    async fn handle_terminal_event(&mut self) -> bool {
         match crossterm::event::read() {
             Ok(crossterm::event::Event::Key(k)) if is_actionable_key(k.kind) => {
                 self.on_key(k).await;
+                true
             }
-            _ => {}
+            Ok(crossterm::event::Event::Mouse(m)) => self.on_mouse(m),
+            Ok(crossterm::event::Event::Resize(..)) => true,
+            _ => false,
         }
     }
 
@@ -754,8 +835,17 @@ impl App {
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let _ = crossterm::terminal::disable_raw_mode();
+            #[cfg(not(windows))]
             let _ = crossterm::execute!(
                 std::io::stderr(),
+                crossterm::style::Print(MOUSE_OFF),
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            #[cfg(windows)]
+            let _ = crossterm::execute!(
+                std::io::stderr(),
+                crossterm::event::DisableMouseCapture,
                 crossterm::terminal::LeaveAlternateScreen,
                 crossterm::cursor::Show
             );
@@ -765,6 +855,10 @@ impl App {
         enable_raw_mode()?;
         let mut stdout = std::io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
+        #[cfg(not(windows))]
+        execute!(stdout, crossterm::style::Print(MOUSE_ON))?;
+        #[cfg(windows)]
+        execute!(stdout, crossterm::event::EnableMouseCapture)?;
         let backend = ratatui::backend::CrosstermBackend::new(stdout);
         let mut term = Terminal::new(backend)?;
 
@@ -813,13 +907,12 @@ impl App {
                 std::time::Duration::from_millis(250)
             };
             if crossterm::event::poll(wait)? {
-                self.handle_terminal_event().await;
-                dirty = true;
+                dirty |= self.handle_terminal_event().await;
                 // Drain a burst of queued keys (fast typing/paste) before
                 // repainting, instead of one full frame per keystroke.
                 let mut handled = 0;
                 while handled < 8 && crossterm::event::poll(std::time::Duration::ZERO)? {
-                    self.handle_terminal_event().await;
+                    dirty |= self.handle_terminal_event().await;
                     handled += 1;
                 }
             }
@@ -895,7 +988,18 @@ impl App {
 
         // Never leave the cursor hidden behind a restored terminal (some cover
         // protocols hide it; the panic hook already shows it on crashes).
-        let _ = execute!(term.backend_mut(), crossterm::cursor::Show);
+        #[cfg(not(windows))]
+        let _ = execute!(
+            term.backend_mut(),
+            crossterm::cursor::Show,
+            crossterm::style::Print(MOUSE_OFF)
+        );
+        #[cfg(windows)]
+        let _ = execute!(
+            term.backend_mut(),
+            crossterm::cursor::Show,
+            crossterm::event::DisableMouseCapture
+        );
         disable_raw_mode()?;
         execute!(term.backend_mut(), LeaveAlternateScreen)?;
         // Persist session (track, queue, position, volume) + config (only when
@@ -1064,6 +1168,109 @@ mod tests {
         assert!(app.lyrics.as_ref().unwrap().text.contains("plain version"));
         assert!(app.lyrics_lines.iter().all(|l| !l.text.contains("Unison")));
         assert!(app.status.contains("lrclib"), "status: {}", app.status);
+    }
+
+    #[tokio::test]
+    async fn lyrics_credit_links_are_clickable_without_printing_urls() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.screen = Screen::NowPlaying;
+        app.cfg.ui.show_lyrics_pane = true;
+        let curator =
+            "https://unison.betterlyrics.org/curator/1aa18576c0fc8e936376de10d844b7ed239f61c65b8a5";
+        let song = "https://unison.betterlyrics.org/song/Ugr4KKK_SqY";
+        let unison = Lyrics {
+            format: "ttml".into(),
+            text: r#"<tt><body><div><p begin="0.000" end="1.000"><span begin="0.000" end="1.000">hello</span></p></div></body></tt>"#.into(),
+            author: Some("Ciszek".into()),
+            source_url: Some(song.into()),
+            author_url: Some(curator.into()),
+        };
+        app.apply_lyrics(Some(unison));
+
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let (w, h) = (120u16, 40u16);
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut text = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("Lyrics from Unison"), "{text}");
+        assert!(text.contains("submitted by Ciszek"), "{text}");
+        // Long URLs are click targets, never rendered text in the pane.
+        assert!(!text.contains("/curator/"), "{text}");
+        assert!(!text.contains("/song/"), "{text}");
+        let targets = app.click_targets.lock().unwrap().clone();
+        assert_eq!(targets.len(), 2, "targets: {targets:?}");
+        let label_at = |rect: ratatui::layout::Rect| -> String {
+            let mut s = String::new();
+            for x in rect.x..rect.x + rect.width {
+                s.push_str(buf[(x, rect.y)].symbol());
+            }
+            s
+        };
+        let song_target = targets.iter().find(|t| t.url == song).expect("song link");
+        assert_eq!(label_at(song_target.rect), "Lyrics from Unison");
+        let curator_target = targets
+            .iter()
+            .find(|t| t.url == curator)
+            .expect("curator link");
+        assert_eq!(label_at(curator_target.rect), "submitted by Ciszek");
+        assert_eq!(
+            app.link_at(song_target.rect.x + 2, song_target.rect.y)
+                .as_deref(),
+            Some(song)
+        );
+        assert_eq!(
+            app.link_at(curator_target.rect.x + 4, curator_target.rect.y)
+                .as_deref(),
+            Some(curator)
+        );
+        assert_eq!(app.link_at(0, 0), None);
+
+        // Plain-format lyrics take the wrapped path but still register links.
+        let plain = Lyrics {
+            format: "plain".into(),
+            text: "hello\nworld".into(),
+            author: Some("Ciszek".into()),
+            source_url: Some(song.into()),
+            author_url: Some(curator.into()),
+        };
+        app.apply_lyrics(Some(plain));
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let targets = app.click_targets.lock().unwrap().clone();
+        assert_eq!(targets.len(), 2, "targets: {targets:?}");
+        assert!(targets.iter().any(|t| t.url == curator));
+
+        // Non-Unison providers get a compact clickable "via <author>" line.
+        let lrc = Lyrics {
+            format: "lrc".into(),
+            text: "[00:01.00]hello".into(),
+            author: Some("lrclib".into()),
+            source_url: Some("https://lrclib.net/api/very/long/path".into()),
+            author_url: None,
+        };
+        app.apply_lyrics(Some(lrc));
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut text = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("via lrclib"), "{text}");
+        assert!(!text.contains("https://lrclib.net"), "{text}");
+        let targets = app.click_targets.lock().unwrap().clone();
+        assert_eq!(targets.len(), 1, "targets: {targets:?}");
+        assert_eq!(targets[0].url, "https://lrclib.net/api/very/long/path");
     }
 
     #[tokio::test]

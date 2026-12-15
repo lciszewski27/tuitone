@@ -27,6 +27,31 @@ const UA: &str = "tuitone/0.1 (lyrics; +https://github.com/lciszewski27/tuitone)
 /// fallback on Now Playing): prefers parsed timed lines, otherwise strips
 /// LRC `[mm:ss.xx]` / inline `<mm:ss.xx>` tags and collapses blank runs.
 pub fn display_text(lyrics: &crate::core::Lyrics, lines: &[LrcLine]) -> String {
+    let body = display_body(lyrics, lines);
+    // Unison's required credit goes at the END of the lyrics. When the
+    // synced-lines path already appended it as the last line (see
+    // App::apply_lyrics), don't duplicate it here.
+    match attribution_line(lyrics) {
+        // Synced path already appended the credit lines (blank separator
+        // included); detect by its first line to avoid duplicating.
+        Some(credit)
+            if credit
+                .lines()
+                .next()
+                .is_some_and(|first| body.lines().any(|l| l.trim() == first)) =>
+        {
+            body
+        }
+        Some(credit) if body.is_empty() => credit,
+        Some(credit) => format!("{body}\n\n{credit}"),
+        None => body,
+    }
+}
+
+/// The lyric body without attribution/credit rows. The plain lyrics
+/// renderer draws those rows itself (with links) so it needs the body
+/// separately.
+pub fn display_body(lyrics: &crate::core::Lyrics, lines: &[LrcLine]) -> String {
     let mut out = String::new();
     if !lines.is_empty() {
         for l in lines {
@@ -63,25 +88,7 @@ pub fn display_text(lyrics: &crate::core::Lyrics, lines: &[LrcLine]) -> String {
         cleaned.push_str(line);
         cleaned.push('\n');
     }
-    let body = cleaned.trim().to_string();
-    // Unison's required credit goes at the END of the lyrics. When the
-    // synced-lines path already appended it as the last line (see
-    // App::apply_lyrics), don't duplicate it here.
-    match attribution_line(lyrics) {
-        // Synced path already appended the credit lines (blank separator
-        // included); detect by its first line to avoid duplicating.
-        Some(credit)
-            if credit
-                .lines()
-                .next()
-                .is_some_and(|first| body.lines().any(|l| l.trim() == first)) =>
-        {
-            body
-        }
-        Some(credit) if body.is_empty() => credit,
-        Some(credit) => format!("{body}\n\n{credit}"),
-        None => body,
-    }
+    cleaned.trim().to_string()
 }
 
 /// Remove `[mm:ss.xx]` timestamps and leftover `<...>` markup from raw LRC.
@@ -489,25 +496,51 @@ pub async fn better_lyrics(track: &Track) -> Option<Lyrics> {
     })
 }
 
-/// Required Unison credit line (docs.betterlyrics.org/unison): apps
+/// One attribution/credit row for the UI: the visible label and its link
+/// target. Long URLs stay out of the text (terminal panes truncate them
+/// mid-key); the label is what the user sees and clicks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credit {
+    pub text: String,
+    pub url: Option<String>,
+}
+
+/// Required Unison credit rows (docs.betterlyrics.org/unison): apps
 /// showing Unison lyrics must credit Unison (song page link) and the
 /// submitter (curator link) at the end of the lyrics, e.g.
-/// "Lyrics from Unison · submitted by boidu". `None` for other sources.
-pub fn attribution_line(l: &Lyrics) -> Option<String> {
+/// "Lyrics from Unison" / "submitted by Ciszek". `None` for other sources.
+pub fn attribution_rows(l: &Lyrics) -> Option<Vec<Credit>> {
     let source = l.source_url.as_deref()?;
     if !source.starts_with("https://unison.betterlyrics.org") {
         return None;
     }
-    // Two lines: the combined credit does not fit terminal widths, and
-    // the submitter line deserves its own row.
-    let mut credit = format!("Lyrics from Unison — {source}");
+    let mut rows = vec![Credit {
+        text: "Lyrics from Unison".to_string(),
+        url: Some(source.to_string()),
+    }];
     if let Some(author) = l.author.as_deref().filter(|a| !a.trim().is_empty()) {
-        credit.push_str(&format!("\nsubmitted by {author}"));
-        if let Some(url) = l.author_url.as_deref().filter(|u| !u.trim().is_empty()) {
-            credit.push_str(&format!(" ({url})"));
-        }
+        rows.push(Credit {
+            text: format!("submitted by {}", author.trim()),
+            url: l
+                .author_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(ToString::to_string),
+        });
     }
-    Some(credit)
+    Some(rows)
+}
+
+/// Plain-text form of [`attribution_rows`] (labels only; URLs are links,
+/// not text). Used by [`display_text`] and tests.
+pub fn attribution_line(l: &Lyrics) -> Option<String> {
+    attribution_rows(l).map(|rows| {
+        rows.into_iter()
+            .map(|r| r.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }
 
 pub async fn lrclib(track: &Track) -> Option<Lyrics> {
@@ -997,12 +1030,23 @@ mod tests {
             source_url: Some("https://unison.betterlyrics.org/song/Ugr4KKK_SqY".into()),
             author_url: Some("https://unison.betterlyrics.org/curator/abc123".into()),
         };
+        // Labels are short so a terminal pane never truncates them; the
+        // long URL lives on the Credit row as the click target instead.
         assert_eq!(
             attribution_line(&l).as_deref(),
-            Some(
-                "Lyrics from Unison — https://unison.betterlyrics.org/song/Ugr4KKK_SqY\n\
-                 submitted by boidu (https://unison.betterlyrics.org/curator/abc123)"
-            )
+            Some("Lyrics from Unison\nsubmitted by boidu")
+        );
+        let rows = attribution_rows(&l).expect("Unison attribution rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "Lyrics from Unison");
+        assert_eq!(
+            rows[0].url.as_deref(),
+            Some("https://unison.betterlyrics.org/song/Ugr4KKK_SqY")
+        );
+        assert_eq!(rows[1].text, "submitted by boidu");
+        assert_eq!(
+            rows[1].url.as_deref(),
+            Some("https://unison.betterlyrics.org/curator/abc123")
         );
         // Legacy response (no submitter): credit links Unison only.
         let legacy = Lyrics {
@@ -1012,8 +1056,11 @@ mod tests {
         };
         assert_eq!(
             attribution_line(&legacy).as_deref(),
-            Some("Lyrics from Unison — https://unison.betterlyrics.org/song/Ugr4KKK_SqY")
+            Some("Lyrics from Unison")
         );
+        let legacy_rows = attribution_rows(&legacy).expect("legacy Unison credit");
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].text, "Lyrics from Unison");
         // Other sources get no Unison credit.
         let other = Lyrics {
             source_url: Some("https://lrclib.net".into()),

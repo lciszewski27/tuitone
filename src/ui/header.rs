@@ -1,19 +1,26 @@
-//! Top bar: brand, screen tabs, transient status chip.
-//! The tab row yields to content on narrow terminals rather than pushing
-//! the chip off-screen.
+//! Top bar: brand, screen tabs, transient status chip, and a hairline rule.
+//! No box: the header is chrome, not a pane, so the content keeps the
+//! visual weight. On narrow terminals the tab row collapses to the active
+//! screen instead of pushing the status chip off-screen.
 
 use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
 use super::theme::*;
 use crate::app::Screen;
 
-pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
-    let tabs = ["Now", "Search", "Queue", "Library", "Settings", "Help"];
+const TABS: [&str; 6] = ["Now", "Search", "Queue", "Library", "Settings", "Help"];
+
+pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
     let idx = match app.screen {
         Screen::NowPlaying => 0,
         // Browse is a sub-view of Search: keep its tab highlighted.
@@ -23,6 +30,7 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         Screen::Settings => 4,
         Screen::Help => 5,
     };
+
     let mut spans: Vec<Span> = vec![
         Span::styled(
             " ♪ tuitone ",
@@ -31,41 +39,101 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .bg(ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
+        Span::styled("  ", Style::default()),
         Span::styled(
             app.provider.name().to_string(),
             Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  "),
+        dim_span("  ·  "),
     ];
-    for (i, t) in tabs.iter().enumerate() {
-        let active = i == idx;
-        spans.push(Span::styled(
-            format!(" {}:{} ", i + 1, t),
-            if active {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(ACCENT2)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                // SUBTEXT (not DIM) for inactive tabs: readable at a
-                // glance without competing with the active pill.
-                Style::default().fg(SUBTEXT)
-            },
-        ));
-        spans.push(Span::raw(" "));
-    }
-    // Right-aligned status chip: it must stay visible on narrow terminals,
-    // where the left-hand brand/tabs would otherwise push it off-screen.
-    let mut right: Vec<Span> = Vec::new();
-    if app.input_mode {
-        right.push(Span::styled(
-            " TYPE ",
+    let brand_w: usize = spans
+        .iter()
+        .map(|s| textwrap::core::display_width(&s.content))
+        .sum();
+
+    let right = status_chips(app);
+    let right_w: usize = right
+        .iter()
+        .map(|s| textwrap::core::display_width(&s.content))
+        .sum();
+    let width = area.width as usize;
+
+    // Prefer the full tab row; otherwise show only the active screen.
+    let full: Vec<Span> = TABS
+        .iter()
+        .enumerate()
+        .flat_map(|(i, name)| tab_spans(i, name, i == idx))
+        .collect();
+    let full_w: usize = full
+        .iter()
+        .map(|s| textwrap::core::display_width(&s.content))
+        .sum();
+    let nav = if brand_w + full_w + right_w < width {
+        full
+    } else {
+        tab_spans(idx, TABS[idx], true)
+    };
+    let nav_w: usize = nav
+        .iter()
+        .map(|s| textwrap::core::display_width(&s.content))
+        .sum();
+    spans.extend(nav);
+    let gap = width.saturating_sub(brand_w + nav_w + right_w).max(1);
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.extend(right);
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(MANTLE)),
+        rows[0],
+    );
+
+    // Hairline rule under the chrome, with the account/status tail on the
+    // right so the bar never feels like dead space.
+    let tail = rule_tail(app);
+    let tail_w = textwrap::core::display_width(&tail).min(width);
+    let rule = vec![
+        Span::styled(
+            "─".repeat(width.saturating_sub(tail_w)),
+            Style::default().fg(BORDER),
+        ),
+        Span::styled(
+            tail,
+            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+        ),
+    ];
+    f.render_widget(
+        Paragraph::new(Line::from(rule)).style(Style::default().bg(MANTLE)),
+        rows[1],
+    );
+}
+
+/// One tab: dim shortcut digit, then the label. The active tab is a filled
+/// accent pill with both parts in black.
+fn tab_spans(i: usize, name: &str, active: bool) -> Vec<Span<'static>> {
+    if active {
+        vec![Span::styled(
+            format!(" {} {name} ", i + 1),
             Style::default()
                 .fg(Color::Black)
-                .bg(WARN)
+                .bg(ACCENT)
                 .add_modifier(Modifier::BOLD),
-        ));
+        )]
+    } else {
+        vec![
+            Span::styled(
+                format!(" {} ", i + 1),
+                Style::default().fg(DIM).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(name.to_string(), Style::default().fg(SUBTEXT)),
+            Span::raw(" "),
+        ]
+    }
+}
+
+fn status_chips(app: &crate::app::App) -> Vec<Span<'static>> {
+    let mut right: Vec<Span> = Vec::new();
+    if app.input_mode {
+        right.push(pill("TYPE", WARN));
+        right.push(Span::raw(" "));
     } else if app.history_syncing {
         right.push(Span::styled(
             " ↻ syncing ",
@@ -74,27 +142,22 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: ratatui::l
                 .bg(SURFACE)
                 .add_modifier(Modifier::BOLD),
         ));
+        right.push(Span::raw(" "));
     }
-    let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();
-    let inner = area.width.saturating_sub(2) as usize;
-    // Drop the tab row (keep the brand) when it cannot fit beside the chip.
-    if left_w + right_w + 1 > inner && inner >= 12 {
-        spans.truncate(3);
-        let brand_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-        let gap = inner.saturating_sub(brand_w + right_w).max(1);
-        spans.push(Span::raw(" ".repeat(gap)));
+    right
+}
+
+/// Right side of the hairline: signed-in account, if any.
+fn rule_tail(app: &crate::app::App) -> String {
+    let name = app
+        .provider
+        .account()
+        .map(|a| a.name)
+        .unwrap_or_else(|| app.cfg.ytmusic.account_name.clone());
+    let name = name.trim();
+    if name.is_empty() {
+        String::new()
     } else {
-        let gap = inner.saturating_sub(left_w + right_w).max(1);
-        spans.push(Span::raw(" ".repeat(gap)));
+        format!(" {name} ")
     }
-    spans.extend(right);
-    let p = Paragraph::new(Line::from(spans)).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(SURFACE))
-            .style(Style::default().bg(MANTLE)),
-    );
-    f.render_widget(p, area);
 }

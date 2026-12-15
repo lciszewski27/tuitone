@@ -6,6 +6,28 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+- Album and playlist pages open with an artwork header — square cover beside
+  the title, artist, track count and runtime — instead of a plain metadata
+  line. The cover is fetched in the background into the existing browse slot
+  (with a loading placeholder), and falls back to the first track's artwork
+  when the provider has no album image.
+
+### Changed
+- UI refresh across every screen: a Tokyo Night-inspired palette, borderless
+  header/footer chrome, cards with right-aligned key hints, pill tabs and
+  status chips, aligned duration columns, centered empty states, and a
+  poster-style Now Playing hero and Queue rail. Track durations no longer
+  render inside brackets.
+- `theme::card_hint` replaces `fit_title` for card titles with key hints: the
+  hint is dropped whole before the title truncates, and is right-aligned on
+  the border instead of appended to the title.
+- Lyrics attribution shows short labels instead of long URLs — `Lyrics from
+  Unison`, `submitted by <name>`, and `via <author>` for other sources — so a
+  credit line never truncates mid-URL. Linked labels are accent-underlined;
+  left-clicking one opens its song, curator, or source page in the system
+  browser.
+
 ## [0.1.5] - 2026-12-15
 
 ### Added

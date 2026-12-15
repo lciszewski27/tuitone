@@ -20,6 +20,10 @@ pub struct LrcLine {
     /// Unison's required end credit): rendered dim/gray, never karaoke-
     /// highlighted like a sung line.
     pub credit: bool,
+    /// Click target for a credit line (service page / submitter profile).
+    /// The label is what the user sees; the long URL stays out of the
+    /// lyrics text so it cannot truncate the pane.
+    pub link: Option<String>,
 }
 
 impl LrcLine {}
@@ -106,6 +110,7 @@ pub fn parse_lrc(text: &str) -> Vec<LrcLine> {
                 words: words.clone(),
                 backing: None,
                 credit: false,
+                link: None,
             });
         }
     }
@@ -730,6 +735,7 @@ pub fn parse_ttml(xml: &str) -> Vec<LrcLine> {
             words,
             backing,
             credit: false,
+            link: None,
         });
     }
     out.sort_by(|a, b| {

@@ -127,6 +127,7 @@ impl App {
         if let Ok(mut s) = slot.lock() {
             s.key = None;
             s.proto = None;
+            s.pending = false;
         }
     }
 
@@ -138,24 +139,24 @@ impl App {
     ) {
         let raw = crate::cover::hq_thumb(url);
         if let Ok(s) = slot.lock() {
-            if s.key.as_deref() == Some(&raw) && s.proto.is_some() {
+            if s.key.as_deref() == Some(&raw) && (s.proto.is_some() || s.pending) {
                 return;
             }
         }
         if let Ok(mut s) = slot.lock() {
             s.key = Some(raw.clone());
             s.proto = None;
+            s.pending = true;
         }
         let cache = self.cover_cache.clone();
         let slot_arc = slot.clone();
         tokio::spawn(async move {
-            let Some(img) = cache.fetch(&raw).await else {
-                return;
-            };
-            let proto = crate::cover::make_protocol(&img);
+            let img = cache.fetch(&raw).await;
+            let proto = img.as_ref().map(crate::cover::make_protocol);
             if let Ok(mut s) = slot_arc.lock() {
                 if s.key.as_deref() == Some(&raw) {
-                    s.proto = Some(proto);
+                    s.proto = proto;
+                    s.pending = false;
                 }
             }
         });

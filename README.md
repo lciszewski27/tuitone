@@ -214,7 +214,7 @@ src/
     player.rs      now-playing footer: thumbnail, progress/volume bar, status
 ```
 
-UI conventions: every screen is a set of rounded cards; a card title never truncates a key hint mid-word (`theme::fit_title` drops the hint first); panes wider than ~90–96 cells sit side by side, narrower ones stack vertically. Each screen is snapshot-tested with ratatui's `TestBackend` at 110 and 70 columns.
+UI conventions: every screen is a set of rounded cards; a card title never truncates a key hint mid-word (`theme::card_hint` drops the hint first); panes wider than ~90–96 cells sit side by side, narrower ones stack vertically. Each screen is snapshot-tested with ratatui's `TestBackend` at 110 and 70 columns.
 
 ## ⚡ Performance & footprint
 

@@ -8,9 +8,9 @@
 
 use ratatui::{
     layout::{Constraint, Direction, Layout},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, List, ListItem, Paragraph},
+    widgets::{Block, BorderType, Borders, List, ListItem, Paragraph},
     Frame,
 };
 
@@ -25,12 +25,14 @@ pub(super) fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::la
         // List | rail (Now Playing on top, queue stats below).
         let parts = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
             .split(area);
         draw_queue_list(f, app, parts[0]);
+        // The stats card has a fixed, compact height so the Now Playing
+        // rail keeps the space instead of both panes being half empty.
         let rail = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(52), Constraint::Min(0)])
+            .constraints([Constraint::Min(7), Constraint::Length(11)])
             .split(parts[1]);
         draw_now_playing_card(f, app, rail[0]);
         draw_queue_stats(f, app, rail[1]);
@@ -47,7 +49,14 @@ pub(super) fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::la
 }
 
 fn draw_queue_list(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
-    let visible = area.height.saturating_sub(2) as usize;
+    let block = card_hint(
+        format!("Queue · {}", app.queue.len()),
+        Some("Enter play · x remove · c clear"),
+        true,
+        area.width,
+    );
+    let inner = block.inner(area);
+    let visible = inner.height as usize;
     let start = scroll_start(app.queue.len(), app.queue_sel, visible);
     let items: Vec<ListItem> = app
         .queue
@@ -58,61 +67,55 @@ fn draw_queue_list(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::
         .map(|(i, t)| {
             let is_cur = Some(i) == app.queue_pos;
             let selected = i == app.queue_sel;
-            let style = if selected {
-                Style::default().bg(SEL_BG).fg(Color::White)
-            } else if is_cur {
-                Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            let glyph = playing_glyph(app, is_cur);
             let spans = vec![
+                selection_bar(selected),
                 Span::styled(
-                    format!("{glyph} {:>2}  ", i + 1),
+                    playing_glyph(app, is_cur),
                     Style::default().fg(if is_cur { GOOD } else { DIM }),
                 ),
-                Span::styled(t.title.clone(), style.add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    format!("  — {}", t.artist_line()),
-                    Style::default().fg(if selected { SUBTEXT } else { DIM }),
+                    format!(" {:>2}  ", i + 1),
+                    Style::default().fg(if is_cur { GOOD } else { DIM }),
                 ),
+                Span::styled(
+                    t.title.clone(),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+                dim_span(" · "),
+                Span::styled(t.artist_line(), row_secondary_style(selected)),
             ];
             let line = match row_duration(app, t, is_cur) {
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(ACCENT2),
-                    area.width.saturating_sub(2) as usize,
+                    Style::default().fg(SUBTEXT),
+                    inner.width as usize,
                 )),
                 None => Line::from(spans),
             };
-            ListItem::new(line).style(style)
+            ListItem::new(line).style(row_style(selected, is_cur))
         })
         .collect();
-    f.render_widget(
-        List::new(if items.is_empty() {
-            vec![ListItem::new(dim_span(
-                "Queue is empty — from Search press Enter or a.",
-            ))]
-        } else {
-            items
-        })
-        .block(card_state(
-            fit_title(
-                &format!("Queue ({})", app.queue.len()),
-                Some("↑↓ select · Enter play · x remove · c clear · r repeat · S shuffle"),
-                area.width,
-            ),
-            true,
-        )),
-        area,
-    );
+    f.render_widget(block, area);
+    if items.is_empty() {
+        empty_state(
+            f,
+            inner,
+            "♪",
+            "The queue is empty",
+            "From Search press Enter or a to queue a track.",
+        );
+    } else {
+        f.render_widget(List::new(items), inner);
+    }
 }
 
-/// Compact now-playing card for the Queue rail: cover, title/artist,
-/// progress, state. Deliberately NOT a second lyrics view.
+/// Now Playing card for the Queue rail, laid out like a small poster:
+/// cover art when there is room, then title, artist, album, progress,
+/// state and what plays next — all centered. Deliberately NOT a second
+/// lyrics view.
 fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
-    let block = card("Now Playing");
+    let block = card_hint("Now Playing", Some("Space pause"), false, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 12 || inner.height < 3 {
@@ -123,67 +126,6 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
         Some(d) if d > 0.0 => (pos / d).clamp(0.0, 1.0),
         _ => 0.0,
     };
-
-    // Cover slot on the left (own protocol size, like the footer thumb),
-    // text on the right. Falls back to a glyph tile without art. Like
-    // the browse slots, the rail cover also renders under halfblocks:
-    // at this size the glyph art stays readable and a tile would not.
-    let real_pixels = crate::cover::full_image_support();
-    let has_cover = app
-        .cover
-        .lock()
-        .map(|s| s.proto_queue.is_some())
-        .unwrap_or(false);
-    let (fw, fh) = crate::cover::cell_size().unwrap_or((8, 16));
-    let cover_w: u16 = if has_cover || real_pixels {
-        ((inner.height as u32 * fh as u32).div_ceil((fw as u32).max(1)) as u16)
-            .max(4)
-            .min((inner.width / 3).max(4))
-    } else {
-        6
-    };
-    let show_cover = inner.width >= cover_w + 12;
-    let text_area = if show_cover {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(cover_w), Constraint::Min(10)])
-            .split(inner);
-        if has_cover {
-            f.render_widget(Block::default().style(Style::default().bg(BG)), cols[0]);
-            if let Ok(mut slot) = app.cover.lock() {
-                crate::cover::render_cover(f, cols[0], slot.proto_queue.as_mut());
-            }
-        } else {
-            let eq = match app.player.state {
-                PlayState::Playing => "▂▄▆",
-                PlayState::Paused => "▂ ▂",
-                PlayState::Stopped => "───",
-            };
-            let eq: String = eq.chars().take(cover_w as usize).collect();
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(Span::styled(
-                        "♪",
-                        Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(Span::styled(
-                        eq,
-                        Style::default().fg(match app.player.state {
-                            PlayState::Playing => GOOD,
-                            PlayState::Paused => WARN,
-                            PlayState::Stopped => DIM,
-                        }),
-                    )),
-                ])
-                .alignment(ratatui::layout::Alignment::Center),
-                cols[0],
-            );
-        }
-        cols[1]
-    } else {
-        inner
-    };
-
     let (title, artist, album) = match &app.current {
         Some(t) => (
             t.title.clone(),
@@ -198,13 +140,19 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
             None,
         ),
     };
-    let tw = text_area.width as usize;
+    let tw = inner.width as usize;
+
+    // Text is built first and gets priority; artwork only takes leftover
+    // vertical room, so a short card never clips the track identity.
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
             truncate_text(&title, tw),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         )),
-        Line::from(dim_span(truncate_text(&artist, tw))),
+        Line::from(Span::styled(
+            truncate_text(&artist, tw),
+            Style::default().fg(SUBTEXT),
+        )),
     ];
     if inner.height >= 5 {
         if let Some(album) = album {
@@ -214,52 +162,100 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
             )));
         }
     }
-    // Progress (same geometry accounting as the footer bar).
     let pos_s = fmt_clock(pos);
     let dur_s = dur.map(fmt_clock).unwrap_or_else(|| "--:--".into());
-    let bar_w = tw.saturating_sub(pos_s.len() + dur_s.len() + 2).max(4);
-    let filled = ((ratio * bar_w as f64).round() as usize).min(bar_w);
-    let knob_at = if filled >= bar_w { bar_w - 1 } else { filled };
-    lines.push(Line::from(vec![
-        Span::styled(format!("{pos_s} "), Style::default().fg(ACCENT)),
-        Span::styled("━".repeat(knob_at), Style::default().fg(ACCENT)),
-        Span::styled("●", Style::default().fg(PINK)),
-        Span::styled(
-            "─".repeat(bar_w.saturating_sub(knob_at + 1)),
-            Style::default().fg(SURFACE),
-        ),
-        Span::styled(format!(" {dur_s}"), Style::default().fg(DIM)),
-    ]));
-    let (state_text, state_color) = match app.player.state {
-        PlayState::Playing => ("▶ PLAYING", GOOD),
-        PlayState::Paused => ("⏸ PAUSED", WARN),
-        PlayState::Stopped => ("⏹ STOPPED", DIM),
-    };
-    let mut state_spans = vec![Span::styled(
-        format!(" {state_text} "),
-        Style::default()
-            .fg(Color::Black)
-            .bg(state_color)
-            .add_modifier(Modifier::BOLD),
+    let bar_w = tw.saturating_sub(pos_s.len() + dur_s.len() + 3).max(4);
+    let mut progress = vec![Span::styled(
+        format!("{pos_s} "),
+        Style::default().fg(SUBTEXT),
     )];
+    progress.extend(progress_bar(ratio, bar_w));
+    progress.push(Span::styled(format!(" {dur_s}"), Style::default().fg(DIM)));
+    lines.push(Line::from(progress));
+
+    let (state_text, state_color) = match app.player.state {
+        PlayState::Playing => ("PLAYING", GOOD),
+        PlayState::Paused => ("PAUSED", WARN),
+        PlayState::Stopped => ("STOPPED", DIM),
+    };
+    let mut state_spans = vec![pill(state_text, state_color)];
     if let Some(info) = app.current_info.as_deref().filter(|s| !s.is_empty()) {
         state_spans.push(Span::styled(
             format!("  {info}"),
             Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
         ));
     }
-    lines.push(Line::from(truncate_spans(state_spans, tw)));
-    f.render_widget(Paragraph::new(lines), text_area);
+    if inner.height >= 4 {
+        lines.push(Line::from(truncate_spans(state_spans, tw)));
+    }
+
+    // What comes next, so the rail answers the queue's core question.
+    if inner.height >= 7 {
+        if let Some(next) = app.queue_pos.and_then(|p| app.queue.get(p + 1)) {
+            lines.push(Line::from(vec![
+                dim_span("Up next  "),
+                Span::styled(
+                    truncate_text(&next.title, tw.saturating_sub(10)),
+                    Style::default().fg(SUBTEXT),
+                ),
+            ]));
+        }
+    }
+
+    let text_h = lines.len() as u16;
+    let spare = inner.height.saturating_sub(text_h + 1);
+    let show_art = spare >= 6 && inner.width >= 16;
+    let art_h = if show_art {
+        spare.min(12).min(inner.width / 2)
+    } else {
+        0
+    };
+    let total = text_h + art_h + u16::from(art_h > 0);
+    let top = inner.y + inner.height.saturating_sub(total) / 2;
+    let mut text_y = top;
+    if art_h > 0 {
+        let art = ratatui::layout::Rect {
+            x: inner.x + inner.width.saturating_sub(art_h * 2) / 2,
+            y: top,
+            width: art_h * 2,
+            height: art_h,
+        };
+        let has_cover = app
+            .cover
+            .lock()
+            .map(|s| s.proto_queue.is_some())
+            .unwrap_or(false);
+        if has_cover {
+            f.render_widget(Block::default().style(Style::default().bg(PANEL)), art);
+            if let Ok(mut s) = app.cover.lock() {
+                crate::cover::render_cover(f, art, s.proto_queue.as_mut());
+            }
+        } else {
+            let tile = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER))
+                .style(Style::default().bg(PANEL));
+            let tile_inner = tile.inner(art);
+            f.render_widget(tile, art);
+            empty_state(f, tile_inner, "♪", "No cover art", "Art appears here.");
+        }
+        text_y += art_h + 1;
+    }
+    f.render_widget(
+        Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center),
+        ratatui::layout::Rect {
+            x: inner.x,
+            y: text_y,
+            width: inner.width,
+            height: text_h,
+        },
+    );
 }
 
-/// Queue facts at a glance: size, total runtime, position, autoplay
-/// switches, and the keys that act on this screen.
+/// Queue facts at a glance: size, runtime, position, playback switches.
 fn draw_queue_stats(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
-    let block = card(fit_title(
-        "Queue stats",
-        Some("n/p next/prev · Space pause"),
-        area.width,
-    ));
+    let block = card_hint("Queue stats", Some("n/p next/prev"), false, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 8 || inner.height < 3 {
@@ -286,58 +282,44 @@ fn draw_queue_stats(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
         Some(i) => format!("{} / {}", i + 1, app.queue.len()),
         None => "—".to_string(),
     };
-    let on_off = |on: bool| {
-        Span::styled(
-            if on { "ON" } else { "OFF" },
-            Style::default()
-                .fg(if on { GOOD } else { DIM })
-                .add_modifier(Modifier::BOLD),
-        )
+    let stat = |label: &str, value: String| -> Line<'static> {
+        Line::from(with_right(
+            vec![Span::styled(label.to_string(), Style::default().fg(DIM))],
+            vec![Span::styled(value, Style::default().fg(TEXT))],
+            tw,
+        ))
     };
-    let row = |label: &str, value: Span<'static>| vec![dim_span(format!("{label:<14}")), value];
+    let toggle = |label: &str, on: bool| -> Line<'static> {
+        Line::from(with_right(
+            vec![Span::styled(label.to_string(), Style::default().fg(DIM))],
+            vec![on_off_pill(on)],
+            tw,
+        ))
+    };
     let mut lines: Vec<Line> = vec![
-        Line::from(row(
-            "Tracks",
-            Span::styled(app.queue.len().to_string(), Style::default().fg(TEXT)),
-        )),
-        Line::from(row(
-            "Runtime",
-            Span::styled(runtime, Style::default().fg(TEXT)),
-        )),
-        Line::from(row(
-            "Position",
-            Span::styled(position, Style::default().fg(TEXT)),
-        )),
-        Line::from(row("Autoplay next", on_off(app.cfg.player.autoplay_next))),
-        Line::from(row(
-            "Autoplay sim.",
-            on_off(app.cfg.player.autoplay_similar),
-        )),
-        Line::from(row("Repeat", {
-            let mode = app.cfg.player.repeat_mode();
-            if mode == RepeatMode::Off {
-                Span::styled(mode.label(), Style::default().fg(TEXT))
-            } else {
+        section_rule("Queue", tw),
+        stat("Tracks", app.queue.len().to_string()),
+        stat("Runtime", runtime),
+        stat("Position", position),
+        section_rule("Playback", tw),
+        toggle("Autoplay next", app.cfg.player.autoplay_next),
+        toggle("Autoplay similar", app.cfg.player.autoplay_similar),
+        Line::from(with_right(
+            vec![Span::styled("Repeat", Style::default().fg(DIM))],
+            vec![{
+                let mode = app.cfg.player.repeat_mode();
                 Span::styled(
-                    mode.label(),
-                    Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
+                    mode.label().to_string(),
+                    if mode == RepeatMode::Off {
+                        Style::default().fg(SUBTEXT)
+                    } else {
+                        Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
+                    },
                 )
-            }
-        })),
-        Line::from(row("Shuffle", on_off(app.cfg.player.shuffle))),
-        Line::from(""),
-        Line::from(dim_span(truncate_text(
-            "Enter play · x remove · c clear all",
+            }],
             tw,
-        ))),
-        Line::from(dim_span(truncate_text(
-            "a adds from Search · l likes current",
-            tw,
-        ))),
-        Line::from(dim_span(truncate_text(
-            "1 Now Playing: cover, lyrics, spectrum",
-            tw,
-        ))),
+        )),
+        toggle("Shuffle", app.cfg.player.shuffle),
     ];
     if lines.len() > inner.height as usize {
         lines.truncate(inner.height as usize);
