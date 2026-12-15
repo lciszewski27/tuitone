@@ -6,12 +6,27 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-16
+
 ### Added
 - Album and playlist pages open with an artwork header — square cover beside
   the title, artist, track count and runtime — instead of a plain metadata
   line. The cover is fetched in the background into the existing browse slot
   (with a loading placeholder), and falls back to the first track's artwork
   when the provider has no album image.
+- Repeat modes, cycled with `r`: **off → all → one**. `all` loops the
+  whole queue (wrapping to the first track, also on a manual `n` at the
+  end; it wins over autoplay-similar at the queue end), `one` loops the
+  current track at end-of-track while a manual skip still advances. In
+  Library plain `r` keeps its history-sync meaning (`R` cycles there).
+  A non-off mode also advances at track end when autoplay-next is off.
+  Persisted as `[player] repeat = "off" | "all" | "one"`; parsing is
+  lenient so a mistyped value reads as `off` instead of failing load.
+- Shuffle toggle with `S`: the next track is a random queue pick, never
+  the current one (`[player] shuffle`). Both modes have Settings rows
+  (Repeat cycles with Enter/←/→), are announced on the status line, and
+  show as chips in the player footer and in the queue stats while
+  active. OS media controls report Next correctly under both modes.
 
 ### Changed
 - UI refresh across every screen: a Tokyo Night-inspired palette, borderless
@@ -36,37 +51,16 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   handshake), and activity timestamps are sent in milliseconds as the IPC
   schema requires (seconds were read by Discord as 1970 dates, breaking the
   elapsed timer on every platform).
-- Repeat-one (and Space at end-of-track) left the player in a dead `Stopped`
-  state where nothing would play again. At EOF mpv unloads the file
-  (`keep-open=no`), but the toggle only sought to 0 and mirrored an
-  optimistic "Playing" until the next event flipped it back — with EOF
-  cleared, so neither repeat-one nor Space could revive it. The EOF toggle
-  now reloads the same stream and reports Playing only once the demuxer
-  delivers, and Space reloads the current track through the provider if
-  playback still could not restart.
-
-## [0.1.5] - 2026-12-15
-
-### Added
-- Repeat modes, cycled with `r`: **off → all → one**. `all` loops the
-  whole queue (wrapping to the first track, also on a manual `n` at the
-  end; it wins over autoplay-similar at the queue end), `one` loops the
-  current track at end-of-track while a manual skip still advances. In
-  Library plain `r` keeps its history-sync meaning (`R` cycles there).
-  A non-off mode also advances at track end when autoplay-next is off.
-  Persisted as `[player] repeat = "off" | "all" | "one"`; parsing is
-  lenient so a mistyped value reads as `off` instead of failing load.
-- Shuffle toggle with `S`: the next track is a random queue pick, never
-  the current one (`[player] shuffle`). Both modes have Settings rows
-  (Repeat cycles with Enter/←/→), are announced on the status line, and
-  show as chips in the player footer and in the queue stats while
-  active. OS media controls report Next correctly under both modes.
-
-### Fixed
-- Repeat-one replayed through the full `play_track` path, re-resolving
-  the stream and re-fetching lyrics, cover and spectrum on every loop.
-  It now restarts the loaded stream in place (mpv seek-to-0 + play at
-  EOF), falling back to a full reload only if the restart did not take.
+- Repeat-one kept breaking at end-of-track. It first replayed through the
+  full `play_track` path, re-resolving the stream and re-fetching lyrics,
+  cover and spectrum on every loop. An in-place restart then sought to 0
+  with mpv — but at EOF mpv has unloaded the file (`keep-open=no`), so
+  that seek restarted nothing and left a dead `Stopped` state (EOF flag
+  cleared) that neither repeat-one nor Space could revive. The backend
+  now reloads the same stream on an EOF toggle and reports Playing only
+  once the demuxer delivers, falling back to a full provider reload if
+  that fails; Space reloads the current track through the provider
+  whenever playback still could not restart.
 - Config save duplicated the canonical `[media]` table into files that
   still had the legacy `[mpris]` table (kept as a serde alias), so the
   next load died with `duplicate field \`media\`` and the app would not
