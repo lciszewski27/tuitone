@@ -6,6 +6,34 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-15
+
+### Added
+- Repeat modes, cycled with `r`: **off → all → one**. `all` loops the
+  whole queue (wrapping to the first track, also on a manual `n` at the
+  end; it wins over autoplay-similar at the queue end), `one` loops the
+  current track at end-of-track while a manual skip still advances. In
+  Library plain `r` keeps its history-sync meaning (`R` cycles there).
+  A non-off mode also advances at track end when autoplay-next is off.
+  Persisted as `[player] repeat = "off" | "all" | "one"`; parsing is
+  lenient so a mistyped value reads as `off` instead of failing load.
+- Shuffle toggle with `S`: the next track is a random queue pick, never
+  the current one (`[player] shuffle`). Both modes have Settings rows
+  (Repeat cycles with Enter/←/→), are announced on the status line, and
+  show as chips in the player footer and in the queue stats while
+  active. OS media controls report Next correctly under both modes.
+
+### Fixed
+- Repeat-one replayed through the full `play_track` path, re-resolving
+  the stream and re-fetching lyrics, cover and spectrum on every loop.
+  It now restarts the loaded stream in place (mpv seek-to-0 + play at
+  EOF), falling back to a full reload only if the restart did not take.
+- Config save duplicated the canonical `[media]` table into files that
+  still had the legacy `[mpris]` table (kept as a serde alias), so the
+  next load died with `duplicate field \`media\`` and the app would not
+  start. Load now self-heals such files (canonical table wins) and
+  save drops the legacy table whenever `[media]` is written.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added
