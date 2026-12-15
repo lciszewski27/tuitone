@@ -566,9 +566,7 @@ impl App {
                 self.play_track(t).await;
             }
             Advance::ReplayAt(i) => {
-                let t = self.queue[i].clone();
-                self.play_track(t).await;
-                self.status = "Repeat one — playing again".into();
+                self.replay_at(i).await;
             }
             Advance::Similar => {
                 // Queue exhausted: Settings → Autoplay similar fetches
@@ -610,6 +608,44 @@ impl App {
                 // spin on this end-of-queue state at every poll.
                 self.eof_suppressed = true;
             }
+        }
+    }
+
+    /// Repeat-one restart, in place: the track ended, so `toggle` is
+    /// mpv's seek-to-0-and-play EOF restart (see `backend_toggle`) —
+    /// same stream, no re-resolve, and lyrics/cover/spectrum (all
+    /// position-indexed) stay put instead of being fetched again
+    /// every loop. Falls back to a full `play_track` reload only if
+    /// the in-place restart did not take (file somehow unloaded).
+    async fn replay_at(&mut self, i: usize) {
+        let restarted = if self.player.eof_reached {
+            let _ = self.player.toggle().await;
+            self.player.state == PlayState::Playing
+        } else {
+            false
+        };
+        if restarted {
+            self.player.position_secs = 0.0;
+            // The run loop cleared duration before advancing; restore
+            // the track's own so the progress bar does not go blank
+            // until the next player poll re-observes it.
+            if self.player.duration_secs.is_none() {
+                self.player.duration_secs = self
+                    .queue
+                    .get(i)
+                    .and_then(|t| t.duration_secs)
+                    .map(|s| s as f64);
+            }
+            // Listen accounting starts fresh for this loop, like a new
+            // play; an already-synced listen stays synced.
+            self.history_listen_secs = 0.0;
+            self.last_listen_pos = 0.0;
+            self.status = "Repeat one — playing again".into();
+            self.send_presence();
+        } else {
+            let t = self.queue[i].clone();
+            self.play_track(t).await;
+            self.status = "Repeat one — playing again".into();
         }
     }
 

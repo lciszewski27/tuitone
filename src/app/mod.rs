@@ -1378,4 +1378,50 @@ mod tests {
         assert!(!app.cfg.player.shuffle);
         assert!(app.status.contains("Shuffle: OFF"), "{}", app.status);
     }
+
+    #[tokio::test]
+    async fn repeat_one_restarts_in_place_without_refetching_lyrics() {
+        // Regression: repeat-one used to replay via play_track, which
+        // cleared the lyrics and re-resolved/re-fetched everything on
+        // every loop. It must restart the loaded stream at 0 instead.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let track = test_track();
+        app.queue = vec![track.clone()];
+        app.queue_pos = Some(0);
+        app.current = Some(track);
+        app.cfg.player.set_repeat_mode(RepeatMode::One);
+        app.lyrics = Some(Lyrics {
+            format: "lrc".into(),
+            text: "[00:01.00]keep me".into(),
+            author: None,
+            author_url: None,
+            source_url: None,
+        });
+        // Player at EOF, as the run loop leaves it before advancing.
+        app.player.current_url = Some("http://example.test/song".into());
+        app.player.state = PlayState::Stopped;
+        app.player.eof_reached = true;
+        app.player.position_secs = 199.0;
+        app.player.duration_secs = None;
+        app.history_listen_secs = 25.0;
+        let play_seq_before = app.play_seq;
+
+        app.next_at_eof().await;
+
+        assert_eq!(app.player.state, PlayState::Playing);
+        assert!(!app.player.eof_reached);
+        assert_eq!(app.player.position_secs, 0.0);
+        // Duration restored from the track until the next poll.
+        assert_eq!(app.player.duration_secs, Some(200.0));
+        // Nothing re-resolved or re-fetched: same play sequence, and
+        // the lyrics are the very ones that were loaded.
+        assert_eq!(app.play_seq, play_seq_before);
+        assert_eq!(
+            app.lyrics.as_ref().map(|l| l.text.as_str()),
+            Some("[00:01.00]keep me")
+        );
+        assert_eq!(app.history_listen_secs, 0.0);
+        assert_eq!(app.queue_pos, Some(0));
+        assert!(app.status.contains("Repeat one"), "{}", app.status);
+    }
 }
