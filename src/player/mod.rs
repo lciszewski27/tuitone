@@ -502,6 +502,46 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs libmpv and /tmp/spec_test/tone.flac fixture (6s sine)"]
+    async fn live_toggle_at_eof_restarts_track() {
+        // Regression: toggle at EOF used to seek 0 in mpv's idle state
+        // (the file is unloaded at EOF with keep-open=no), mirror an
+        // optimistic Playing, then fall back to a dead Stopped with eof
+        // cleared — repeat-one reported success while nothing played and
+        // Space could not revive it. The EOF branch now reloads the same
+        // stream and only reports Playing once the demuxer delivers.
+        let mut p = Player::new("mpv".into(), 80, false);
+        p.load("file:///tmp/spec_test/tone.flac", &Default::default(), None)
+            .await
+            .expect("load fixture");
+        let start = Instant::now();
+        while !p.eof_reached && start.elapsed() < Duration::from_secs(15) {
+            p.poll().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(p.eof_reached, "EOF not detected (state={:?})", p.state);
+
+        p.toggle().await.expect("toggle at EOF reloads the stream");
+        assert_eq!(p.state, PlayState::Playing);
+        assert!(!p.eof_reached);
+
+        // Playback must really advance, not just claim to.
+        let pos0 = p.position_secs;
+        let start = Instant::now();
+        while p.position_secs <= pos0 + 0.2 && start.elapsed() < Duration::from_secs(5) {
+            p.poll().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            p.position_secs > 0.2,
+            "position did not advance after EOF restart: {}",
+            p.position_secs
+        );
+        assert_eq!(p.state, PlayState::Playing);
+        p.quit_daemon().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs libmpv and /tmp/spec_test/tone.flac fixture (6s sine)"]
     async fn live_eof_detected_at_end_of_file() {
         // Real embedded libmpv (--no-config): at EOF mpv unloads to idle
         // and time-pos/eof-reached become unavailable — the EndFile(EOF)

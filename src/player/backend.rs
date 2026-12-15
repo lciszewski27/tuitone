@@ -35,6 +35,18 @@ struct Mirror {
     endfile_reason: Option<libmpv2_sys::mpv_end_file_reason>,
     last_event_error: Option<String>,
     last_sent: Option<Snapshot>,
+    /// Stream most recently handed to `loadfile`, kept so an EOF toggle
+    /// (repeat-one / Space) can reload it: at EOF mpv unloads the file
+    /// (`keep-open=no`), so seek+unpause there restarts nothing.
+    current_file: Option<LoadedFile>,
+}
+
+/// A stream as loaded into mpv: everything needed to reload it verbatim.
+#[derive(Debug, Clone)]
+struct LoadedFile {
+    url: String,
+    headers: HashMap<String, String>,
+    lavf: Option<&'static str>,
 }
 
 impl Mirror {
@@ -48,6 +60,7 @@ impl Mirror {
             endfile_reason: None,
             last_event_error: None,
             last_sent: None,
+            current_file: None,
         }
     }
 
@@ -238,7 +251,7 @@ pub(super) fn backend_main(
                 let _ = reply.send(r);
             }
             Cmd::Toggle { reply } => {
-                let r = backend_toggle(mpv, &mut mirror, &evt_tx);
+                let r = backend_toggle(mpv, &mut mirror, &evt_tx, &cfg.log_file);
                 let _ = reply.send(r);
             }
             Cmd::SetPaused { paused, reply } => {
@@ -253,6 +266,7 @@ pub(super) fn backend_main(
                 mirror.duration_secs = None;
                 mirror.eof_reached = false;
                 mirror.endfile_reason = None;
+                mirror.current_file = None;
                 if !mirror.push(&evt_tx) {
                     break;
                 }
@@ -457,6 +471,11 @@ fn backend_load(
     m.eof_reached = false;
     m.endfile_reason = None;
     m.last_event_error = None;
+    m.current_file = Some(LoadedFile {
+        url: url.to_string(),
+        headers: headers.clone(),
+        lavf,
+    });
 
     // Per-file demuxer override for extensionless DASH/HLS/FLAC URLs
     // (probing alone often fails on those); fall back to plain loadfile
@@ -530,15 +549,31 @@ fn backend_toggle(
     mpv: &Mpv,
     m: &mut Mirror,
     evt_tx: &UnboundedSender<Snapshot>,
+    log_file: &std::path::Path,
 ) -> Result<Snapshot> {
     if m.eof_reached {
-        // Unpausing at EOF does nothing in mpv; restart the file.
-        let _ = mpv.command("seek", &["0", "absolute"]);
-        let _ = mpv.set_property("pause", false);
-        m.eof_reached = false;
-        m.position_secs = 0.0;
-        m.paused = false;
-        m.file_loaded = true;
+        // At EOF mpv has already unloaded the file (keep-open=no): a
+        // seek-to-0 + unpause restarts nothing, and optimistically
+        // mirroring "Playing" only held until the next time-pos=None
+        // flipped it back to Stopped with eof cleared — a dead state
+        // Space/repeat-one could never leave. Reload the same stream
+        // instead; backend_load probes until the demuxer delivers
+        // position/duration, so the snapshot it returns is truthful
+        // (and a dead stream errors here, letting the app fall back to
+        // a full provider re-resolve).
+        if let Some(file) = m.current_file.clone() {
+            return backend_load(
+                mpv,
+                m,
+                evt_tx,
+                &file.url,
+                &file.headers,
+                file.lavf,
+                log_file,
+            );
+        }
+        // No stream to reload (backend restarted mid-track): stay
+        // truthfully Stopped at EOF rather than inventing playback.
     } else if m.file_loaded {
         // The mirror's `paused` is kept current by the observed pause
         // property; see `refresh` for why bool is never read back.

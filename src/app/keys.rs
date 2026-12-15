@@ -402,6 +402,18 @@ impl App {
                     }
                 } else {
                     let _ = self.player.toggle().await;
+                    // Dead-state recovery: toggle could not restart
+                    // playback (EOF-unloaded stream whose reload failed,
+                    // backend restarted) and we are still Stopped with a
+                    // current track loaded. Reload it through the
+                    // provider instead of sitting stopped forever — Space
+                    // must always do something while a track is current.
+                    if self.player.state == PlayState::Stopped && self.player.current_url.is_some()
+                    {
+                        if let Some(t) = self.current.clone() {
+                            self.play_track(t).await;
+                        }
+                    }
                 }
                 self.save_session();
                 self.send_presence();

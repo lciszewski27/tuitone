@@ -36,6 +36,14 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   handshake), and activity timestamps are sent in milliseconds as the IPC
   schema requires (seconds were read by Discord as 1970 dates, breaking the
   elapsed timer on every platform).
+- Repeat-one (and Space at end-of-track) left the player in a dead `Stopped`
+  state where nothing would play again. At EOF mpv unloads the file
+  (`keep-open=no`), but the toggle only sought to 0 and mirrored an
+  optimistic "Playing" until the next event flipped it back — with EOF
+  cleared, so neither repeat-one nor Space could revive it. The EOF toggle
+  now reloads the same stream and reports Playing only once the demuxer
+  delivers, and Space reloads the current track through the provider if
+  playback still could not restart.
 
 ## [0.1.5] - 2026-12-15
 
