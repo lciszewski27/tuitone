@@ -38,6 +38,12 @@ volume = 80
 # with "For you" picks when the queue is exhausted (Settings → Autoplay).
 autoplay_next = true
 autoplay_similar = false
+# Loop playback: "off" | "all" (whole queue) | "one" (current track).
+# `r` cycles it in the TUI. A non-off mode also advances at track end
+# when autoplay_next is off — looping means the music continues.
+repeat = "off"
+# `S` in the TUI: next track is a random pick (never the current one).
+shuffle = false
 # Step sizes for keyboard control (←/→ seek, +/- volume).
 seek_step_secs = 10
 volume_step = 5

@@ -41,6 +41,11 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             "Autoplay similar at queue end",
             on_off(app.cfg.player.autoplay_similar).to_string(),
         ),
+        (
+            "Repeat mode",
+            app.cfg.player.repeat_mode().label().to_string(),
+        ),
+        ("Shuffle", on_off(app.cfg.player.shuffle).to_string()),
         ("QuickJS .arch modules", on_off(app.use_modules).to_string()),
         (
             "Sync listens to YT Music",
@@ -93,6 +98,8 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
                 Style::default().fg(TEXT)
             };
             let value_style = if value.starts_with("ON")
+                || value == "ALL"
+                || value == "ONE"
                 || value.ends_with(" s")
                 || value.parse::<u8>().is_ok()
             {
@@ -316,6 +323,8 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         Line::from(""),
         help("Space", "pause / resume"),
         help("n · p", "next / previous track"),
+        help("r", "repeat off → all → one"),
+        help("S", "shuffle: random next track"),
         help("←/→ · b/f", "seek back / forward"),
         help("s", "stop playback"),
         help("A", "artist page of current track"),

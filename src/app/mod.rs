@@ -1,6 +1,6 @@
 //! Application state + event loop.
 
-use crate::config::{modules_dir, Config};
+use crate::config::{modules_dir, Config, RepeatMode};
 use crate::core::{
     Album, Artist, Lyrics, Playlist, SearchKind, SearchResults, StreamInfo, Suggestions, Track,
 };
@@ -11,7 +11,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 /// Rows on the Settings screen (booleans + steppers).
-pub const SETTINGS_ROWS: usize = 11;
+pub const SETTINGS_ROWS: usize = 13;
 
 mod browse;
 mod keys;
@@ -877,7 +877,7 @@ impl App {
             // (track ends, next track stays stopped). `autoplay_guard`
             // covers the resolution window; `eof_suppressed` consumes
             // this EOF so a failed advance cannot skip the whole queue.
-            if self.cfg.player.autoplay_next
+            if self.want_eof_advance()
                 && !self.autoplay_guard
                 && !self.eof_suppressed
                 && self.player.state == PlayState::Stopped
@@ -889,7 +889,7 @@ impl App {
                 self.eof_suppressed = true;
                 self.player.position_secs = 0.0;
                 self.player.duration_secs = None;
-                self.next().await;
+                self.next_at_eof().await;
             }
         }
 
@@ -1270,5 +1270,112 @@ mod tests {
         let bad = crate::discord::validate_client_id("123");
         assert!(bad.is_err());
         assert!(crate::discord::validate_client_id("").is_err());
+    }
+
+    #[tokio::test]
+    async fn repeat_and_shuffle_advance_plans() {
+        use super::playback::Advance;
+        let mk = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        };
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.queue = vec![mk("a"), mk("b"), mk("c")];
+
+        // Repeat off, at the last track: manual and automatic both end
+        // (autoplay_similar is off by default).
+        app.queue_pos = Some(2);
+        assert_eq!(app.advance_plan(false), Advance::End);
+        assert_eq!(app.advance_plan(true), Advance::End);
+
+        // Repeat all wraps to the first track, manual and automatic —
+        // and wins over autoplay-similar at the queue end.
+        app.cfg.player.set_repeat_mode(RepeatMode::All);
+        assert_eq!(app.advance_plan(false), Advance::Play(0));
+        assert_eq!(app.advance_plan(true), Advance::Play(0));
+        app.cfg.player.autoplay_similar = true;
+        assert_eq!(app.advance_plan(true), Advance::Play(0));
+        app.cfg.player.autoplay_similar = false;
+
+        // Repeat one: automatic EOF replays the current track, a manual
+        // skip at the last track ends, and mid-queue manual skips move on.
+        app.cfg.player.set_repeat_mode(RepeatMode::One);
+        assert_eq!(app.advance_plan(true), Advance::ReplayAt(2));
+        assert_eq!(app.advance_plan(false), Advance::End);
+        app.queue_pos = Some(0);
+        assert_eq!(app.advance_plan(false), Advance::Play(1));
+        assert_eq!(app.advance_plan(true), Advance::ReplayAt(0));
+
+        // Repeat one with nothing queued yet falls back to the first
+        // track instead of replaying nothing.
+        app.queue_pos = None;
+        assert_eq!(app.advance_plan(true), Advance::Play(0));
+
+        // Shuffle: never the current track, never "end of queue" —even
+        // at the last index (repeat off here).
+        app.cfg.player.set_repeat_mode(RepeatMode::Off);
+        app.cfg.player.shuffle = true;
+        for pos in [0usize, 1, 2] {
+            app.queue_pos = Some(pos);
+            for _ in 0..16 {
+                match app.advance_plan(false) {
+                    Advance::Play(i) => assert_ne!(i, pos, "shuffle picked current"),
+                    other => panic!("shuffle at {pos} should play elsewhere, got {other:?}"),
+                }
+            }
+        }
+        // Single-track queue: shuffle has nowhere else to pick, so it
+        // falls back to the normal end-of-queue behaviour.
+        app.queue = vec![mk("only")];
+        app.queue_pos = Some(0);
+        assert_eq!(app.advance_plan(false), Advance::End);
+    }
+
+    #[test]
+    fn shuffle_index_never_picks_current() {
+        for len in 2..9usize {
+            for current in 0..len {
+                for _ in 0..32 {
+                    let pick = super::playback::shuffle_index(current, len);
+                    assert_ne!(pick, current, "len={len} current={current}");
+                    assert!(pick < len);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repeat_cycle_and_shuffle_toggle_update_config_and_status() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        assert_eq!(app.cfg.player.repeat_mode(), RepeatMode::Off);
+        // Default config: autoplay-next on, repeat off → EOF advances.
+        assert!(app.cfg.player.autoplay_next);
+        assert!(app.want_eof_advance());
+        app.cfg.player.autoplay_next = false;
+        assert!(!app.want_eof_advance());
+
+        app.cycle_repeat(1);
+        assert_eq!(app.cfg.player.repeat_mode(), RepeatMode::All);
+        assert!(app.status.contains("Repeat: all"), "{}", app.status);
+        assert!(app.config_dirty);
+        // Looping implies continuation even with autoplay-next off.
+        assert!(app.want_eof_advance());
+
+        app.cycle_repeat(1);
+        assert_eq!(app.cfg.player.repeat_mode(), RepeatMode::One);
+        app.cycle_repeat(1);
+        assert_eq!(app.cfg.player.repeat_mode(), RepeatMode::Off);
+        assert!(!app.want_eof_advance());
+        // Backwards cycle from off lands on one (Settings ←).
+        app.cycle_repeat(-1);
+        assert_eq!(app.cfg.player.repeat_mode(), RepeatMode::One);
+
+        app.toggle_shuffle();
+        assert!(app.cfg.player.shuffle);
+        assert!(app.status.contains("Shuffle: ON"), "{}", app.status);
+        app.toggle_shuffle();
+        assert!(!app.cfg.player.shuffle);
+        assert!(app.status.contains("Shuffle: OFF"), "{}", app.status);
     }
 }

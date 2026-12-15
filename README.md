@@ -137,6 +137,8 @@ tuitone module-test /tmp/example.arch "demo"
 | `1-7`, `,` | Screens: **Now Playing** / Search / Queue / Library / Help / Settings (Browse is a Search sub-view) |
 | `Space` | Play/pause (**resumes** the restored session after a restart; at EOF it restarts the track) |
 | `n` / `p` (`N`) | Next / previous |
+| `r` | Cycle repeat: **off → all → one** (all = loop queue, one = loop track; manual `n` still skips under repeat-one). In Library plain `r` keeps its history-sync meaning |
+| `S` | Toggle shuffle (next track is a random pick, never the current one) |
 | `←/→` or `b/f` | Seek ∓10s |
 | `+` / `-` | Volume (step configurable in Settings) |
 | `a` | Add highlighted entry to queue (whole album/playlist/artist on those tabs; Search/Library/Browse only — elsewhere it does nothing, so a stray press can't mutate the queue) |
@@ -252,7 +254,7 @@ spectrum adds a background decode thread only while a stream plays.
 - Session: `~/.local/share/tuitone/session.json` (current track, queue + position, volume, modules on/off — restored on launch, opens on Now Playing)
 - Search history: `~/.local/share/tuitone/search_history.json` (recent searches on the empty search screen)
 - Listening history: `~/.local/share/tuitone/history.json` (local "Recently played"; synced to YouTube Music when signed in — check with `tuitone history [--remote]` or Library → `r`)
-- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/seek_step_secs/volume_step`, `[ui] show_lyrics_pane`, `[spectrum] enabled`, `[media] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
+- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/repeat/shuffle/seek_step_secs/volume_step`, `[ui] show_lyrics_pane`, `[spectrum] enabled`, `[media] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
 
 ## 📊 Status & known gaps
 

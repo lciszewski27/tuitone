@@ -10,6 +10,7 @@ use ratatui::{
 
 use super::theme::*;
 use super::visualizer::spectrum_color;
+use crate::config::RepeatMode;
 use crate::player::PlayState;
 
 pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
@@ -173,6 +174,28 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
             meta_parts.push(dim_span("  ·  "));
         }
         meta_parts.push(dim_span(format!("Queue {}/{}", qp + 1, app.queue.len())));
+    }
+    // Loop/shuffle state, only when active — the toggle keys (r/S) and
+    // the status line say so when they change; this keeps it visible
+    // at a glance afterwards without permanent clutter when off.
+    let repeat = app.cfg.player.repeat_mode();
+    if repeat != RepeatMode::Off {
+        if !meta_parts.is_empty() {
+            meta_parts.push(dim_span("  ·  "));
+        }
+        meta_parts.push(Span::styled(
+            format!("Repeat {}", repeat.as_str()),
+            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if app.cfg.player.shuffle {
+        if !meta_parts.is_empty() {
+            meta_parts.push(dim_span("  ·  "));
+        }
+        meta_parts.push(Span::styled(
+            "Shuffle",
+            Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
+        ));
     }
     if !src.is_empty() {
         if !meta_parts.is_empty() {

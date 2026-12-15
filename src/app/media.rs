@@ -104,7 +104,11 @@ impl App {
         let can_go_next = match self.queue_pos {
             Some(i) => i + 1 < self.queue.len(),
             None => !self.queue.is_empty() || !self.results.tracks.is_empty(),
-        } || (self.cfg.player.autoplay_similar && self.current.is_some());
+        } || (self.cfg.player.autoplay_similar && self.current.is_some())
+            // Repeat-all wraps to the first track; shuffle can always
+            // pick another one — "Next" exists in both cases.
+            || (self.cfg.player.repeat_mode() == RepeatMode::All && !self.queue.is_empty())
+            || (self.cfg.player.shuffle && self.queue.len() > 1);
         let has_track = self.current.is_some();
         svc.publish(Snapshot {
             status,

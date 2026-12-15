@@ -16,6 +16,7 @@ use ratatui::{
 
 use super::search::scroll_start;
 use super::theme::*;
+use crate::config::RepeatMode;
 use crate::player::PlayState;
 
 pub(super) fn draw_queue(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
@@ -99,7 +100,7 @@ fn draw_queue_list(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::
         .block(card_state(
             fit_title(
                 &format!("Queue ({})", app.queue.len()),
-                Some("↑↓ select · Enter play · x remove · c clear"),
+                Some("↑↓ select · Enter play · x remove · c clear · r repeat · S shuffle"),
                 area.width,
             ),
             true,
@@ -312,6 +313,18 @@ fn draw_queue_stats(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
             "Autoplay sim.",
             on_off(app.cfg.player.autoplay_similar),
         )),
+        Line::from(row("Repeat", {
+            let mode = app.cfg.player.repeat_mode();
+            if mode == RepeatMode::Off {
+                Span::styled(mode.label(), Style::default().fg(TEXT))
+            } else {
+                Span::styled(
+                    mode.label(),
+                    Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
+                )
+            }
+        })),
+        Line::from(row("Shuffle", on_off(app.cfg.player.shuffle))),
         Line::from(""),
         Line::from(dim_span(truncate_text(
             "Enter play · x remove · c clear all",

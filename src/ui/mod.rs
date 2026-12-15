@@ -242,6 +242,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn footer_shows_repeat_and_shuffle_only_when_active() {
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        app.current = Some(crate::core::Track {
+            id: "x".into(),
+            title: "Song".into(),
+            artists: vec!["A".into()],
+            duration_secs: Some(200),
+            ..Default::default()
+        });
+        app.queue = vec![app.current.clone().unwrap()];
+        app.queue_pos = Some(0);
+        let text = buffer_text(&render_custom(&app, 110, 30).await, 110, 30);
+        assert!(
+            !text.contains("Repeat") && !text.contains("Shuffle"),
+            "{text}"
+        );
+
+        app.cfg
+            .player
+            .set_repeat_mode(crate::config::RepeatMode::All);
+        app.cfg.player.shuffle = true;
+        let text = buffer_text(&render_custom(&app, 110, 30).await, 110, 30);
+        assert!(text.contains("Repeat all"), "{text}");
+        assert!(text.contains("Shuffle"), "{text}");
+
+        app.cfg
+            .player
+            .set_repeat_mode(crate::config::RepeatMode::One);
+        let text = buffer_text(&render_custom(&app, 110, 30).await, 110, 30);
+        assert!(text.contains("Repeat one"), "{text}");
+    }
+
     /// Render an app with the given setup to a TestBackend buffer grid.
     async fn render_custom(app: &crate::app::App, w: u16, h: u16) -> ratatui::buffer::Buffer {
         use ratatui::backend::TestBackend;

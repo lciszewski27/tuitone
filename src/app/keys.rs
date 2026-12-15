@@ -426,6 +426,16 @@ impl App {
             KeyCode::Char('r') if self.screen == Screen::Library => {
                 self.request_account_history();
             }
+            // Repeat cycle (off → all → one). In Library plain `r` keeps
+            // its sync-history meaning above (same contextual pattern as
+            // `l`); `R` cycles repeat even there.
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.cycle_repeat(1);
+            }
+            // Shuffle toggle (`s` is stop, hence the capital).
+            KeyCode::Char('S') => {
+                self.toggle_shuffle();
+            }
             KeyCode::Char('l') => {
                 // On Library, `l` acts on the highlighted row (the hint
                 // says so); elsewhere it toggles the playing track.
@@ -800,7 +810,9 @@ impl App {
                 );
                 self.config_dirty = true;
             }
-            2 => {
+            2 => self.cycle_repeat(1),
+            3 => self.toggle_shuffle(),
+            4 => {
                 self.use_modules = !self.use_modules;
                 self.status = if self.use_modules {
                     "Modules: ENABLED".into()
@@ -809,7 +821,7 @@ impl App {
                 };
                 self.save_session();
             }
-            3 => {
+            5 => {
                 self.cfg.ytmusic.save_history = !self.cfg.ytmusic.save_history;
                 let logged_in = !self.cfg.ytmusic.cookie.trim().is_empty()
                     || !self.cfg.ytmusic.auth_token.trim().is_empty();
@@ -827,10 +839,10 @@ impl App {
                 };
                 self.config_dirty = true;
             }
-            4 => self.adjust_setting(1),
-            5 => self.adjust_setting(1),
             6 => self.adjust_setting(1),
-            7 => {
+            7 => self.adjust_setting(1),
+            8 => self.adjust_setting(1),
+            9 => {
                 self.cfg.spectrum.enabled = !self.cfg.spectrum.enabled;
                 if !self.cfg.spectrum.enabled {
                     self.spectrum = None;
@@ -845,7 +857,7 @@ impl App {
                 );
                 self.config_dirty = true;
             }
-            8 => {
+            10 => {
                 self.cfg.ui.show_lyrics_pane = !self.cfg.ui.show_lyrics_pane;
                 self.status = format!(
                     "Lyrics pane: {}",
@@ -857,7 +869,7 @@ impl App {
                 );
                 self.config_dirty = true;
             }
-            9 => {
+            11 => {
                 self.cfg.media.enabled = !self.cfg.media.enabled;
                 if self.cfg.media.enabled {
                     if self.no_player {
@@ -879,7 +891,7 @@ impl App {
                 }
                 self.config_dirty = true;
             }
-            10 => {
+            12 => {
                 self.cfg.ui.show_canvas = !self.cfg.ui.show_canvas;
                 if !self.cfg.ui.show_canvas {
                     self.clear_canvas();
@@ -897,10 +909,12 @@ impl App {
         }
     }
 
-    /// ←/→ on the Settings screen: change numeric steps.
+    /// ←/→ on the Settings screen: change numeric steps (and cycle the
+    /// repeat mode on its row).
     pub(super) fn adjust_setting(&mut self, delta: i32) {
         match self.settings_sel {
-            4 => {
+            2 => self.cycle_repeat(delta),
+            6 => {
                 let v = self.cfg.ytmusic.history_threshold_secs as i64 + delta as i64 * 5;
                 self.cfg.ytmusic.history_threshold_secs = v.clamp(1, 60) as u64;
                 self.status = format!(
@@ -909,13 +923,13 @@ impl App {
                 );
                 self.config_dirty = true;
             }
-            5 => {
+            7 => {
                 let v = self.cfg.player.seek_step_secs as i64 + delta as i64 * 5;
                 self.cfg.player.seek_step_secs = v.clamp(1, 60) as u64;
                 self.status = format!("Seek step: {} s", self.cfg.player.seek_step_secs);
                 self.config_dirty = true;
             }
-            6 => {
+            8 => {
                 let v = self.cfg.player.volume_step as i64 + delta as i64 * 5;
                 self.cfg.player.volume_step = v.clamp(1, 30) as u8;
                 self.status = format!("Volume step: {}", self.cfg.player.volume_step);

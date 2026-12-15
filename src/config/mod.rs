@@ -169,6 +169,62 @@ impl Default for YtMusicConfig {
     }
 }
 
+/// How playback loops when a track (or the queue) ends. Stored in
+/// `config.toml` as the strings `"off"` / `"all"` / `"one"` (see
+/// [`PlayerConfig::repeat`]); parsing is lenient so a hand-edited or
+/// mistyped value falls back to `Off` instead of failing the whole
+/// config load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    /// Play through the queue once, then stop (or autoplay similar).
+    #[default]
+    Off,
+    /// Loop the whole queue: after the last track, wrap to the first.
+    All,
+    /// Loop the current track: replay it when it ends. Manual `n`
+    /// still skips ahead — only the automatic end-of-track advance
+    /// replays.
+    One,
+}
+
+impl RepeatMode {
+    /// Next mode in the `r`-key cycle: off → all → one → off.
+    pub fn cycle(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
+
+    /// Previous mode in the cycle (Settings ←/→ on the Repeat row).
+    pub fn cycle_back(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::One,
+            RepeatMode::One => RepeatMode::All,
+            RepeatMode::All => RepeatMode::Off,
+        }
+    }
+
+    /// Canonical `config.toml` spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        }
+    }
+
+    /// Upper-case label for settings rows and chips.
+    pub fn label(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "OFF",
+            RepeatMode::All => "ALL",
+            RepeatMode::One => "ONE",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerConfig {
     /// "mpv" (default; embedded libmpv, multi-platform) or "none" (demo).
@@ -189,6 +245,17 @@ pub struct PlayerConfig {
     /// (Settings → Autoplay similar).
     #[serde(default)]
     pub autoplay_similar: bool,
+    /// Loop mode: "off" (default) | "all" (whole queue) | "one" (current
+    /// track). Aliases "queue"/"playlist" mean "all", "track"/"1" mean
+    /// "one"; anything else parses as "off" (see `repeat_mode`).
+    /// A non-off mode also advances at end-of-track when `autoplay_next`
+    /// is off — looping means the music continues.
+    #[serde(default)]
+    pub repeat: String,
+    /// `n`/auto-advance picks a random queue track (never the current
+    /// one) instead of the next in order. Toggled with `S`.
+    #[serde(default)]
+    pub shuffle: bool,
     /// Seconds skipped by ←/→ (Settings → Seek step).
     #[serde(default = "d_seek_step")]
     pub seek_step_secs: u64,
@@ -220,9 +287,27 @@ impl Default for PlayerConfig {
             ytdlp_binary: "yt-dlp".into(),
             autoplay_next: true,
             autoplay_similar: false,
+            repeat: RepeatMode::Off.as_str().to_string(),
+            shuffle: false,
             seek_step_secs: d_seek_step(),
             volume_step: d_volume_step(),
         }
+    }
+}
+
+impl PlayerConfig {
+    /// Parsed loop mode (case-insensitive, aliases accepted, unknown
+    /// values → `Off` so a typo in `config.toml` never breaks loading).
+    pub fn repeat_mode(&self) -> RepeatMode {
+        match self.repeat.trim().to_ascii_lowercase().as_str() {
+            "all" | "queue" | "playlist" => RepeatMode::All,
+            "one" | "track" | "song" | "1" => RepeatMode::One,
+            _ => RepeatMode::Off,
+        }
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        self.repeat = mode.as_str().to_string();
     }
 }
 
@@ -447,5 +532,45 @@ mod tests {
         merge_toml(&mut base2, over2);
         assert_eq!(base2["a"]["x"].as_integer(), Some(9));
         assert_eq!(base2["a"]["y"].as_integer(), Some(2));
+    }
+
+    #[test]
+    fn repeat_mode_parses_leniently_and_cycles() {
+        let mut pc = PlayerConfig::default();
+        assert_eq!(pc.repeat_mode(), RepeatMode::Off);
+        pc.repeat = "all".into();
+        assert_eq!(pc.repeat_mode(), RepeatMode::All);
+        pc.repeat = " ONE ".into();
+        assert_eq!(pc.repeat_mode(), RepeatMode::One);
+        pc.repeat = "queue".into();
+        assert_eq!(pc.repeat_mode(), RepeatMode::All);
+        pc.repeat = "track".into();
+        assert_eq!(pc.repeat_mode(), RepeatMode::One);
+        // A typo must not break config loading — it reads as off.
+        pc.repeat = "al".into();
+        assert_eq!(pc.repeat_mode(), RepeatMode::Off);
+        pc.repeat = String::new();
+        assert_eq!(pc.repeat_mode(), RepeatMode::Off);
+
+        pc.set_repeat_mode(RepeatMode::One);
+        assert_eq!(pc.repeat, "one");
+        assert_eq!(RepeatMode::Off.cycle(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.cycle(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.cycle(), RepeatMode::Off);
+        assert_eq!(RepeatMode::One.cycle_back(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.cycle_back(), RepeatMode::Off);
+        assert_eq!(RepeatMode::Off.cycle_back(), RepeatMode::One);
+    }
+
+    #[test]
+    fn repeat_and_shuffle_roundtrip_through_toml() {
+        let cfg: Config = toml::from_str("[player]\nrepeat = \"one\"\nshuffle = true\n").unwrap();
+        assert_eq!(cfg.player.repeat_mode(), RepeatMode::One);
+        assert!(cfg.player.shuffle);
+
+        // Older configs without the keys keep working (defaults).
+        let cfg: Config = toml::from_str("[player]\nvolume = 90\n").unwrap();
+        assert_eq!(cfg.player.repeat_mode(), RepeatMode::Off);
+        assert!(!cfg.player.shuffle);
     }
 }

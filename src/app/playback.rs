@@ -416,62 +416,201 @@ impl App {
     }
 }
 
+/// What an advance (manual `n` / media Next, or the automatic
+/// end-of-track advance) should do. Decided by
+/// [`App::advance_plan`] so the repeat/shuffle rules are testable
+/// without starting playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Advance {
+    /// Play the queue track at this index.
+    Play(usize),
+    /// Replay the queue track at this index (repeat-one at EOF).
+    ReplayAt(usize),
+    /// Queue exhausted: fetch "similar" radio picks (autoplay-similar).
+    Similar,
+    /// Queue exhausted and nothing to fetch: stop at the end.
+    End,
+}
+
+/// Random index in `0..len` other than `current` (shuffle's "next
+/// track" must never be the one already playing). No `rand` dependency:
+/// a xorshift64* seeded from the wall clock and pid is plenty here.
+pub(super) fn shuffle_index(current: usize, len: usize) -> usize {
+    debug_assert!(len > 1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut x = now ^ ((std::process::id() as u64) << 32) ^ 0x2545_5A5A_1234_9876;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    let mut pick = (r % (len - 1) as u64) as usize;
+    if pick >= current {
+        pick += 1;
+    }
+    pick
+}
+
 impl App {
+    /// Whether playback should move on when a track ends on its own:
+    /// either autoplay-next is on, or a repeat mode is (looping implies
+    /// the music continues, even with autoplay-next off). Shuffle alone
+    /// does not imply continuation — it only changes the order.
+    pub(super) fn want_eof_advance(&self) -> bool {
+        self.cfg.player.autoplay_next || self.cfg.player.repeat_mode() != RepeatMode::Off
+    }
+
+    /// Cycle the repeat mode (`r`): off → all → one. `delta < 0` steps
+    /// backwards (Settings ←). Persisted via config on exit like the
+    /// other playback toggles; the status line says the new mode.
+    pub(super) fn cycle_repeat(&mut self, delta: i32) {
+        let mode = self.cfg.player.repeat_mode();
+        let next = if delta < 0 {
+            mode.cycle_back()
+        } else {
+            mode.cycle()
+        };
+        self.cfg.player.set_repeat_mode(next);
+        self.config_dirty = true;
+        self.status = match next {
+            RepeatMode::Off => "Repeat: off".into(),
+            RepeatMode::All => "Repeat: all (whole queue loops)".into(),
+            RepeatMode::One => "Repeat: one (this track loops)".into(),
+        };
+    }
+
+    /// Toggle shuffle (`S`): the next track becomes a random pick.
+    pub(super) fn toggle_shuffle(&mut self) {
+        self.cfg.player.shuffle = !self.cfg.player.shuffle;
+        self.config_dirty = true;
+        self.status = if self.cfg.player.shuffle {
+            "Shuffle: ON (next track is random)".into()
+        } else {
+            "Shuffle: OFF".into()
+        };
+    }
+
+    /// Decide the next advance. Assumes an empty queue was already
+    /// rebuilt from the search results by the caller.
+    ///
+    /// Precedence: repeat-one (automatic EOF only) replays the current
+    /// track; shuffle picks any other track; otherwise the next index,
+    /// wrapping to 0 at the end under repeat-all; at the very end,
+    /// autoplay-similar fetches radio picks — repeat-all wins over
+    /// similar because the user explicitly asked to loop the queue.
+    /// Manual `n` under repeat-one advances normally (it is a skip,
+    /// not an ending).
+    pub(super) fn advance_plan(&self, at_eof: bool) -> Advance {
+        if self.queue.is_empty() {
+            return if self.cfg.player.autoplay_similar && self.current.is_some() {
+                Advance::Similar
+            } else {
+                Advance::End
+            };
+        }
+        let pos = self.queue_pos.filter(|&i| i < self.queue.len());
+        let repeat = self.cfg.player.repeat_mode();
+        if at_eof && repeat == RepeatMode::One {
+            if let Some(i) = pos {
+                return Advance::ReplayAt(i);
+            }
+        }
+        if self.cfg.player.shuffle && self.queue.len() > 1 {
+            if let Some(i) = pos {
+                return Advance::Play(shuffle_index(i, self.queue.len()));
+            }
+        }
+        match pos {
+            None => Advance::Play(0),
+            Some(i) if i + 1 < self.queue.len() => Advance::Play(i + 1),
+            Some(_) => {
+                if repeat == RepeatMode::All {
+                    Advance::Play(0)
+                } else if self.cfg.player.autoplay_similar {
+                    Advance::Similar
+                } else {
+                    Advance::End
+                }
+            }
+        }
+    }
+
+    /// Manual skip (`n`, media Next): honours shuffle and repeat-all
+    /// wrapping, but repeat-one does not trap the skip.
     pub async fn next(&mut self) {
+        self.advance(false).await;
+    }
+
+    /// Automatic advance when a track ends: this is where repeat-one
+    /// replays and repeat-all wraps (see `advance_plan`).
+    pub(super) async fn next_at_eof(&mut self) {
+        self.advance(true).await;
+    }
+
+    async fn advance(&mut self, at_eof: bool) {
         if self.queue.is_empty() {
             // Build a queue from the current results
             self.queue = self.results.tracks.clone();
             self.queue_pos = None;
         }
-        let nxt = match self.queue_pos {
-            None => 0,
-            Some(i) => i + 1,
-        };
-        if nxt < self.queue.len() {
-            self.queue_pos = Some(nxt);
-            self.queue_sel = nxt;
-            let t = self.queue[nxt].clone();
-            self.play_track(t).await;
-            return;
-        }
-        // Queue exhausted: Settings → Autoplay similar fetches YouTube Music
-        // "Up Next" radio tracks for the current/last track, falling back to
-        // "For you" picks only if no related tracks are available.
-        if self.cfg.player.autoplay_similar {
-            // Radio fetch runs in the background now (poll_browse applies
-            // the picks, falling back to "For you" when radio is empty).
-            // With no seed track there is nothing to fetch: fall straight
-            // through to the in-memory home picks via an empty Similar reply.
-            match self.current.clone().or_else(|| self.queue.last().cloned()) {
-                Some(seed) => {
-                    self.request_similar(&seed);
-                    return;
-                }
-                None => {
-                    let picks: Vec<Track> = self
-                        .home
-                        .iter()
-                        .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
-                        .take(10)
-                        .cloned()
-                        .collect();
-                    if !picks.is_empty() {
-                        let n = picks.len();
-                        self.queue.extend(picks);
-                        self.queue_pos = Some(self.queue.len() - n);
-                        self.queue_sel = self.queue.len() - n;
-                        let t = self.queue[self.queue.len() - n].clone();
-                        self.status = format!("Autoplay: {n} For you picks");
-                        self.play_track(t).await;
-                        return;
+        match self.advance_plan(at_eof) {
+            Advance::Play(nxt) => {
+                self.queue_pos = Some(nxt);
+                self.queue_sel = nxt;
+                let t = self.queue[nxt].clone();
+                self.play_track(t).await;
+            }
+            Advance::ReplayAt(i) => {
+                let t = self.queue[i].clone();
+                self.play_track(t).await;
+                self.status = "Repeat one — playing again".into();
+            }
+            Advance::Similar => {
+                // Queue exhausted: Settings → Autoplay similar fetches
+                // YouTube Music "Up Next" radio tracks for the
+                // current/last track, falling back to "For you" picks
+                // only if no related tracks are available.
+                // Radio fetch runs in the background now (poll_browse
+                // applies the picks, falling back to "For you" when
+                // radio is empty). With no seed track there is nothing
+                // to fetch: fall straight through to the in-memory home
+                // picks via an empty Similar reply.
+                match self.current.clone().or_else(|| self.queue.last().cloned()) {
+                    Some(seed) => {
+                        self.request_similar(&seed);
+                    }
+                    None => {
+                        let picks: Vec<Track> = self
+                            .home
+                            .iter()
+                            .filter(|t| !self.queue.iter().any(|q| q.id == t.id))
+                            .take(10)
+                            .cloned()
+                            .collect();
+                        if !picks.is_empty() {
+                            let n = picks.len();
+                            self.queue.extend(picks);
+                            self.queue_pos = Some(self.queue.len() - n);
+                            self.queue_sel = self.queue.len() - n;
+                            let t = self.queue[self.queue.len() - n].clone();
+                            self.status = format!("Autoplay: {n} For you picks");
+                            self.play_track(t).await;
+                        }
                     }
                 }
             }
+            Advance::End => {
+                self.status = "End of queue".into();
+                // Consume the EOF (if any) so the autoplay check cannot
+                // spin on this end-of-queue state at every poll.
+                self.eof_suppressed = true;
+            }
         }
-        self.status = "End of queue".into();
-        // Consume the EOF (if any) so the autoplay check cannot spin
-        // on this end-of-queue state at every poll.
-        self.eof_suppressed = true;
     }
 
     pub async fn prev(&mut self) {
