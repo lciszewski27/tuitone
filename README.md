@@ -83,13 +83,88 @@ Grab the latest release from [Releases](https://github.com/lciszewski27/tuitone/
 
 | Platform | File | Runtime requirements |
 |---|---|---|
-| Linux x86_64 | `tuitone-linux-x86_64` | `libmpv` (the `mpv` package) and optionally `yt-dlp` |
+| Linux x86_64 | `tuitone-linux-x86_64.tar.gz` | `libmpv` (the `mpv` package) and optionally `yt-dlp` |
 | Windows x86_64 | `tuitone-windows-x86_64.zip` | none — **libmpv is bundled** (optional `yt-dlp`) |
 
-On Linux, `chmod +x tuitone-linux-x86_64` and put it somewhere in `PATH`.
-On Windows, unzip and run `tuitone.exe` with `libmpv-2.dll` kept beside it (the loader looks there first). `[player] mpv_binary` is ignored since playback moved in-process; if libmpv cannot be loaded the TUI still starts and reports the error on first play (or use `--no-player`).
+Every release also ships `SHA256SUMS`; verify a download with
+`grep tuitone-linux <(curl -fsSL https://github.com/lciszewski27/tuitone/releases/latest/download/SHA256SUMS) | sha256sum -c -`
+(run it in the directory holding the file).
 
-For the Linux media-widget icon/name, install [`packaging/tuitone.desktop`](packaging/tuitone.desktop) + [`packaging/tuitone.svg`](packaging/tuitone.svg) into `~/.local/share/applications/` and `~/.local/share/icons/hicolor/scalable/apps/`.
+#### Linux: manual tarball install
+
+The tarball has a plain FHS layout — `bin/tuitone` plus the desktop file,
+icon and docs under `share/` — so it drops straight into `~/.local`:
+
+```sh
+tar -xzf tuitone-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+tuitone            # ~/.local/bin/tuitone (needs ~/.local/bin in PATH)
+```
+
+That also installs the media-widget entry/icon
+(`~/.local/share/applications/tuitone.desktop`,
+`~/.local/share/icons/hicolor/scalable/apps/tuitone.svg`). To run it
+without installing, extract anywhere and call `./tuitone-vX.Y.Z-linux-x86_64/bin/tuitone`.
+The binary links the system `libmpv.so.2` dynamically — on Debian/Ubuntu
+install `libmpv2` (or the `mpv` package), on Arch/Fedora the `mpv` package.
+
+#### Linux: [mise](https://mise.jdx.dev)
+
+mise's GitHub backend installs straight from the release tarball — it
+auto-detects the `tuitone-linux-x86_64.tar.gz` asset by OS/arch, strips
+the top-level directory and puts `bin/` on `PATH`; checksums are verified
+against the published `SHA256SUMS`/GitHub digest:
+
+```sh
+mise use -g github:lciszewski27/tuitone@latest   # global tool (drop -g for a project-local mise.toml)
+mise use -g github:lciszewski27/tuitone@0.1.5    # pin a version instead of tracking latest
+tuitone
+```
+
+Project-local equivalent in `mise.toml`:
+
+```toml
+[tools]
+"github:lciszewski27/tuitone" = "latest"
+```
+
+The same conventional layout (`tuitone-linux-x86_64.tar.gz`, holding
+`bin/tuitone` under a versioned top-level directory) is what other
+archive-based package managers expect, so ubi-style installers and aqua
+registry entries can point at it unchanged.
+Note that — like the manual tarball — a mise install still needs the
+system `libmpv` (the `mpv` package); mise manages the tuitone binary
+itself, not its runtime libraries. Linux x86_64 only, for now.
+
+#### [Nix](https://nixos.org)
+
+The repo ships a flake (`flake.nix` + `nix/tuitone.nix`, with a legacy
+`default.nix` for non-flake users). Unlike the tarball, the Nix build
+compiles from source against nixpkgs' `libmpv` and wraps `ffmpeg` +
+`yt-dlp` onto `PATH`, so no system packages are needed beyond Nix itself:
+
+```sh
+nix run github:lciszewski27/tuitone                       # run it, nothing installed
+nix profile install github:lciszewski27/tuitone           # install into your profile
+nix build                                                 # from a checkout -> ./result/bin/tuitone
+nix develop                                               # dev shell: cargo + libmpv + ffmpeg + yt-dlp
+nix-env -i -f default.nix                                # legacy, no flakes required
+```
+
+On older Nix without flakes enabled, prefix the flake commands with
+`--experimental-features 'nix-command flakes'`. Home Manager / overlay
+users can consume the package directly:
+
+```nix
+# flake input: tuitone.url = "github:lciszewski27/tuitone";
+home.packages = [
+  inputs.tuitone.packages.${pkgs.stdenv.hostPlatform.system}.tuitone
+];
+# or expose it in a package set: overlays = [ inputs.tuitone.overlays.default ];  ->  pkgs.tuitone
+```
+
+#### Windows
+
+Unzip `tuitone-windows-x86_64.zip` and run `tuitone.exe` with `libmpv-2.dll` kept beside it (the loader looks there first). `[player] mpv_binary` is ignored since playback moved in-process; if libmpv cannot be loaded the TUI still starts and reports the error on first play (or use `--no-player`).
 
 ### From source
 
@@ -262,7 +337,7 @@ spectrum adds a background decode thread only while a stream plays.
 - **Local files**: the `LocalProvider` is still a stub — tuitone currently plays YouTube Music and `.arch` providers only.
 - **Windows**: supported natively (embedded libmpv via `libmpv-2.dll` beside the exe, Discord RPC over named pipes). The Windows release is a zip with `tuitone.exe` + `libmpv-2.dll`; `yt-dlp` remains optional.
 - YouTube Music uses private InnerTube endpoints; Google can change or break them at any time (the decipher and client profiles ride out most player changes; yt-dlp remains as a safety net). Login is optional and only needed for suggestions/history.
-- Release binaries are built by CI for Linux x86_64 (bare executable, needs a system libmpv) and Windows x86_64 (zip with the exe + `libmpv-2.dll`) and published with `SHA256SUMS`. The backend code is platform-generic (no Unix/Windows-specific playback paths), so macOS/BSD builds only need a libmpv to link against; they are not built by CI yet.
+- Release binaries are built by CI for Linux x86_64 (`tuitone-linux-x86_64.tar.gz` with a `bin/` + `share/` FHS layout — installable by mise's GitHub backend, other archive-based package managers, or by extracting into `~/.local`; needs a system libmpv) and Windows x86_64 (zip with the exe + `libmpv-2.dll`), published with `SHA256SUMS`. A Nix flake in the repo root builds from source instead (`nix run github:lciszewski27/tuitone`). The backend code is platform-generic (no Unix/Windows-specific playback paths), so macOS/BSD builds only need a libmpv to link against; they are not built by CI yet.
 
 ## 🤝 Contributing
 
@@ -277,7 +352,7 @@ cargo build --release
 
 Network-dependent tests are `#[ignore]`d so CI stays hermetic — run `cargo test -- --ignored` when touching the provider or spectrum (`cargo test -- --ignored spectrum::` needs fixtures under `/tmp/spec_test/`; see `AGENTS.md`). Conventions and invariants worth breaking nothing of are collected in [AGENTS.md](AGENTS.md).
 
-Release flow: bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, commit, then push a matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`). The **Release** workflow checks that the tag matches the crate version, builds the Linux binary and the Windows zip (exe + bundled `libmpv-2.dll`), and publishes them with generated release notes.
+Release flow: bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, commit, then push a matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`). The **Release** workflow checks that the tag matches the crate version, builds the Linux tarball (`tuitone-linux-x86_64.tar.gz`: a versioned `tuitone-vX.Y.Z-linux-x86_64/` tree with `bin/tuitone` + `share/` desktop/icon/docs — the layout mise's GitHub backend and other archive installers consume) and the Windows zip (exe + bundled `libmpv-2.dll`), and publishes them with `SHA256SUMS` and generated release notes. The Nix flake needs no release-time edit: `flake.nix`/`default.nix` read the version from `Cargo.toml`.
 
 Never paste a YouTube/Google cookie into an issue — it is a full account session. `tuitone login` stores it in `config.toml` with owner-only permissions on Unix.
 

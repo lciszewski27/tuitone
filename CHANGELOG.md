@@ -6,6 +6,25 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+### Added
+- Linux releases ship as `tuitone-linux-x86_64.tar.gz` instead of a bare
+  executable: a versioned top-level directory holding `bin/tuitone` plus
+  the desktop entry, icon and docs under `share/`. The conventional
+  layout (an OS/arch-tagged `.tar.gz` asset with `bin/` inside) lets
+  archive-based package managers install tuitone directly —
+  `mise use -g github:lciszewski27/tuitone@latest` (mise's GitHub
+  backend auto-detects the asset and the `bin/` directory), and the
+  tarball also extracts cleanly into `~/.local`. Covered by the existing
+  `SHA256SUMS` as before; the system-libmpv runtime requirement is
+  unchanged.
+- Nix support: a flake (`flake.nix`, `nix/tuitone.nix`) plus a legacy
+  `default.nix`. `nix run github:lciszewski27/tuitone`,
+  `nix profile install …`, a Home Manager-friendly package and overlay,
+  and a `nix develop` shell (cargo + libmpv + ffmpeg + yt-dlp). The Nix
+  build links nixpkgs' libmpv and wraps ffmpeg/yt-dlp onto `PATH`; the
+  package version is derived from `Cargo.toml`, so releases need no Nix
+  edits.
+
 ## [0.1.5] - 2026-12-16
 
 ### Added

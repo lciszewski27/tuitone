@@ -20,7 +20,11 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: tuitone-linux-x86_64
+            # The Linux artifact is a versionless .tar.gz (the version is
+            # in the inner directory and the release tag). A predictable
+            # name containing OS + arch is what archive-based installers
+            # (mise's GitHub backend and friends) score and pick.
+            artifact: tuitone-linux-x86_64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: tuitone-windows-x86_64.zip
@@ -93,13 +97,39 @@ jobs:
           cmd /s /c "`"$vcvars`" x64 && cargo build --locked --release --target ${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Stage executable (Unix)
+      # Linux ships as a tar.gz with a plain FHS layout under a single
+      # top-level directory:
+      #
+      #   tuitone-vX.Y.Z-linux-x86_64/
+      #     bin/tuitone
+      #     share/applications/tuitone.desktop
+      #     share/icons/hicolor/scalable/apps/tuitone.svg
+      #     share/doc/tuitone/{LICENSE,CHANGELOG.md,config.example.toml}
+      #
+      # That layout is deliberate: mise's GitHub backend auto-detects the
+      # asset by OS/arch tokens in the name, strips the single top-level
+      # directory, and puts bin/ on PATH — so
+      # `mise use -g github:lciszewski27/tuitone@latest` works with no
+      # extra options. The same tree also drops straight into ~/.local
+      # (`tar -xzf … -C ~/.local --strip-components=1`) and is the shape
+      # other archive-based package managers (ubi, aqua-style registries)
+      # expect. The binary still links the system libmpv at runtime.
+      - name: Stage tarball (Linux)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/tuitone" "dist/${{ matrix.artifact }}"
-          chmod +x "dist/${{ matrix.artifact }}"
+          root="tuitone-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "dist/stage/${root}/bin" \
+                   "dist/stage/${root}/share/applications" \
+                   "dist/stage/${root}/share/icons/hicolor/scalable/apps" \
+                   "dist/stage/${root}/share/doc/tuitone"
+          cp "target/${{ matrix.target }}/release/tuitone" "dist/stage/${root}/bin/tuitone"
+          chmod +x "dist/stage/${root}/bin/tuitone"
+          cp packaging/tuitone.desktop "dist/stage/${root}/share/applications/tuitone.desktop"
+          cp packaging/tuitone.svg "dist/stage/${root}/share/icons/hicolor/scalable/apps/tuitone.svg"
+          cp LICENSE CHANGELOG.md config.example.toml "dist/stage/${root}/share/doc/tuitone/"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "dist/${{ matrix.artifact }}" -C dist/stage "${root}"
 
       # Windows ships as a zip: tuitone.exe + libmpv-2.dll side by side
       # (the DLL must sit next to the exe for the loader to find it).
@@ -137,7 +167,7 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            artifacts/tuitone-linux-x86_64
+            artifacts/tuitone-linux-x86_64.tar.gz
             artifacts/tuitone-windows-x86_64.zip
             artifacts/SHA256SUMS
           generate_release_notes: true
