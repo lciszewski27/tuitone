@@ -17,6 +17,13 @@ picker (with palette swatches), **←/→** cycles in place, and the choice is
 saved to `[ui] theme = "…"` in `config.toml`. A broken file is skipped with
 a warning in the log (`RUST_LOG=tuitone=warn`) instead of blocking startup.
 
+Theme files are hot-reloaded: tuitone watches this folder in the background
+and re-applies the palette within a fraction of a second when a generator
+(matugen, pywal, wallust, base16) rewrites the file — no restart needed.
+Files that are mid-write or invalid keep the last good palette until the
+next valid write; adding or removing a theme updates the Settings picker
+live.
+
 ## Theme format
 
 ```toml
@@ -49,20 +56,48 @@ Colours are `#RRGGBB` or `#RGB` strings. Keys:
 
 - [`plain.toml`](plain.toml) — hand-written full theme, plus a second table
   showing `extends` with only two overridden accents.
-- [`pywal.toml`](pywal.toml) — pywal template (`{background}`, `{color0}`…).
-  Copy it to `~/.config/wal/templates/tuitone.toml`, run `wal -R`, then
-  copy `~/.cache/wal/tuitone.toml` to
-  `~/.config/tuitone/themes/pywal.toml` (or symlink it).
-- [`matugen.toml`](matugen.toml) — Matugen/Tera template
-  (`{{colors.primary.default.hex}}`…). Point a `[templates.tuitone]` entry
-  in `~/.config/matugen/config.toml` at it, with
-  `output_path = "~/.config/tuitone/themes/matugen.toml"`.
-- [`wallust.toml`](wallust.toml) — wallust template
-  (`{{background}}`, `{{colorN}}`…) rendered to
-  `~/.config/tuitone/themes/wallust.toml`.
+- [`generate.py`](generate.py) — **recommended** for pywal, wallust and
+  base16: reads the generator's color file and derives light/dark-aware
+  panels, borders, dim text and selection color by blending the actual
+  background with the foreground/accent, so light schemes really get a
+  light UI (no dark ANSI-color panels) and dark schemes stay dark:
+  ```sh
+  python3 examples/themes/generate.py pywal ~/.cache/wal/colors.json
+  python3 examples/themes/generate.py wallust ~/.cache/wallust/colors.json
+  python3 examples/themes/generate.py base16 ~/.config/tinty/schemes/mine.yaml
+  ```
+  Default output is `~/.config/tuitone/themes/<engine>.toml` (override with
+  `-o`, `--key`, `--label`). Run it from a pywal/wallust hook and tuitone
+  hot-reloads the theme.
+- [`pywal.toml`](pywal.toml) — simple pywal template
+  (`{background}`, `{color0}`…), light/dark safe (panels follow the
+  background instead of a potentially dark ANSI slot). Copy to
+  `~/.config/wal/templates/tuitone.toml`, run `wal -R`, then copy
+  `~/.cache/wal/tuitone.toml` to `~/.config/tuitone/themes/pywal.toml`.
+- [`matugen.toml`](matugen.toml) — Matugen template
+  (`{{colors.primary.default.hex}}`…), using Material surface/on-surface
+  roles so it follows matugen's mode. Add to `~/.config/matugen/config.toml`:
+  ```toml
+  [config]
+
+  [templates.tuitone]
+  input_path = "/path/to/tuitone/examples/themes/matugen.toml"
+  output_path = "~/.config/tuitone/themes/matugen.toml"
+  ```
+  The `[config]` table is required by matugen. Pick light mode on the CLI:
+  `matugen -m light image wallpaper.png` (or `-m smart`); matugen's default
+  `-m dark` overrides a `mode` line in the config, so a light wallpaper
+  still produces a dark scheme unless `-m light`/`-m smart` is passed.
+- [`wallust.toml`](wallust.toml) — simple wallust template
+  (`{{background}}`, `{{colorN}}`…), light/dark safe; use `generate.py`
+  for derived surfaces.
 - [`base16.toml`](base16.toml) — Base16 builder template
-  (`{{base00-hex}}`…); adjust `-hex`/`_hex` to your builder.
+  (`{{base00-hex}}`…). Roles follow the scheme's brightness (base00
+  background, base01/02 surfaces, base05 text); tuitone accepts hex with or
+  without `#`, so both builder styles work.
 
 Each generated file uses its own theme key (`pywal`, `matugen`, `wallust`,
 `base16`), so several can live side by side in `~/.config/tuitone/themes/`
-and all show up in the Settings picker.
+and all show up in the Settings picker. A partial custom theme without
+`extends` that sets a light `bg` automatically inherits the light
+`catppuccin-latte` base instead of the dark default.

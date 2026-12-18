@@ -59,6 +59,9 @@ show_canvas = true
 # Built-ins: tokyo-night (default), catppuccin-mocha, catppuccin-latte,
 # rose-pine, rose-pine-moon, rose-pine-dawn, gruvbox-dark, nord, dracula.
 theme = "tokyo-night"
+# Leave the terminal background/blur visible (no app/panel fills).
+# Toggle in Settings -> Transparent background.
+transparent_background = false
 
 [network]
 timeout_secs = 20

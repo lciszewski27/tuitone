@@ -15,9 +15,27 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   tables in `~/.config/tuitone/themes/*.toml` (multiple files/themes per
   file; colours inherit from `extends`, default `tokyo-night`; broken files
   are skipped with a log warning). The UI palette is now resolved at draw
-  time, so changes apply instantly across every screen. Examples for plain
-  hand-written themes, pywal, matugen, wallust and base16 are under
-  `examples/themes/`.
+  time, so changes apply instantly across every screen. Theme files are
+  watched in the background for hot reload: when a generator (matugen,
+  pywal, wallust, …) rewrites an active theme, the palette updates without
+  restarting, and new/removed themes appear in the Settings picker live;
+  partially written or invalid files keep the last good theme until they
+  settle. Examples for plain hand-written themes, pywal, matugen, wallust
+  and base16 are under `examples/themes/`.
+- Transparent background option (Settings → **Transparent background**,
+  `[ui] transparent_background = true`): app, header and card/popup panel
+  fills resolve to the terminal default (`Reset`) so transparent or blurred
+  terminal backgrounds show through, while text, borders, accents, pills and
+  selection highlights stay coloured.
+- Generator theme examples work for light schemes too: custom theme hex
+  colors may omit the leading `#` (base16/wallust stripped forms), a partial
+  theme with a light `bg` and no `extends` inherits the light Catppuccin
+  Latte base, the matugen example uses mode-following Material surface
+  roles (with corrected `[config]` instructions and `-m light`/`-m smart`
+  note), pywal/wallust templates no longer use dark-biased ANSI slots for
+  panels, base16 maps light/dark roles correctly, and a new
+  `examples/themes/generate.py` derives brightness-aware surfaces for
+  pywal, wallust and base16 output.
 - Linux releases ship as `tuitone-linux-x86_64.tar.gz` instead of a bare
   executable: a versioned top-level directory holding `bin/tuitone` plus
   the desktop entry, icon and docs under `share/`. The conventional

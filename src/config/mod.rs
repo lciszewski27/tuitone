@@ -327,6 +327,11 @@ pub struct UiConfig {
     /// Unknown values fall back to Tokyo Night instead of failing load.
     #[serde(default = "d_theme")]
     pub theme: String,
+    /// Leave the terminal background transparent (no app/panel fills) so
+    /// transparent/blurred terminal themes show through. Text, borders,
+    /// accents, pills and selection highlights stay coloured.
+    #[serde(default)]
+    pub transparent_background: bool,
 }
 fn d_true() -> bool {
     true
@@ -341,6 +346,7 @@ impl Default for UiConfig {
             show_queue: true,
             show_canvas: true,
             theme: d_theme(),
+            transparent_background: false,
         }
     }
 }
@@ -602,6 +608,9 @@ mod tests {
         assert_eq!(cfg.ui.theme, "tokyo-night");
         let cfg: Config = toml::from_str("[ui]\ntheme = \"rose-pine-moon\"\n").unwrap();
         assert_eq!(cfg.ui.theme, "rose-pine-moon");
+        assert!(!cfg.ui.transparent_background);
+        let cfg: Config = toml::from_str("[ui]\ntransparent_background = true\n").unwrap();
+        assert!(cfg.ui.transparent_background);
     }
 
     #[test]

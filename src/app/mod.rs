@@ -11,7 +11,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 /// Rows on the Settings screen (booleans + steppers).
-pub const SETTINGS_ROWS: usize = 14;
+pub const SETTINGS_ROWS: usize = 15;
 
 mod browse;
 mod keys;
@@ -228,8 +228,10 @@ pub struct App {
     search_gen: u64,
     /// Selected row in the Settings options pane.
     pub settings_sel: usize,
-    /// Built-in themes + custom ones loaded from `themes.toml`.
+    /// Built-in themes + custom ones loaded from the themes folder.
     pub themes: crate::ui::theme::ThemeBook,
+    /// Theme files/folders the hot-reload watcher checks.
+    theme_sources: Vec<std::path::PathBuf>,
     /// Which Settings pane owns the keyboard (options list or module list).
     pub settings_focus: SettingsFocus,
     /// Cursor in the Settings → Modules list.
@@ -636,29 +638,17 @@ impl App {
             .and_then(|p| p.parent())
             .map(|dir| dir.to_path_buf())
             .unwrap_or_else(crate::config::config_dir);
-        let mut theme_sources = vec![themes_dir.join("themes")];
-        let legacy = themes_dir.join("themes.toml");
-        if legacy.is_file() {
-            theme_sources.push(legacy);
-        }
+        let theme_sources = vec![themes_dir.join("themes"), themes_dir.join("themes.toml")];
         let (themes, themes_warning) = crate::ui::theme::ThemeBook::load(&theme_sources);
         if let Some(warning) = themes_warning {
             tracing::warn!("themes file ignored ({warning})");
         }
-        let active_palette = if let Some(entry) = themes.find(&cfg.ui.theme) {
-            entry.palette
-        } else {
+        if themes.find(&cfg.ui.theme).is_none() {
             let fallback = themes.default_entry();
-            let (key, label, palette) = (
-                fallback.key.clone(),
-                fallback.label.clone(),
-                fallback.palette,
-            );
+            let (key, label) = (fallback.key.clone(), fallback.label.clone());
             resume_note = format!("Theme '{}' not found — using {label}", cfg.ui.theme);
             cfg.ui.theme = key;
-            palette
-        };
-        crate::ui::theme::set_active_palette(active_palette);
+        }
         let app = Self {
             cfg,
             provider,
@@ -750,6 +740,7 @@ impl App {
             help_scroll: 0,
             settings_sel: 0,
             themes,
+            theme_sources,
             settings_focus: SettingsFocus::Options,
             module_sel: 0,
             autoplay_guard: false,
@@ -908,6 +899,10 @@ impl App {
 
         // Start the player (mpv) in the background
         let _ = self.player.ensure_started().await;
+        // Watch the themes folder so generator output (matugen/pywal/…)
+        // lands live; dropping the stop handle stops the thread on exit.
+        let (theme_tx, mut theme_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _theme_stop = crate::ui::theme::spawn_watcher(self.theme_sources.clone(), theme_tx);
 
         // If we restored a session, fetch its cover + preview art right away
         // so Now Playing is not empty on launch.
@@ -990,6 +985,7 @@ impl App {
             dirty |= self.poll_lyrics();
             dirty |= self.poll_browse().await;
             dirty |= self.poll_play().await;
+            dirty |= self.poll_theme_reload(&mut theme_rx);
             dirty |= self.poll_tracking();
             dirty |= self.poll_account_history();
             dirty |= self.poll_media_commands().await;
@@ -1865,6 +1861,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transparent_background_toggle_updates_config() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.screen = Screen::Settings;
+        app.settings_sel = 14;
+        assert!(!app.cfg.ui.transparent_background);
+        app.activate_setting();
+        assert!(app.cfg.ui.transparent_background);
+        assert!(app.config_dirty);
+        assert!(
+            app.status.contains("Transparent background: ON"),
+            "{}",
+            app.status
+        );
+        app.activate_setting();
+        assert!(!app.cfg.ui.transparent_background);
+        assert!(
+            app.status.contains("Transparent background: OFF"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[tokio::test]
     async fn theme_picker_and_cycle_update_settings() {
         let mut app = App::new(Config::default(), true).await.unwrap();
         app.screen = Screen::Settings;
@@ -1887,6 +1906,67 @@ mod tests {
         assert_eq!(app.cfg.ui.theme, "tokyo-night");
         assert!(!app.theme_overlay);
         assert!(app.status.contains("Tokyo Night"), "{}", app.status);
+    }
+
+    #[tokio::test]
+    async fn poll_theme_reload_applies_updates_and_guards_partial_writes() {
+        use crate::ui::theme::{ThemeBook, ThemeReload};
+        let dir =
+            std::env::temp_dir().join(format!("tuitone-themes-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("custom.toml"),
+            "[custom]\nlabel = \"Custom\"\naccent = \"#111111\"\n",
+        )
+        .unwrap();
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.cfg.ui.theme = "custom".into();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Valid reload of a custom theme applies immediately.
+        let (book, warning) = ThemeBook::load(std::slice::from_ref(&dir));
+        assert_eq!(warning, None);
+        tx.send(ThemeReload {
+            book,
+            warning: None,
+        })
+        .unwrap();
+        assert!(app.poll_theme_reload(&mut rx));
+        assert_eq!(
+            app.themes.find("custom").unwrap().palette.accent,
+            ratatui::style::Color::Rgb(0x11, 0x11, 0x11)
+        );
+
+        // Partial/invalid rewrite: the new book lacks `custom` and carries
+        // a warning, so the last good theme must stay applied.
+        let bad_dir = dir.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("custom.toml"), "[custom]\naccent = \"oops\"\n").unwrap();
+        let (bad_book, bad_warning) = ThemeBook::load(&[bad_dir]);
+        assert!(bad_warning.is_some());
+        tx.send(ThemeReload {
+            book: bad_book,
+            warning: bad_warning,
+        })
+        .unwrap();
+        assert!(!app.poll_theme_reload(&mut rx));
+        assert!(app.themes.find("custom").is_some());
+        assert_eq!(app.cfg.ui.theme, "custom");
+
+        // Clean deletion of the theme (no warning): fall back to default.
+        let (empty_book, warning) = ThemeBook::load(&[]);
+        assert!(warning.is_none());
+        tx.send(ThemeReload {
+            book: empty_book,
+            warning: None,
+        })
+        .unwrap();
+        assert!(app.poll_theme_reload(&mut rx));
+        assert_eq!(app.cfg.ui.theme, "tokyo-night");
+        assert!(app.status.contains("removed"), "{}", app.status);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -17,6 +17,8 @@ use ratatui::{
     Frame,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::RwLock;
 
 // ---------- palettes ----------
@@ -49,6 +51,17 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    /// Palette variant that leaves the terminal background visible: the
+    /// large surfaces (app bg, header mantle, card/popup panels) become
+    /// `Color::Reset` while text, borders, accents, pills and selection
+    /// highlights keep their colours.
+    pub(crate) fn without_background(mut self) -> Self {
+        self.bg = Color::Reset;
+        self.mantle = Color::Reset;
+        self.panel = Color::Reset;
+        self
+    }
+
     fn slot_mut(&mut self, name: &str) -> Option<&mut Color> {
         Some(match name {
             "bg" => &mut self.bg,
@@ -250,6 +263,107 @@ pub(crate) fn set_active_palette(palette: Palette) {
     }
 }
 
+/// Expand theme source paths into the concrete `.toml` files to read:
+/// a directory contributes its sorted `*.toml` files, a file itself is
+/// used directly. Unreadable directories become warnings.
+fn source_files(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            match std::fs::read_dir(path) {
+                Ok(rd) => {
+                    let mut found: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                        })
+                        .collect();
+                    found.sort();
+                    files.extend(found);
+                }
+                Err(e) => warnings.push(format!("{}: cannot read directory: {e}", path.display())),
+            }
+        } else if path.is_file() {
+            files.push(path.clone());
+        }
+    }
+    files.sort();
+    files.dedup();
+    (files, warnings)
+}
+
+/// Content fingerprint of all theme files: path + bytes, so edits,
+/// additions, removals and atomic renames all change it.
+fn fingerprint(paths: &[PathBuf]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let (files, _) = source_files(paths);
+    for file in files {
+        file.to_string_lossy().as_bytes().hash(&mut hasher);
+        match std::fs::read(&file) {
+            Ok(bytes) => bytes.hash(&mut hasher),
+            Err(_) => 0u8.hash(&mut hasher),
+        }
+    }
+    hasher.finish()
+}
+
+/// Hot-reload message pushed by the background theme watcher.
+pub(crate) struct ThemeReload {
+    pub(crate) book: ThemeBook,
+    pub(crate) warning: Option<String>,
+}
+
+/// Start watching the theme sources (e.g. a matugen/pywal output file) in
+/// a background thread. When the file content changes, the full theme book
+/// is reloaded and sent over `tx` for the event loop to apply. The watch
+/// stops when the returned stop handle is dropped.
+pub(crate) fn spawn_watcher(
+    paths: Vec<PathBuf>,
+    tx: tokio::sync::mpsc::UnboundedSender<ThemeReload>,
+) -> Option<std::sync::mpsc::Sender<()>> {
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let mut last = fingerprint(&paths);
+    let spawned = std::thread::Builder::new()
+        .name("theme-watch".to_string())
+        .spawn(move || {
+            loop {
+                match stop_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let fp = fingerprint(&paths);
+                if fp == last {
+                    continue;
+                }
+                // Debounce in-progress writes (matugen/editors may write a
+                // file non-atomically): wait briefly and only reload once
+                // the content has settled.
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let fp2 = fingerprint(&paths);
+                if fp2 != fp {
+                    continue;
+                }
+                last = fp;
+                let (book, warning) = ThemeBook::load(&paths);
+                if tx.send(ThemeReload { book, warning }).is_err() {
+                    break;
+                }
+            }
+        });
+    match spawned {
+        Ok(_handle) => Some(stop_tx),
+        Err(e) => {
+            tracing::debug!("theme watcher could not start: {e}");
+            None
+        }
+    }
+}
+
 fn normalize_key(name: &str) -> String {
     name.trim().to_ascii_lowercase().replace([' ', '_'], "-")
 }
@@ -270,9 +384,9 @@ fn title_case_key(key: &str) -> String {
 
 fn parse_hex_color(value: &str) -> Result<Color> {
     let trimmed = value.trim();
-    let hex = trimmed
-        .strip_prefix('#')
-        .with_context(|| format!("color `{trimmed}` must start with #"))?;
+    // Generators differ on including the leading `#` (base16, wallust
+    // stripped formats, …), so accept both `#RRGGBB` and bare `RRGGBB`.
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
     let (r, g, b) = match hex.len() {
         6 => (
             u8::from_str_radix(&hex[0..2], 16),
@@ -283,13 +397,24 @@ fn parse_hex_color(value: &str) -> Result<Color> {
             let expand = |s: &str| u8::from_str_radix(s, 16).map(|v| v * 17);
             (expand(&hex[0..1]), expand(&hex[1..2]), expand(&hex[2..3]))
         }
-        _ => bail!("color `{trimmed}` must be #RRGGBB"),
+        _ => bail!("color `{trimmed}` must be #RRGGBB or RRGGBB"),
     };
     Ok(Color::Rgb(
         r.with_context(|| format!("invalid color `{trimmed}`"))?,
         g.with_context(|| format!("invalid color `{trimmed}`"))?,
         b.with_context(|| format!("invalid color `{trimmed}`"))?,
     ))
+}
+
+/// Whether a colour reads as a light background (used to pick a light base
+/// palette for partial custom themes that omit `extends`).
+fn is_light_color(value: &str) -> bool {
+    match parse_hex_color(value) {
+        Ok(Color::Rgb(r, g, b)) => {
+            (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0 > 0.5
+        }
+        _ => false,
+    }
 }
 
 /// One selectable theme (built-in or loaded from `themes.toml`).
@@ -300,8 +425,8 @@ pub(crate) struct ThemeEntry {
     pub(crate) palette: Palette,
 }
 
-/// The built-in themes plus any user-defined ones from `themes.toml`.
-#[derive(Debug, Clone)]
+/// The built-in themes plus any user-defined ones from the themes folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ThemeBook {
     entries: Vec<ThemeEntry>,
 }
@@ -325,35 +450,9 @@ impl ThemeBook {
     /// directory's `themes/`); each file can define one or more theme
     /// tables. Broken files are reported in the returned warning and
     /// skipped, so a typo never stops the app from starting.
-    pub(crate) fn load(paths: &[std::path::PathBuf]) -> (Self, Option<String>) {
+    pub(crate) fn load(paths: &[PathBuf]) -> (Self, Option<String>) {
         let mut book = Self::builtins();
-        let mut files: Vec<std::path::PathBuf> = Vec::new();
-        let mut warnings: Vec<String> = Vec::new();
-        for path in paths {
-            if path.is_dir() {
-                match std::fs::read_dir(path) {
-                    Ok(rd) => {
-                        let mut found: Vec<std::path::PathBuf> = rd
-                            .flatten()
-                            .map(|entry| entry.path())
-                            .filter(|p| {
-                                p.is_file()
-                                    && p.extension()
-                                        .and_then(|e| e.to_str())
-                                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-                            })
-                            .collect();
-                        found.sort();
-                        files.extend(found);
-                    }
-                    Err(e) => {
-                        warnings.push(format!("{}: cannot read directory: {e}", path.display()))
-                    }
-                }
-            } else if path.is_file() {
-                files.push(path.clone());
-            }
-        }
+        let (files, mut warnings) = source_files(paths);
         for file in files {
             let result = std::fs::read_to_string(&file)
                 .context("cannot read file")
@@ -400,7 +499,19 @@ impl ThemeBook {
                         Some(v) => normalize_key(v.as_str().with_context(|| {
                             format!("theme `{key}`: `extends` must be a string")
                         })?),
-                        None => "tokyo-night".to_string(),
+                        None => {
+                            // A partial theme with a light background should
+                            // inherit light surfaces, not dark Tokyo Night ones.
+                            let light_bg = table
+                                .get("bg")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(is_light_color);
+                            if light_bg {
+                                "catppuccin-latte".to_string()
+                            } else {
+                                "tokyo-night".to_string()
+                            }
+                        }
                     };
                 let Some(base) = resolved.get(&base_name).copied() else {
                     if !pending.contains_key(&base_name) {
@@ -984,6 +1095,17 @@ mod tests {
     }
 
     #[test]
+    fn without_background_resets_only_large_surfaces() {
+        let p = CATPPUCCIN_MOCHA.without_background();
+        assert_eq!(p.bg, Color::Reset);
+        assert_eq!(p.mantle, Color::Reset);
+        assert_eq!(p.panel, Color::Reset);
+        assert_eq!(p.text, CATPPUCCIN_MOCHA.text);
+        assert_eq!(p.accent, CATPPUCCIN_MOCHA.accent);
+        assert_eq!(p.sel_bg, CATPPUCCIN_MOCHA.sel_bg);
+    }
+
+    #[test]
     fn hex_colors_parse_rgb_rgba_short_and_errors() {
         assert_eq!(
             parse_hex_color("#123456").unwrap(),
@@ -993,9 +1115,36 @@ mod tests {
             parse_hex_color(" #fff ").unwrap(),
             Color::Rgb(255, 255, 255)
         );
-        assert!(parse_hex_color("123456").is_err());
+        // Generator output may omit the leading `#`.
+        assert_eq!(
+            parse_hex_color("123456").unwrap(),
+            Color::Rgb(0x12, 0x34, 0x56)
+        );
+        assert_eq!(
+            parse_hex_color("abc").unwrap(),
+            Color::Rgb(0xaa, 0xbb, 0xcc)
+        );
         assert!(parse_hex_color("#12345").is_err());
         assert!(parse_hex_color("#gggggg").is_err());
+        assert!(parse_hex_color("").is_err());
+    }
+
+    #[test]
+    fn partial_light_theme_inherits_light_base() {
+        let mut book = ThemeBook::builtins();
+        book.merge_custom(
+            "[paper]\nbg = \"#faf8ff\"\ntext = \"#1a1b21\"\n\n\
+             [night]\nbg = \"#101010\"\ntext = \"#eeeeee\"\n",
+        )
+        .unwrap();
+        let paper = book.find("paper").unwrap();
+        assert_eq!(paper.palette.panel, CATPPUCCIN_LATTE.panel);
+        assert_eq!(paper.palette.bg, Color::Rgb(0xfa, 0xf8, 0xff));
+        assert_eq!(paper.palette.text, Color::Rgb(0x1a, 0x1b, 0x21));
+        // Light text stays readable on the inherited light panel.
+        assert!(is_light_color("#faf8ff"));
+        let night = book.find("night").unwrap();
+        assert_eq!(night.palette.panel, TOKYO_NIGHT.panel);
     }
 
     #[test]
@@ -1043,6 +1192,35 @@ extends = \"rose-pine\"\nlabel = \"My Theme\"\naccent = \"#123456\"\n",
         assert!(warning2.unwrap().contains("03-bad.toml"));
         assert!(book2.find("broken").is_none());
         assert!(book2.find("solarized").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watcher_hot_reloads_changed_theme_file() {
+        let dir = std::env::temp_dir().join(format!("tuitone-themes-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("live.toml"),
+            "[live]\nlabel = \"Live\"\naccent = \"#112233\"\n",
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop = spawn_watcher(vec![dir.clone()], tx).expect("watcher thread");
+        // Rewrite the file as a generator (matugen/pywal) would.
+        std::fs::write(
+            dir.join("live.toml"),
+            "[live]\nlabel = \"Live\"\naccent = \"#445566\"\n",
+        )
+        .unwrap();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(4), rx.recv())
+            .await
+            .expect("reload within timeout")
+            .expect("reload message");
+        assert_eq!(msg.warning, None);
+        let live = msg.book.find("live").expect("live theme");
+        assert_eq!(live.palette.accent, Color::Rgb(0x44, 0x55, 0x66));
+        drop(stop);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

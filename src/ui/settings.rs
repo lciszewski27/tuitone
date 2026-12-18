@@ -36,6 +36,7 @@ const DESCRIPTIONS: [&str; crate::app::SETTINGS_ROWS] = [
     "MPRIS / SMTC / Now Playing desktop controls.",
     "Animated video canvas in the Now Playing cover pane.",
     "Color theme: built-in or a custom table from themes.toml.",
+    "Leave the terminal background/blur visible (no panel fills).",
 ];
 
 pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
@@ -111,6 +112,10 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
         (
             "Theme",
             truncate_text(&app.themes.label(&app.cfg.ui.theme), 16),
+        ),
+        (
+            "Transparent background",
+            on_off(app.cfg.ui.transparent_background).to_string(),
         ),
     ];
 

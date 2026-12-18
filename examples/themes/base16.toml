@@ -1,18 +1,22 @@
 # Base16 template (base16-builder / tinted-builder style placeholders).
 # Render it with your base16 template engine to
-# ~/.config/tuitone/themes/base16.toml. Some builders spell the variables
-# as {{base00_hex}} instead of {{base00-hex}}; adjust to your engine.
+# ~/.config/tuitone/themes/base16.toml.
+#
+# tuitone accepts hex colors both with and without a leading `#`, so this
+# works whether your builder's `baseXX-hex` value includes `#` or not.
+# The base16 roles already follow light/dark schemes: base00 is the
+# background, base01/base02 the raised surfaces, base05 the text.
 
 [base16]
 label = "Base16"
 bg = "{{base00-hex}}"
-mantle = "{{base00-hex}}"
+mantle = "{{base01-hex}}"
 panel = "{{base01-hex}}"
 surface = "{{base02-hex}}"
 border = "{{base03-hex}}"
 text = "{{base05-hex}}"
-subtext = "{{base06-hex}}"
-dim = "{{base04-hex}}"
+subtext = "{{base04-hex}}"
+dim = "{{base03-hex}}"
 accent = "{{base0D-hex}}"
 accent2 = "{{base0E-hex}}"
 good = "{{base0B-hex}}"

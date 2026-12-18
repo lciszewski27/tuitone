@@ -34,14 +34,25 @@ use queue::draw_queue;
 use search::draw_search;
 use settings::{draw_help, draw_settings};
 
+#[cfg(test)]
+static DRAW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn draw(f: &mut Frame, app: &crate::app::App) {
+    // Tests render several apps in parallel threads while the palette is
+    // process-wide; serialise test draws so they cannot observe each
+    // other's intermediate palette.
+    #[cfg(test)]
+    let _draw_guard = DRAW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // The Settings theme picker only updates config state; sync the
     // process-wide palette here so the change lands before this frame.
-    let palette = app
+    let mut palette = app
         .themes
         .find(&app.cfg.ui.theme)
         .map(|e| e.palette)
         .unwrap_or_else(|| app.themes.default_entry().palette);
+    if app.cfg.ui.transparent_background {
+        palette = palette.without_background();
+    }
     if theme::active_palette() != palette {
         theme::set_active_palette(palette);
     }
@@ -404,6 +415,18 @@ mod tests {
                 "missing theme count hint at {w}x{h}:\n{text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn transparent_background_leaves_cells_reset() {
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        app.cfg.ui.transparent_background = true;
+        let buf = render_custom(&app, 110, 30).await;
+        // Header hairline and footer area: large surfaces with no pill span.
+        assert_eq!(buf[(60, 1)].bg, ratatui::style::Color::Reset);
+        assert_eq!(buf[(109, 29)].bg, ratatui::style::Color::Reset);
     }
 
     #[tokio::test]

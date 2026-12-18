@@ -1,22 +1,24 @@
-# Pywal template.
-# Copy to ~/.config/wal/templates/tuitone.toml and run `wal -R` (or
-# `wal -i wallpaper.png`). Pywal writes ~/.cache/wal/tuitone.toml; copy or
-# symlink that into ~/.config/tuitone/themes/pywal.toml.
-# See examples/themes/README.md for a one-liner.
+# Pywal template (simple, light-and-dark safe: no ANSI color is used as the
+# app background/panel, because color0 is often dark even in light themes).
+# For derived panels/borders/selection that adapt to background brightness,
+# prefer `generate.py pywal ~/.cache/wal/colors.json` (see README.md).
+#
+# Copy to ~/.config/wal/templates/tuitone.toml and run `wal -R`, then copy
+# or symlink ~/.cache/wal/tuitone.toml into ~/.config/tuitone/themes/.
 
 [pywal]
 label = "Pywal"
 bg = "{background}"
-mantle = "{color0}"
-panel = "{color0}"
-surface = "{color8}"
+mantle = "{background}"
+panel = "{background}"
+surface = "{background}"
 border = "{color8}"
 text = "{foreground}"
-subtext = "{color7}"
+subtext = "{foreground}"
 dim = "{color8}"
 accent = "{color4}"
 accent2 = "{color5}"
 good = "{color2}"
 warn = "{color3}"
 pink = "{color1}"
-sel_bg = "{color8}"
+sel_bg = "{background}"

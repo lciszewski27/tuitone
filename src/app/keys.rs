@@ -947,6 +947,18 @@ impl App {
                 self.config_dirty = true;
             }
             13 => self.open_theme_picker(),
+            14 => {
+                self.cfg.ui.transparent_background = !self.cfg.ui.transparent_background;
+                self.status = format!(
+                    "Transparent background: {}",
+                    if self.cfg.ui.transparent_background {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
+                );
+                self.config_dirty = true;
+            }
             _ => {}
         }
     }
@@ -983,6 +995,40 @@ impl App {
         self.config_dirty = true;
         self.theme_overlay = false;
         self.status = format!("Theme: {label}");
+    }
+
+    /// Apply a hot-reloaded theme book from the background watcher. Keeps
+    /// the last good book if the active theme's file is mid-write/invalid;
+    /// falls back to the default if the active theme was deleted.
+    pub(super) fn poll_theme_reload(
+        &mut self,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ui::theme::ThemeReload>,
+    ) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let Some(warning) = &msg.warning {
+                tracing::warn!("themes reload warning ({warning})");
+            }
+            let selected = self.cfg.ui.theme.clone();
+            let found = msg.book.find(&selected).is_some();
+            if !found && self.themes.find(&selected).is_some() && msg.warning.is_some() {
+                // The active theme's file failed to parse (likely a partial
+                // write). Keep the previous palette until the next change.
+                continue;
+            }
+            if msg.book == self.themes {
+                continue;
+            }
+            if !found {
+                let fallback = msg.book.default_entry();
+                let (key, label) = (fallback.key.clone(), fallback.label.clone());
+                self.status = format!("Theme '{selected}' removed — using {label}");
+                self.cfg.ui.theme = key;
+            }
+            self.themes = msg.book;
+            changed = true;
+        }
+        changed
     }
 
     /// Cycle to the next/previous theme (Settings ←/→). The choice

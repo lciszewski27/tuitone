@@ -1,22 +1,21 @@
-# Wallust template.
-# Point wallust at this file (e.g. `wallust template --new ...` or copy it
-# to your wallust templates) and write the output to
-# ~/.config/tuitone/themes/wallust.toml.
-# Placeholder names follow wallust's `{{background}}` / `{{colorN}}` set.
+# Wallust template (simple, light-and-dark safe: panels follow the
+# background instead of an ANSI slot that may be dark in light schemes).
+# For derived panels/borders/selection, prefer
+# `generate.py wallust ~/.cache/wallust/colors.json` (see README.md).
 
 [wallust]
 label = "Wallust"
 bg = "{{background}}"
-mantle = "{{color0}}"
-panel = "{{color0}}"
-surface = "{{color8}}"
+mantle = "{{background}}"
+panel = "{{background}}"
+surface = "{{background}}"
 border = "{{color8}}"
 text = "{{foreground}}"
-subtext = "{{color7}}"
+subtext = "{{foreground}}"
 dim = "{{color8}}"
 accent = "{{color4}}"
 accent2 = "{{color5}}"
 good = "{{color2}}"
 warn = "{{color3}}"
 pink = "{{color1}}"
-sel_bg = "{{color8}}"
+sel_bg = "{{background}}"

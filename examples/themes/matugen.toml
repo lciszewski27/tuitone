@@ -1,12 +1,17 @@
-# Matugen template (Tera syntax).
-# Add to ~/.config/matugen/config.toml:
+# Matugen template.
+# Add to ~/.config/matugen/config.toml (the [config] table is required once):
+#
+#   [config]
 #
 #   [templates.tuitone]
 #   input_path = "/path/to/tuitone/examples/themes/matugen.toml"
 #   output_path = "~/.config/tuitone/themes/matugen.toml"
 #
-# Then `matugen color hex "#ff8800"` (or `matugen image wallpaper.png`)
-# regenerates the theme file automatically.
+# Then run, e.g.:
+#   matugen -m light image wallpaper.png    # light surfaces (also -m smart)
+#   matugen -m dark  color hex "#ff8800"    # dark surfaces
+# The CLI -m flag selects the mode (its default is dark), and these
+# Material role names follow it — no dark-only surface colors here.
 
 [matugen]
 label = "Matugen"
@@ -21,6 +26,6 @@ dim = "{{colors.outline.default.hex}}"
 accent = "{{colors.primary.default.hex}}"
 accent2 = "{{colors.tertiary.default.hex}}"
 good = "{{colors.secondary.default.hex}}"
-warn = "{{colors.tertiary_container.default.hex}}"
+warn = "{{colors.tertiary.default.hex}}"
 pink = "{{colors.error.default.hex}}"
 sel_bg = "{{colors.secondary_container.default.hex}}"
