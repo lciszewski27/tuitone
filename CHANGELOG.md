@@ -6,6 +6,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-18
+
 ### Added
 - Theme switching in Settings → Theme: **Tokyo Night** (default),
   **Catppuccin Mocha**, **Catppuccin Latte**, **Rosé Pine**, **Rosé Pine
@@ -54,6 +56,35 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   package version is derived from `Cargo.toml`, so releases need no Nix
   edits.
 
+### Changed
+- Updated `tokio` to 1.54.2 (dependency patch release).
+
+### Fixed
+- Cover art was missing for album and playlist tracks: current YouTube Music
+  browse responses wrap the page header in `musicResponsiveHeaderRenderer`
+  (inside `contents`) instead of the legacy top-level `musicDetailHeaderRenderer`,
+  so header artwork extraction returned nothing. Tracklist rows carry no
+  thumbnails of their own, leaving tracks from album/playlist pages with no
+  cover in Now Playing and the album page's header fallback on "No art".
+- Repeat-one could switch to a different track or stop at end-of-track.
+  Tracks started from the search autocomplete dropdown were played without
+  being added to the queue, leaving `queue_pos` stale or empty; repeat-one
+  then replayed the stale queue entry or never fired. All play paths now
+  keep the queue position pointing at the playing track, repeat-one
+  reconciles against the track that is actually playing (even after the
+  queue was cleared), and a cleared queue at EOF no longer silently plays
+  the stale search results.
+- Repeat/autoplay could stay disabled after a failed resolve or load: the
+  "EOF consumed" flag was set even when the player was not at EOF and was
+  never cleared, and a manual skip past the last track set it while the
+  track kept playing. It is now raised only at a real EOF and cleared when
+  a new playback starts.
+- A late "autoplay similar" radio reply could hijack playback mid-song if
+  the user had already started or stopped another track while the request
+  was in flight; replies for a seed that is no longer current are ignored.
+- The Settings description for "Autoplay next track" described autoplay
+  similar instead.
+
 ## [0.1.5] - 2026-12-16
 
 ### Added
@@ -92,30 +123,6 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
   browser.
 
 ### Fixed
-- Cover art was missing for album and playlist tracks: current YouTube Music
-  browse responses wrap the page header in `musicResponsiveHeaderRenderer`
-  (inside `contents`) instead of the legacy top-level `musicDetailHeaderRenderer`,
-  so header artwork extraction returned nothing. Tracklist rows carry no
-  thumbnails of their own, leaving tracks from album/playlist pages with no
-  cover in Now Playing and the album page's header fallback on "No art".
-- Repeat-one could switch to a different track or stop at end-of-track.
-  Tracks started from the search autocomplete dropdown were played without
-  being added to the queue, leaving `queue_pos` stale or empty; repeat-one
-  then replayed the stale queue entry or never fired. All play paths now
-  keep the queue position pointing at the playing track, repeat-one
-  reconciles against the track that is actually playing (even after the
-  queue was cleared), and a cleared queue at EOF no longer silently plays
-  the stale search results.
-- Repeat/autoplay could stay disabled after a failed resolve or load: the
-  "EOF consumed" flag was set even when the player was not at EOF and was
-  never cleared, and a manual skip past the last track set it while the
-  track kept playing. It is now raised only at a real EOF and cleared when
-  a new playback starts.
-- A late "autoplay similar" radio reply could hijack playback mid-song if
-  the user had already started or stopped another track while the request
-  was in flight; replies for a seed that is no longer current are ignored.
-- The Settings description for "Autoplay next track" described autoplay
-  similar instead.
 - Discord Rich Presence never connected on Windows: the
   `discord-rich-presence` crate opened `\\?\pipe\discord-ipc-N`, a path form
   `CreateFile` rejects for named pipes. RPC now uses an in-house IPC client

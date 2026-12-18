@@ -116,7 +116,7 @@ against the published `SHA256SUMS`/GitHub digest:
 
 ```sh
 mise use -g github:lciszewski27/tuitone@latest   # global tool (drop -g for a project-local mise.toml)
-mise use -g github:lciszewski27/tuitone@0.1.5    # pin a version instead of tracking latest
+mise use -g github:lciszewski27/tuitone@0.1.6    # pin a version instead of tracking latest
 tuitone
 ```
 
