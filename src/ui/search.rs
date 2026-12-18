@@ -57,16 +57,20 @@ fn search_prompt(app: &crate::app::App, width: u16) -> Line<'static> {
     let label = truncate_text(&label, label_budget);
     let mut spans = vec![Span::styled(
         " / ",
-        Style::default().fg(if app.input_mode { ACCENT } else { DIM }),
+        Style::default().fg(if app.input_mode {
+            ACCENT.into()
+        } else {
+            DIM.into()
+        }),
     )];
-    let label_style = Style::default().fg(if placeholder { DIM } else { TEXT });
+    let label_style = Style::default().fg(if placeholder { DIM.into() } else { TEXT.into() });
     if app.input_mode {
         // Draw the cursor block at the actual editing position.
         let at = app.query_cursor.min(label.chars().count());
         let before: String = label.chars().take(at).collect();
         let after: String = label.chars().skip(at).collect();
         spans.push(Span::styled(before, label_style));
-        spans.push(Span::styled("▌", Style::default().fg(WARN)));
+        spans.push(Span::styled("▌", Style::default().fg(WARN.into())));
         spans.push(Span::styled(after, label_style));
     } else {
         spans.push(Span::styled(label, label_style));
@@ -159,15 +163,15 @@ fn draw_tab_bar(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
     let mut spans: Vec<Span> = Vec::new();
     for (i, (name, count)) in tabs.iter().enumerate() {
         if i == active {
-            spans.push(pill(format!("{name} {count}"), ACCENT));
+            spans.push(pill(format!("{name} {count}"), ACCENT.into()));
         } else {
             spans.push(Span::styled(
                 format!(" {name} "),
-                Style::default().fg(SUBTEXT),
+                Style::default().fg(SUBTEXT.into()),
             ));
             spans.push(Span::styled(
                 format!("{count}"),
-                Style::default().fg(DIM).add_modifier(Modifier::BOLD),
+                Style::default().fg(DIM.into()).add_modifier(Modifier::BOLD),
             ));
         }
         spans.push(Span::raw("  "));
@@ -201,15 +205,17 @@ fn draw_results(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
                     selection_bar(sel),
                     Span::styled(
                         playing_glyph(app, cur),
-                        Style::default().fg(if cur { GOOD } else { DIM }),
+                        Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                     ),
                     Span::styled(
                         format!(" {:>2}  ", i + 1),
-                        Style::default().fg(if cur { GOOD } else { DIM }),
+                        Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                     ),
                     Span::styled(
                         t.title.clone(),
-                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(TEXT.into())
+                            .add_modifier(Modifier::BOLD),
                     ),
                     dim_span(" · "),
                     Span::styled(t.artist_line(), row_secondary_style(sel)),
@@ -218,7 +224,7 @@ fn draw_results(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
                     Some(d) => Line::from(right_aligned_duration(
                         spans,
                         &d,
-                        Style::default().fg(SUBTEXT),
+                        Style::default().fg(SUBTEXT.into()),
                         w,
                     )),
                     None => Line::from(spans),
@@ -235,10 +241,12 @@ fn draw_results(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
                 let sel = i == app.sel_album;
                 let mut spans = vec![
                     selection_bar(sel),
-                    Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
+                    Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM.into())),
                     Span::styled(
                         a.title.clone(),
-                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(TEXT.into())
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ];
                 let mut meta = a.artists.join(", ");
@@ -265,11 +273,13 @@ fn draw_results(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
                 items.push(
                     ListItem::new(Line::from(vec![
                         selection_bar(sel),
-                        Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
-                        Span::styled("○ ", Style::default().fg(ACCENT2)),
+                        Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM.into())),
+                        Span::styled("○ ", Style::default().fg(ACCENT2.into())),
                         Span::styled(
                             a.name.clone(),
-                            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(TEXT.into())
+                                .add_modifier(Modifier::BOLD),
                         ),
                     ]))
                     .style(row_style(sel, false)),
@@ -285,9 +295,9 @@ fn draw_results(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rec
                 let sel = i == app.sel_playlist;
                 let mut spans = vec![
                     selection_bar(sel),
-                    Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
-                    Span::styled("▤ ", Style::default().fg(ACCENT2)),
-                    Span::styled(p.title.clone(), Style::default().fg(TEXT)),
+                    Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM.into())),
+                    Span::styled("▤ ", Style::default().fg(ACCENT2.into())),
+                    Span::styled(p.title.clone(), Style::default().fg(TEXT.into())),
                 ];
                 let mut meta: Vec<String> = Vec::new();
                 if let Some(a) = p.author.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -356,7 +366,10 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
             let style = row_style(on, false);
             ListItem::new(Line::from(vec![
                 selection_bar(on),
-                Span::styled(if on { " › " } else { "   " }, Style::default().fg(ACCENT)),
+                Span::styled(
+                    if on { " › " } else { "   " },
+                    Style::default().fg(ACCENT.into()),
+                ),
                 Span::styled(q.clone(), style.add_modifier(Modifier::BOLD)),
             ]))
             .style(style)
@@ -420,15 +433,17 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
                 selection_bar(on),
                 Span::styled(
                     playing_glyph(app, cur),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     format!(" {:>2}  ", i + 1),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(t.artist_line(), row_secondary_style(on)),
@@ -437,7 +452,7 @@ fn draw_discover(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Re
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     picks_inner.width as usize,
                 )),
                 None => Line::from(spans),
@@ -481,7 +496,7 @@ fn draw_suggestions(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
         let line = if i < query_count {
             Line::from(vec![
                 selection_bar(on),
-                Span::styled(" › ", Style::default().fg(ACCENT2)),
+                Span::styled(" › ", Style::default().fg(ACCENT2.into())),
                 Span::styled(
                     app.suggestions.queries[i].clone(),
                     style.add_modifier(Modifier::BOLD),
@@ -499,24 +514,28 @@ fn draw_suggestions(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
                 Some(d) => Line::from(right_aligned_duration(
                     vec![
                         selection_bar(on),
-                        Span::styled(format!(" {slot} "), Style::default().fg(GOOD)),
+                        Span::styled(format!(" {slot} "), Style::default().fg(GOOD.into())),
                         Span::styled(
                             t.title.clone(),
-                            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(TEXT.into())
+                                .add_modifier(Modifier::BOLD),
                         ),
                         dim_span(" · "),
                         Span::styled(t.artist_line(), row_secondary_style(on)),
                     ],
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     inner.width as usize,
                 )),
                 None => Line::from(vec![
                     selection_bar(on),
-                    Span::styled(format!(" {slot} "), Style::default().fg(GOOD)),
+                    Span::styled(format!(" {slot} "), Style::default().fg(GOOD.into())),
                     Span::styled(
                         t.title.clone(),
-                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(TEXT.into())
+                            .add_modifier(Modifier::BOLD),
                     ),
                     dim_span(" · "),
                     Span::styled(t.artist_line(), row_secondary_style(on)),
@@ -565,7 +584,7 @@ fn draw_search_preview(f: &mut Frame, app: &crate::app::App, area: ratatui::layo
     if has_image {
         // Clear the graphics surface first (images bypass the cell diff).
         f.render_widget(
-            ratatui::widgets::Block::default().style(Style::default().bg(PANEL)),
+            ratatui::widgets::Block::default().style(Style::default().bg(PANEL.into())),
             rows[0],
         );
         if let Ok(mut slot) = app.preview.lock() {
@@ -581,11 +600,13 @@ fn draw_search_preview(f: &mut Frame, app: &crate::app::App, area: ratatui::layo
 
     let tw = rows[1].width as usize;
     let mut meta: Vec<Line> = vec![
-        Line::from(pill(kind, ACCENT2)),
+        Line::from(pill(kind, ACCENT2.into())),
         Line::from(""),
         Line::from(Span::styled(
             truncate_text(&title, tw),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(TEXT.into())
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
     ];
@@ -601,10 +622,10 @@ fn draw_search_preview(f: &mut Frame, app: &crate::app::App, area: ratatui::layo
         }
         if let Some((label, value)) = l.split_once(": ") {
             meta.push(Line::from(vec![
-                Span::styled(format!("{label:<9}"), Style::default().fg(DIM)),
+                Span::styled(format!("{label:<9}"), Style::default().fg(DIM.into())),
                 Span::styled(
                     truncate_text(value, tw.saturating_sub(9)),
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                 ),
             ]));
         } else {

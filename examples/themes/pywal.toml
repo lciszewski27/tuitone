@@ -1,0 +1,22 @@
+# Pywal template.
+# Copy to ~/.config/wal/templates/tuitone.toml and run `wal -R` (or
+# `wal -i wallpaper.png`). Pywal writes ~/.cache/wal/tuitone.toml; copy or
+# symlink that into ~/.config/tuitone/themes/pywal.toml.
+# See examples/themes/README.md for a one-liner.
+
+[pywal]
+label = "Pywal"
+bg = "{background}"
+mantle = "{color0}"
+panel = "{color0}"
+surface = "{color8}"
+border = "{color8}"
+text = "{foreground}"
+subtext = "{color7}"
+dim = "{color8}"
+accent = "{color4}"
+accent2 = "{color5}"
+good = "{color2}"
+warn = "{color3}"
+pink = "{color1}"
+sel_bg = "{color8}"

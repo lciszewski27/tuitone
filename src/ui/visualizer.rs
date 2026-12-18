@@ -20,9 +20,9 @@ pub(super) fn spectrum_color(amp: f64) -> Color {
             _ => (255, 255, 255),
         }
     }
-    let low = rgb(GOOD);
-    let mid = rgb(ACCENT);
-    let high = rgb(PINK);
+    let low = rgb(GOOD.into());
+    let mid = rgb(ACCENT.into());
+    let high = rgb(PINK.into());
     let a = amp.clamp(0.0, 1.0);
     let (from, to, t) = if a < 0.5 {
         (low, mid, a / 0.5)
@@ -146,7 +146,7 @@ fn spectrum_rows(vals: &[f64], h: usize) -> Vec<Line<'static>> {
             let (ch, color): (&'static str, Color) = if *v >= upper {
                 ("█", spectrum_color(upper))
             } else if *v <= lower {
-                (" ", DIM)
+                (" ", DIM.into())
             } else {
                 let frac = ((*v - lower) / cell).clamp(0.0, 1.0);
                 let level = (frac * 8.0).round().clamp(1.0, 7.0) as usize;
@@ -174,7 +174,9 @@ pub(super) fn square_placeholder(width: usize, height: usize, label: &str) -> Ve
     }
     rows.push(Line::from(vec![Span::styled(
         format!("{}{text}", " ".repeat(pad_x)),
-        Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(ACCENT2.into())
+            .add_modifier(Modifier::BOLD),
     )]));
     rows
 }
@@ -182,12 +184,14 @@ pub(super) fn square_placeholder(width: usize, height: usize, label: &str) -> Ve
 /// Link styling for clickable credit labels (accent + underline).
 fn link_style() -> Style {
     Style::default()
-        .fg(ACCENT)
+        .fg(ACCENT.into())
         .add_modifier(Modifier::ITALIC | Modifier::UNDERLINED)
 }
 
 fn dim_credit_style() -> Style {
-    Style::default().fg(DIM).add_modifier(Modifier::ITALIC)
+    Style::default()
+        .fg(DIM.into())
+        .add_modifier(Modifier::ITALIC)
 }
 
 /// Styled credit label: the contextual prefix stays quiet, the clickable
@@ -334,9 +338,9 @@ pub(super) fn draw_synced_lyrics(
             let distance = i.abs_diff(cur);
             let past = i < cur;
             let far_style = if past || distance > 3 {
-                Style::default().fg(DIM)
+                Style::default().fg(DIM.into())
             } else {
-                Style::default().fg(SUBTEXT)
+                Style::default().fg(SUBTEXT.into())
             };
             if l.credit {
                 // Attribution rows (blank separator + Unison credit):
@@ -369,12 +373,14 @@ pub(super) fn draw_synced_lyrics(
                         if cur_w {
                             Style::default()
                                 .fg(Color::Black)
-                                .bg(ACCENT)
+                                .bg(ACCENT.into())
                                 .add_modifier(Modifier::BOLD)
                         } else if sung {
-                            Style::default().fg(GOOD)
+                            Style::default().fg(GOOD.into())
                         } else {
-                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(ACCENT.into())
+                                .add_modifier(Modifier::BOLD)
                         },
                     ));
                     spans.push(Span::raw(" "));
@@ -384,14 +390,18 @@ pub(super) fn draw_synced_lyrics(
                     if !b.is_empty() && rows.len() < view_h {
                         rows.push(Line::from(vec![Span::styled(
                             truncate_text(&format!("♪ {b}"), max_w),
-                            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                            Style::default()
+                                .fg(DIM.into())
+                                .add_modifier(Modifier::ITALIC),
                         )]));
                     }
                 }
             } else if is_cur {
                 rows.push(Line::from(Span::styled(
                     truncate_text(&l.text, max_w),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(ACCENT.into())
+                        .add_modifier(Modifier::BOLD),
                 )));
             } else {
                 rows.push(Line::from(Span::styled(
@@ -431,7 +441,12 @@ pub(super) fn draw_synced_lyrics(
         let body = crate::lyrics::display_body(l, &app.lyrics_lines);
         let mut rows: Vec<Line> = body
             .lines()
-            .map(|s| Line::from(Span::styled(s.to_string(), Style::default().fg(TEXT))))
+            .map(|s| {
+                Line::from(Span::styled(
+                    s.to_string(),
+                    Style::default().fg(TEXT.into()),
+                ))
+            })
             .collect();
         if rows.is_empty() {
             rows.push(Line::from(dim_span("Lyrics are empty.")));
@@ -574,9 +589,11 @@ pub(super) fn draw_lyrics_overlay(f: &mut Frame, app: &crate::app::App) {
             crate::lyrics::source_label(cand)
         );
         let style = if selected {
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(ACCENT.into())
+                .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(TEXT)
+            Style::default().fg(TEXT.into())
         };
         lines.push(Line::from(Span::styled(
             truncate_text(&header, width.saturating_sub(4) as usize),
@@ -588,9 +605,9 @@ pub(super) fn draw_lyrics_overlay(f: &mut Frame, app: &crate::app::App) {
                     break;
                 }
                 let pstyle = if selected {
-                    Style::default().fg(TEXT)
+                    Style::default().fg(TEXT.into())
                 } else {
-                    Style::default().fg(DIM)
+                    Style::default().fg(DIM.into())
                 };
                 lines.push(Line::from(Span::styled(
                     truncate_text(&format!("    {text}"), width.saturating_sub(4) as usize),
@@ -707,9 +724,9 @@ mod tests {
     #[test]
     fn spectrum_color_scales_from_green_to_pink() {
         // Endpoints are the theme colors; midpoints interpolate.
-        assert_eq!(spectrum_color(1.0), PINK);
-        assert_eq!(spectrum_color(0.0), GOOD);
-        assert_eq!(spectrum_color(0.5), ACCENT);
+        assert_eq!(spectrum_color(1.0), Color::from(PINK));
+        assert_eq!(spectrum_color(0.0), Color::from(GOOD));
+        assert_eq!(spectrum_color(0.5), Color::from(ACCENT));
         // Monotonic toward pink: red rises with amplitude.
         let red = |a: f64| match spectrum_color(a) {
             Color::Rgb(r, _, _) => r,

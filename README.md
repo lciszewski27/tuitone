@@ -241,7 +241,7 @@ See [MODULES.md](MODULES.md) for the full authoring guide and [modules/example/]
 | Layer | Choice |
 |---|---|
 | Language | Rust 1.95+ |
-| UI | ratatui + crossterm (Catppuccin Mocha theme, one module per screen) |
+| UI | ratatui + crossterm (9 built-in themes + custom themes in `~/.config/tuitone/themes/`, one module per screen) |
 | Playback | embedded libmpv (`libmpv2` bindings) on a dedicated thread, Tokio channels + property-observer events, `config=no` for determinism |
 | Streaming | InnerTube multi-client (VISIONOS → ANDROID_VR → ANDROID_MUSIC → WEB_REMIX+decipher → TVHTML5_SIMPLY → yt-dlp), ArchiveTune-style |
 | Modules | QuickJS (rquickjs) with sandboxed host APIs |
@@ -324,12 +324,30 @@ spectrum adds a background decode thread only while a stream plays.
 ## 📁 Files & configuration
 
 - Config: `~/.config/tuitone/config.toml` (`%APPDATA%\tuitone\tuitone\config.toml` on Windows; created on first run, only rewritten on exit when setting changes were made — hand edits and typos are preserved)
+- Themes: `~/.config/tuitone/themes/*.toml` (custom palettes, any number of files; alongside the config directory on Windows; pick them in Settings → Theme, or set `[ui] theme` in `config.toml`)
 - Modules: `~/.local/share/tuitone/modules/*.arch` (+ `<id>.settings.json` for credentials)
 - Favorites: `~/.local/share/tuitone/liked.json`
 - Session: `~/.local/share/tuitone/session.json` (current track, queue + position, volume, modules on/off — restored on launch, opens on Now Playing)
 - Search history: `~/.local/share/tuitone/search_history.json` (recent searches on the empty search screen)
 - Listening history: `~/.local/share/tuitone/history.json` (local "Recently played"; synced to YouTube Music when signed in — check with `tuitone history [--remote]` or Library → `r`)
-- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/repeat/shuffle/seek_step_secs/volume_step`, `[ui] show_lyrics_pane`, `[spectrum] enabled`, `[media] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
+- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/repeat/shuffle/seek_step_secs/volume_step`, `[ui] show_lyrics_pane/theme`, `[spectrum] enabled`, `[media] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
+
+### Themes
+
+Built in: **Tokyo Night** (default), **Catppuccin Mocha**, **Catppuccin Latte**, **Rosé Pine**, **Rosé Pine Moon**, **Rosé Pine Dawn**, **Gruvbox Dark**, **Nord**, **Dracula**. In **Settings → Theme**, `Enter` opens the picker (arrow keys move, `Enter` applies, `Esc` closes) and `←/→` cycles directly; the selection persists as `[ui] theme` in `config.toml`.
+
+Custom themes are TOML tables placed in `~/.config/tuitone/themes/*.toml` (several files and several themes per file are welcome; a single `themes.toml` also works). Colours are `#RRGGBB`/`#RGB`; omitted keys inherit from `extends` (default `tokyo-night`). Example:
+
+```toml
+# ~/.config/tuitone/themes/plain.toml
+[my-theme]
+label = "My Theme"
+extends = "rose-pine"
+accent = "#6cb6ff"
+accent2 = "#b48ead"
+```
+
+Drop-in generator examples live in [examples/themes](examples/themes/): `plain.toml`, `pywal.toml`, `matugen.toml`, `wallust.toml` and `base16.toml`, with a key reference and setup notes in [examples/themes/README.md](examples/themes/README.md).
 
 ## 📊 Status & known gaps
 

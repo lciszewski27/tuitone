@@ -79,9 +79,9 @@ fn draw_hero(f: &mut Frame, app: &crate::app::App, area: Rect, wide: bool) {
         _ => 0.0,
     };
     let (state_label, state_c) = match app.player.state {
-        crate::player::PlayState::Playing => ("PLAYING", GOOD),
-        crate::player::PlayState::Paused => ("PAUSED", WARN),
-        crate::player::PlayState::Stopped => ("STOPPED", DIM),
+        crate::player::PlayState::Playing => ("PLAYING", GOOD.into()),
+        crate::player::PlayState::Paused => ("PAUSED", WARN.into()),
+        crate::player::PlayState::Stopped => ("STOPPED", DIM.into()),
     };
 
     let (artist, album) = match &app.current {
@@ -101,17 +101,19 @@ fn draw_hero(f: &mut Frame, app: &crate::app::App, area: Rect, wide: bool) {
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
             truncate_text(&title, w),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(TEXT.into())
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
             truncate_text(&artist, w),
-            Style::default().fg(SUBTEXT),
+            Style::default().fg(SUBTEXT.into()),
         )),
     ];
     if inner.height >= 4 {
         let mut meta: Vec<Span> = Vec::new();
         if let Some(album) = album {
-            meta.push(Span::styled(album, Style::default().fg(ACCENT2)));
+            meta.push(Span::styled(album, Style::default().fg(ACCENT2.into())));
         }
         if wide && inner.height >= 5 {
             if let Some(d) = dur {
@@ -131,17 +133,22 @@ fn draw_hero(f: &mut Frame, app: &crate::app::App, area: Rect, wide: bool) {
     let bar_w = w.saturating_sub(pos_s.len() + dur_s.len() + 3).max(6);
     let mut progress = vec![Span::styled(
         format!("{pos_s} "),
-        Style::default().fg(SUBTEXT),
+        Style::default().fg(SUBTEXT.into()),
     )];
     progress.extend(progress_bar(ratio, bar_w));
-    progress.push(Span::styled(format!(" {dur_s}"), Style::default().fg(DIM)));
+    progress.push(Span::styled(
+        format!(" {dur_s}"),
+        Style::default().fg(DIM.into()),
+    ));
     lines.push(Line::from(progress));
     if wide && inner.height >= 6 {
         let mut state = vec![pill(state_label, state_c)];
         if let Some(info) = app.current_info.as_deref().filter(|s| !s.is_empty()) {
             state.push(Span::styled(
                 format!("  {info}"),
-                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(DIM.into())
+                    .add_modifier(Modifier::ITALIC),
             ));
         }
         lines.push(Line::from(truncate_spans(state, w)));
@@ -180,7 +187,10 @@ fn draw_hero(f: &mut Frame, app: &crate::app::App, area: Rect, wide: bool) {
         let canvas_ready = app.canvas_active();
         let has_cover = app.cover.lock().map(|s| s.proto.is_some()).unwrap_or(false);
         if (canvas_ready || has_cover) && art.width >= 4 && art.height >= 2 {
-            f.render_widget(Block::default().style(Style::default().bg(PANEL)), art);
+            f.render_widget(
+                Block::default().style(Style::default().bg(PANEL.into())),
+                art,
+            );
             if canvas_ready {
                 if let Ok(mut slot) = app.canvas.lock() {
                     crate::cover::render_cover(f, art, slot.proto.as_mut());
@@ -192,8 +202,8 @@ fn draw_hero(f: &mut Frame, app: &crate::app::App, area: Rect, wide: bool) {
             let tile = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BORDER))
-                .style(Style::default().bg(PANEL));
+                .border_style(Style::default().fg(BORDER.into()))
+                .style(Style::default().bg(PANEL.into()));
             let tile_inner = tile.inner(art);
             f.render_widget(tile, art);
             let hint = if tile_inner.width >= 24 {

@@ -12,7 +12,7 @@ mod player;
 mod queue;
 mod search;
 mod settings;
-mod theme;
+pub(crate) mod theme;
 mod visualizer;
 
 use ratatui::{
@@ -35,11 +35,21 @@ use search::draw_search;
 use settings::{draw_help, draw_settings};
 
 pub fn draw(f: &mut Frame, app: &crate::app::App) {
+    // The Settings theme picker only updates config state; sync the
+    // process-wide palette here so the change lands before this frame.
+    let palette = app
+        .themes
+        .find(&app.cfg.ui.theme)
+        .map(|e| e.palette)
+        .unwrap_or_else(|| app.themes.default_entry().palette);
+    if theme::active_palette() != palette {
+        theme::set_active_palette(palette);
+    }
     // Links from the previous frame are stale; widgets re-register the
     // ones they actually draw (and keep visible) below.
     app.clear_click_targets();
     f.render_widget(
-        Block::default().style(Style::default().bg(BG).fg(TEXT)),
+        Block::default().style(Style::default().bg(BG.into()).fg(TEXT.into())),
         f.area(),
     );
     let root = Layout::default()
@@ -70,6 +80,10 @@ pub fn draw(f: &mut Frame, app: &crate::app::App) {
     if app.lyrics_overlay {
         app.clear_click_targets();
         visualizer::draw_lyrics_overlay(f, app);
+    }
+    if app.theme_overlay {
+        app.clear_click_targets();
+        settings::draw_theme_overlay(f, app);
     }
 }
 
@@ -356,12 +370,56 @@ mod tests {
         for y in 0..30u16 {
             for x in 0..109u16 {
                 let c = &buf[(x, y)];
-                if c.symbol() == "O" && buf[(x + 1, y)].symbol() == "N" && c.bg == GOOD {
+                if c.symbol() == "O"
+                    && buf[(x + 1, y)].symbol() == "N"
+                    && c.bg == ratatui::style::Color::from(GOOD)
+                {
                     found = true;
                 }
             }
         }
         assert!(found, "expected an ON pill with GOOD background");
+    }
+
+    #[tokio::test]
+    async fn settings_theme_row_is_visible_and_named() {
+        for (w, h) in [(110, 30), (70, 24)] {
+            let mut app = crate::app::App::new(crate::config::Config::default(), true)
+                .await
+                .unwrap();
+            app.screen = crate::app::Screen::Settings;
+            app.settings_sel = 13;
+            let buf = render_custom(&app, w, h).await;
+            let text = buffer_text(&buf, w, h);
+            assert!(
+                text.contains("Theme"),
+                "missing Theme row at {w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains("Tokyo Night"),
+                "missing current theme value at {w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains("9 themes"),
+                "missing theme count hint at {w}x{h}:\n{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn theme_overlay_lists_available_themes() {
+        let mut app = crate::app::App::new(crate::config::Config::default(), true)
+            .await
+            .unwrap();
+        app.screen = crate::app::Screen::Settings;
+        app.theme_overlay = true;
+        app.theme_sel = 1;
+        let buf = render_custom(&app, 110, 40).await;
+        let text = buffer_text(&buf, 110, 40);
+        assert!(text.contains("Tokyo Night"), "{text}");
+        assert!(text.contains("Catppuccin Mocha"), "{text}");
+        assert!(text.contains("Rosé Pine"), "{text}");
+        assert!(text.contains("Dracula"), "{text}");
     }
 
     #[tokio::test]

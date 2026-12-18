@@ -53,6 +53,12 @@ show_lyrics_pane = true
 show_queue = true
 # Animated storyboard canvas in the Now Playing cover pane.
 show_canvas = true
+# Colour theme: built-in key or a custom [table] from
+# ~/.config/tuitone/themes/*.toml (see examples/themes/ there for pywal,
+# matugen, wallust, base16 and plain examples).
+# Built-ins: tokyo-night (default), catppuccin-mocha, catppuccin-latte,
+# rose-pine, rose-pine-moon, rose-pine-dawn, gruvbox-dark, nord, dracula.
+theme = "tokyo-night"
 
 [network]
 timeout_secs = 20

@@ -101,7 +101,8 @@ src/
 
 `ui/` is split by concern, and the split is load-bearing:
 
-- `theme.rs` — palette consts (`pub(super)`), `card`, `card_hint`,
+- `theme.rs` — active palette handles (`pub(super)`), built-in themes +
+  `themes/` TOML loading, theme picker, `card`, `card_hint`,
   `truncate_text`, `truncate_spans`. **All styling lives here.**
 - `header.rs`, `search.rs`, `queue.rs`, `library.rs`, `settings.rs`, `now.rs` —
   one screen each, exporting a single `pub(super) fn draw_*`.

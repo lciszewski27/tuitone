@@ -49,6 +49,26 @@ impl App {
         if k.modifiers.contains(KeyModifiers::CONTROL) {
             return;
         }
+        // Theme picker popup (modal, opened from Settings → Theme).
+        if self.theme_overlay {
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => self.theme_overlay_move(1),
+                KeyCode::Up | KeyCode::Char('k') => self.theme_overlay_move(-1),
+                KeyCode::PageDown => self.theme_overlay_move(10),
+                KeyCode::PageUp => self.theme_overlay_move(-10),
+                KeyCode::Home | KeyCode::Char('g') => self.theme_sel = 0,
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.theme_sel = self.themes.len().saturating_sub(1);
+                }
+                KeyCode::Enter => self.theme_choose(self.theme_sel),
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.theme_overlay = false;
+                    self.status = format!("Theme: {}", self.themes.label(&self.cfg.ui.theme));
+                }
+                _ => {}
+            }
+            return;
+        }
         // Lyrics source chooser popup (modal, drawn over the screen):
         // ↑↓/j/k move, Enter applies, 1-9 quick-picks, Esc/q keeps the
         // current source and closes.
@@ -926,8 +946,53 @@ impl App {
                 );
                 self.config_dirty = true;
             }
+            13 => self.open_theme_picker(),
             _ => {}
         }
+    }
+
+    /// Open the Settings → Theme picker (Enter on the Theme row).
+    pub(super) fn open_theme_picker(&mut self) {
+        if self.themes.len() == 0 {
+            return;
+        }
+        self.theme_sel = self.themes.index_of(&self.cfg.ui.theme).unwrap_or(0);
+        self.theme_overlay = true;
+        self.status = "Themes — ↑↓ choose · Enter apply · Esc cancel".into();
+    }
+
+    pub(super) fn theme_overlay_move(&mut self, d: i32) {
+        let n = self.themes.len();
+        if n == 0 {
+            self.theme_sel = 0;
+            return;
+        }
+        self.theme_sel = ((self.theme_sel as i32 + d).rem_euclid(n as i32)) as usize;
+    }
+
+    /// Apply the theme highlighted in the picker (Enter); draw() picks the
+    /// new palette up on the next frame.
+    pub(super) fn theme_choose(&mut self, idx: usize) {
+        let Some(entry) = self.themes.entries().get(idx) else {
+            self.theme_overlay = false;
+            return;
+        };
+        let key = entry.key.clone();
+        let label = entry.label.clone();
+        self.cfg.ui.theme = key;
+        self.config_dirty = true;
+        self.theme_overlay = false;
+        self.status = format!("Theme: {label}");
+    }
+
+    /// Cycle to the next/previous theme (Settings ←/→). The choice
+    /// persists as `[ui] theme` in config.toml.
+    pub(super) fn cycle_theme(&mut self, delta: i32) {
+        let next = self.themes.next_key(&self.cfg.ui.theme, delta);
+        let label = self.themes.label(&next);
+        self.cfg.ui.theme = next;
+        self.config_dirty = true;
+        self.status = format!("Theme: {label}");
     }
 
     /// ←/→ on the Settings screen: change numeric steps (and cycle the
@@ -956,6 +1021,7 @@ impl App {
                 self.status = format!("Volume step: {}", self.cfg.player.volume_step);
                 self.config_dirty = true;
             }
+            13 => self.cycle_theme(delta),
             _ => {}
         }
     }

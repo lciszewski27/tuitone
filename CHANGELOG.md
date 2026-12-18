@@ -7,6 +7,17 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 ## [Unreleased]
 
 ### Added
+- Theme switching in Settings → Theme: **Tokyo Night** (default),
+  **Catppuccin Mocha**, **Catppuccin Latte**, **Rosé Pine**, **Rosé Pine
+  Moon**, **Rosé Pine Dawn**, **Gruvbox Dark**, **Nord** and **Dracula**.
+  Enter opens a picker with palette swatches, ←/→ cycles directly, and the
+  choice is saved as `[ui] theme` in `config.toml`. Custom themes are TOML
+  tables in `~/.config/tuitone/themes/*.toml` (multiple files/themes per
+  file; colours inherit from `extends`, default `tokyo-night`; broken files
+  are skipped with a log warning). The UI palette is now resolved at draw
+  time, so changes apply instantly across every screen. Examples for plain
+  hand-written themes, pywal, matugen, wallust and base16 are under
+  `examples/themes/`.
 - Linux releases ship as `tuitone-linux-x86_64.tar.gz` instead of a bare
   executable: a versioned top-level directory holding `bin/tuitone` plus
   the desktop entry, icon and docs under `share/`. The conventional

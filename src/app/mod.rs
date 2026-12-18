@@ -11,7 +11,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 /// Rows on the Settings screen (booleans + steppers).
-pub const SETTINGS_ROWS: usize = 13;
+pub const SETTINGS_ROWS: usize = 14;
 
 mod browse;
 mod keys;
@@ -132,6 +132,9 @@ pub struct App {
     pub lyrics_choice_previews: Vec<Vec<String>>,
     pub lyrics_choice_sel: usize,
     pub lyrics_overlay: bool,
+    /// Theme picker popup opened from Settings → Theme (Enter).
+    pub theme_overlay: bool,
+    pub theme_sel: usize,
     /// A lyrics fetch for the current track is in flight (the lyrics
     /// pane animates a "fetching…" indicator meanwhile).
     pub lyrics_pending: bool,
@@ -223,8 +226,10 @@ pub struct App {
     more_rx: tokio::sync::mpsc::UnboundedReceiver<MoreMsg>,
     more_inflight: [bool; 4],
     search_gen: u64,
-    /// Settings screen cursor.
+    /// Selected row in the Settings options pane.
     pub settings_sel: usize,
+    /// Built-in themes + custom ones loaded from `themes.toml`.
+    pub themes: crate::ui::theme::ThemeBook,
     /// Which Settings pane owns the keyboard (options list or module list).
     pub settings_focus: SettingsFocus,
     /// Cursor in the Settings → Modules list.
@@ -621,6 +626,39 @@ impl App {
         } else {
             None
         };
+        // Themes: built-ins plus user themes from `themes/` beside the
+        // config file (several `*.toml` files, or a single `themes.toml`).
+        // A broken file is logged and skipped; an unknown selected key
+        // falls back to Tokyo Night with a status note.
+        let themes_dir = cfg
+            .config_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.to_path_buf())
+            .unwrap_or_else(crate::config::config_dir);
+        let mut theme_sources = vec![themes_dir.join("themes")];
+        let legacy = themes_dir.join("themes.toml");
+        if legacy.is_file() {
+            theme_sources.push(legacy);
+        }
+        let (themes, themes_warning) = crate::ui::theme::ThemeBook::load(&theme_sources);
+        if let Some(warning) = themes_warning {
+            tracing::warn!("themes file ignored ({warning})");
+        }
+        let active_palette = if let Some(entry) = themes.find(&cfg.ui.theme) {
+            entry.palette
+        } else {
+            let fallback = themes.default_entry();
+            let (key, label, palette) = (
+                fallback.key.clone(),
+                fallback.label.clone(),
+                fallback.palette,
+            );
+            resume_note = format!("Theme '{}' not found — using {label}", cfg.ui.theme);
+            cfg.ui.theme = key;
+            palette
+        };
+        crate::ui::theme::set_active_palette(active_palette);
         let app = Self {
             cfg,
             provider,
@@ -653,6 +691,8 @@ impl App {
             lyrics_choice_previews: Vec::new(),
             lyrics_choice_sel: 0,
             lyrics_overlay: false,
+            theme_overlay: false,
+            theme_sel: 0,
             lyrics_pending: false,
             status: resume_note,
             use_modules: session.use_modules,
@@ -709,6 +749,7 @@ impl App {
             search_gen: 0,
             help_scroll: 0,
             settings_sel: 0,
+            themes,
             settings_focus: SettingsFocus::Options,
             module_sel: 0,
             autoplay_guard: false,
@@ -1821,6 +1862,31 @@ mod tests {
             app.advance_plan(true),
             super::playback::Advance::ReplayAt(0)
         );
+    }
+
+    #[tokio::test]
+    async fn theme_picker_and_cycle_update_settings() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.screen = Screen::Settings;
+        app.settings_sel = 13;
+        assert_eq!(app.cfg.ui.theme, "tokyo-night");
+
+        // Enter on the Theme row opens the picker at the current theme.
+        app.activate_setting();
+        assert!(app.theme_overlay);
+        assert_eq!(app.theme_sel, 0);
+        app.theme_overlay_move(1);
+        app.theme_choose(app.theme_sel);
+        assert!(!app.theme_overlay);
+        assert_eq!(app.cfg.ui.theme, "catppuccin-mocha");
+        assert!(app.config_dirty);
+        assert!(app.status.contains("Catppuccin Mocha"), "{}", app.status);
+
+        // ←/→ on the row cycles without opening the picker.
+        app.adjust_setting(-1);
+        assert_eq!(app.cfg.ui.theme, "tokyo-night");
+        assert!(!app.theme_overlay);
+        assert!(app.status.contains("Tokyo Night"), "{}", app.status);
     }
 
     #[tokio::test]

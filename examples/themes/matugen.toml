@@ -1,0 +1,26 @@
+# Matugen template (Tera syntax).
+# Add to ~/.config/matugen/config.toml:
+#
+#   [templates.tuitone]
+#   input_path = "/path/to/tuitone/examples/themes/matugen.toml"
+#   output_path = "~/.config/tuitone/themes/matugen.toml"
+#
+# Then `matugen color hex "#ff8800"` (or `matugen image wallpaper.png`)
+# regenerates the theme file automatically.
+
+[matugen]
+label = "Matugen"
+bg = "{{colors.surface.default.hex}}"
+mantle = "{{colors.surface_container_lowest.default.hex}}"
+panel = "{{colors.surface_container_low.default.hex}}"
+surface = "{{colors.surface_container_high.default.hex}}"
+border = "{{colors.outline_variant.default.hex}}"
+text = "{{colors.on_surface.default.hex}}"
+subtext = "{{colors.on_surface_variant.default.hex}}"
+dim = "{{colors.outline.default.hex}}"
+accent = "{{colors.primary.default.hex}}"
+accent2 = "{{colors.tertiary.default.hex}}"
+good = "{{colors.secondary.default.hex}}"
+warn = "{{colors.tertiary_container.default.hex}}"
+pink = "{{colors.error.default.hex}}"
+sel_bg = "{{colors.secondary_container.default.hex}}"

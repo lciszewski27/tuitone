@@ -2,10 +2,13 @@
 //!
 //! Everything visual lives here. Screens compose these primitives instead
 //! of hard-coding colours or border styles, so the whole app re-themes from
-//! one file. The look is "quiet chrome, loud content": dark neutral panels,
-//! one blue accent, one violet secondary, and green/amber/red reserved for
-//! state.
+//! one place. Built-in themes (Tokyo Night, Catppuccin, Rosé Pine, Gruvbox,
+//! Nord, Dracula) and user themes from `themes.toml` feed the process-wide
+//! active [`Palette`]; the colour handles below (`BG`, `TEXT`, `ACCENT`, …)
+//! resolve against it at draw time, so switching themes in Settings
+//! re-colours the whole UI on the next frame.
 
+use anyhow::{bail, Context, Result};
 use ratatui::{
     layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
@@ -13,25 +16,551 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Padding, Paragraph},
     Frame,
 };
+use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
 
-// ---------- palette (Tokyo Night inspired) ----------
-pub(super) const BG: Color = Color::Rgb(26, 27, 38);
-pub(super) const MANTLE: Color = Color::Rgb(22, 22, 30);
-/// Slightly raised card surface (one step above [`BG`]).
-pub(super) const PANEL: Color = Color::Rgb(31, 34, 50);
-/// Chips, key badges, meters.
-pub(super) const SURFACE: Color = Color::Rgb(41, 46, 66);
-/// Unfocused card border: visible, but never competing with content.
-pub(super) const BORDER: Color = Color::Rgb(52, 59, 88);
-pub(super) const TEXT: Color = Color::Rgb(192, 202, 245);
-pub(super) const SUBTEXT: Color = Color::Rgb(169, 177, 214);
-pub(super) const DIM: Color = Color::Rgb(122, 130, 163);
-pub(super) const ACCENT: Color = Color::Rgb(122, 162, 247);
-pub(super) const ACCENT2: Color = Color::Rgb(187, 154, 247);
-pub(super) const GOOD: Color = Color::Rgb(158, 206, 106);
-pub(super) const WARN: Color = Color::Rgb(224, 175, 104);
-pub(super) const PINK: Color = Color::Rgb(247, 118, 142);
-pub(super) const SEL_BG: Color = Color::Rgb(41, 52, 87);
+// ---------- palettes ----------
+
+const fn rgb_hex(hex: u32) -> Color {
+    Color::Rgb(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    )
+}
+
+/// Complete colour palette for one theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Palette {
+    pub(crate) bg: Color,
+    pub(crate) mantle: Color,
+    pub(crate) panel: Color,
+    pub(crate) surface: Color,
+    pub(crate) border: Color,
+    pub(crate) text: Color,
+    pub(crate) subtext: Color,
+    pub(crate) dim: Color,
+    pub(crate) accent: Color,
+    pub(crate) accent2: Color,
+    pub(crate) good: Color,
+    pub(crate) warn: Color,
+    pub(crate) pink: Color,
+    pub(crate) sel_bg: Color,
+}
+
+impl Palette {
+    fn slot_mut(&mut self, name: &str) -> Option<&mut Color> {
+        Some(match name {
+            "bg" => &mut self.bg,
+            "mantle" => &mut self.mantle,
+            "panel" => &mut self.panel,
+            "surface" => &mut self.surface,
+            "border" => &mut self.border,
+            "text" => &mut self.text,
+            "subtext" => &mut self.subtext,
+            "dim" => &mut self.dim,
+            "accent" => &mut self.accent,
+            "accent2" => &mut self.accent2,
+            "good" => &mut self.good,
+            "warn" => &mut self.warn,
+            "pink" => &mut self.pink,
+            "sel_bg" => &mut self.sel_bg,
+            _ => return None,
+        })
+    }
+}
+
+const TOKYO_NIGHT: Palette = Palette {
+    bg: rgb_hex(0x1a1b26),
+    mantle: rgb_hex(0x16161e),
+    panel: rgb_hex(0x1f2232),
+    surface: rgb_hex(0x292e42),
+    border: rgb_hex(0x343b58),
+    text: rgb_hex(0xc0caf5),
+    subtext: rgb_hex(0xa9b1d6),
+    dim: rgb_hex(0x7a82a3),
+    accent: rgb_hex(0x7aa2f7),
+    accent2: rgb_hex(0xbb9af7),
+    good: rgb_hex(0x9ece6a),
+    warn: rgb_hex(0xe0af68),
+    pink: rgb_hex(0xf7768e),
+    sel_bg: rgb_hex(0x293457),
+};
+
+const CATPPUCCIN_MOCHA: Palette = Palette {
+    bg: rgb_hex(0x1e1e2e),
+    mantle: rgb_hex(0x181825),
+    panel: rgb_hex(0x24273a),
+    surface: rgb_hex(0x45475a),
+    border: rgb_hex(0x585b70),
+    text: rgb_hex(0xcdd6f4),
+    subtext: rgb_hex(0xbac2de),
+    dim: rgb_hex(0x7f849c),
+    accent: rgb_hex(0x89b4fa),
+    accent2: rgb_hex(0xcba6f7),
+    good: rgb_hex(0xa6e3a1),
+    warn: rgb_hex(0xf9e2af),
+    pink: rgb_hex(0xf38ba8),
+    sel_bg: rgb_hex(0x313244),
+};
+
+const CATPPUCCIN_LATTE: Palette = Palette {
+    bg: rgb_hex(0xeff1f5),
+    mantle: rgb_hex(0xe6e9ef),
+    panel: rgb_hex(0xf7f8fb),
+    surface: rgb_hex(0xdce0e8),
+    border: rgb_hex(0xbcc0cc),
+    text: rgb_hex(0x4c4f69),
+    subtext: rgb_hex(0x5c5f77),
+    dim: rgb_hex(0x8c8fa1),
+    accent: rgb_hex(0x1e66f5),
+    accent2: rgb_hex(0x8839ef),
+    good: rgb_hex(0x40a02b),
+    warn: rgb_hex(0xdf8e1d),
+    pink: rgb_hex(0xd20f39),
+    sel_bg: rgb_hex(0xccd0da),
+};
+
+const ROSE_PINE: Palette = Palette {
+    bg: rgb_hex(0x191724),
+    mantle: rgb_hex(0x16141f),
+    panel: rgb_hex(0x1f1d2e),
+    surface: rgb_hex(0x26233a),
+    border: rgb_hex(0x403d52),
+    text: rgb_hex(0xe0def4),
+    subtext: rgb_hex(0x908caa),
+    dim: rgb_hex(0x6e6a86),
+    accent: rgb_hex(0xc4a7e7),
+    accent2: rgb_hex(0xebbcba),
+    good: rgb_hex(0x9ccfd8),
+    warn: rgb_hex(0xf6c177),
+    pink: rgb_hex(0xeb6f92),
+    sel_bg: rgb_hex(0x2a273f),
+};
+
+const ROSE_PINE_MOON: Palette = Palette {
+    bg: rgb_hex(0x232136),
+    mantle: rgb_hex(0x1f1d30),
+    panel: rgb_hex(0x2a273f),
+    surface: rgb_hex(0x393552),
+    border: rgb_hex(0x44415a),
+    text: rgb_hex(0xe0def4),
+    subtext: rgb_hex(0x908caa),
+    dim: rgb_hex(0x6e6a86),
+    accent: rgb_hex(0xc4a7e7),
+    accent2: rgb_hex(0xea9a97),
+    good: rgb_hex(0x9ccfd8),
+    warn: rgb_hex(0xf6c177),
+    pink: rgb_hex(0xeb6f92),
+    sel_bg: rgb_hex(0x393552),
+};
+
+const ROSE_PINE_DAWN: Palette = Palette {
+    bg: rgb_hex(0xfaf4ed),
+    mantle: rgb_hex(0xf4ede8),
+    panel: rgb_hex(0xfffaf3),
+    surface: rgb_hex(0xf2e9e1),
+    border: rgb_hex(0xdfdad9),
+    text: rgb_hex(0x575279),
+    subtext: rgb_hex(0x797593),
+    dim: rgb_hex(0x9893a5),
+    accent: rgb_hex(0x286983),
+    accent2: rgb_hex(0x907aa9),
+    good: rgb_hex(0x56949f),
+    warn: rgb_hex(0xea9d34),
+    pink: rgb_hex(0xb4637a),
+    sel_bg: rgb_hex(0xf2e9e1),
+};
+
+const GRUVBOX_DARK: Palette = Palette {
+    bg: rgb_hex(0x282828),
+    mantle: rgb_hex(0x1d2021),
+    panel: rgb_hex(0x32302f),
+    surface: rgb_hex(0x3c3836),
+    border: rgb_hex(0x504945),
+    text: rgb_hex(0xebdbb2),
+    subtext: rgb_hex(0xd5c4a1),
+    dim: rgb_hex(0x928374),
+    accent: rgb_hex(0x83a598),
+    accent2: rgb_hex(0xd3869b),
+    good: rgb_hex(0xb8bb26),
+    warn: rgb_hex(0xfabd2f),
+    pink: rgb_hex(0xfb4934),
+    sel_bg: rgb_hex(0x45403d),
+};
+
+const NORD: Palette = Palette {
+    bg: rgb_hex(0x2e3440),
+    mantle: rgb_hex(0x272c36),
+    panel: rgb_hex(0x3b4252),
+    surface: rgb_hex(0x434c5e),
+    border: rgb_hex(0x4c566a),
+    text: rgb_hex(0xeceff4),
+    subtext: rgb_hex(0xd8dee9),
+    dim: rgb_hex(0x7b88a1),
+    accent: rgb_hex(0x88c0d0),
+    accent2: rgb_hex(0xb48ead),
+    good: rgb_hex(0xa3be8c),
+    warn: rgb_hex(0xebcb8b),
+    pink: rgb_hex(0xbf616a),
+    sel_bg: rgb_hex(0x434c5e),
+};
+
+const DRACULA: Palette = Palette {
+    bg: rgb_hex(0x282a36),
+    mantle: rgb_hex(0x21222c),
+    panel: rgb_hex(0x343746),
+    surface: rgb_hex(0x44475a),
+    border: rgb_hex(0x6272a4),
+    text: rgb_hex(0xf8f8f2),
+    subtext: rgb_hex(0xcccac2),
+    dim: rgb_hex(0x8f95b2),
+    accent: rgb_hex(0xbd93f9),
+    accent2: rgb_hex(0xff79c6),
+    good: rgb_hex(0x50fa7b),
+    warn: rgb_hex(0xf1fa8c),
+    pink: rgb_hex(0xff5555),
+    sel_bg: rgb_hex(0x44475a),
+};
+
+/// Built-in themes in Settings-cycle order: (config key, display label, palette).
+const BUILTINS: &[(&str, &str, Palette)] = &[
+    ("tokyo-night", "Tokyo Night", TOKYO_NIGHT),
+    ("catppuccin-mocha", "Catppuccin Mocha", CATPPUCCIN_MOCHA),
+    ("catppuccin-latte", "Catppuccin Latte", CATPPUCCIN_LATTE),
+    ("rose-pine", "Rosé Pine", ROSE_PINE),
+    ("rose-pine-moon", "Rosé Pine Moon", ROSE_PINE_MOON),
+    ("rose-pine-dawn", "Rosé Pine Dawn", ROSE_PINE_DAWN),
+    ("gruvbox-dark", "Gruvbox Dark", GRUVBOX_DARK),
+    ("nord", "Nord", NORD),
+    ("dracula", "Dracula", DRACULA),
+];
+
+static ACTIVE: RwLock<Palette> = RwLock::new(TOKYO_NIGHT);
+
+/// Palette currently driving the UI.
+pub(crate) fn active_palette() -> Palette {
+    ACTIVE.read().map(|p| *p).unwrap_or(TOKYO_NIGHT)
+}
+
+/// Switch the whole UI to `palette` (takes effect on the next draw).
+pub(crate) fn set_active_palette(palette: Palette) {
+    if let Ok(mut active) = ACTIVE.write() {
+        *active = palette;
+    }
+}
+
+fn normalize_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace([' ', '_'], "-")
+}
+
+fn title_case_key(key: &str) -> String {
+    key.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+fn parse_hex_color(value: &str) -> Result<Color> {
+    let trimmed = value.trim();
+    let hex = trimmed
+        .strip_prefix('#')
+        .with_context(|| format!("color `{trimmed}` must start with #"))?;
+    let (r, g, b) = match hex.len() {
+        6 => (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ),
+        3 => {
+            let expand = |s: &str| u8::from_str_radix(s, 16).map(|v| v * 17);
+            (expand(&hex[0..1]), expand(&hex[1..2]), expand(&hex[2..3]))
+        }
+        _ => bail!("color `{trimmed}` must be #RRGGBB"),
+    };
+    Ok(Color::Rgb(
+        r.with_context(|| format!("invalid color `{trimmed}`"))?,
+        g.with_context(|| format!("invalid color `{trimmed}`"))?,
+        b.with_context(|| format!("invalid color `{trimmed}`"))?,
+    ))
+}
+
+/// One selectable theme (built-in or loaded from `themes.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThemeEntry {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) palette: Palette,
+}
+
+/// The built-in themes plus any user-defined ones from `themes.toml`.
+#[derive(Debug, Clone)]
+pub(crate) struct ThemeBook {
+    entries: Vec<ThemeEntry>,
+}
+
+impl ThemeBook {
+    pub(crate) fn builtins() -> Self {
+        Self {
+            entries: BUILTINS
+                .iter()
+                .map(|(key, label, palette)| ThemeEntry {
+                    key: (*key).to_string(),
+                    label: (*label).to_string(),
+                    palette: *palette,
+                })
+                .collect(),
+        }
+    }
+
+    /// Load user themes on top of the built-ins. A path may be a
+    /// `themes.toml` file or a directory of `*.toml` files (the config
+    /// directory's `themes/`); each file can define one or more theme
+    /// tables. Broken files are reported in the returned warning and
+    /// skipped, so a typo never stops the app from starting.
+    pub(crate) fn load(paths: &[std::path::PathBuf]) -> (Self, Option<String>) {
+        let mut book = Self::builtins();
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                match std::fs::read_dir(path) {
+                    Ok(rd) => {
+                        let mut found: Vec<std::path::PathBuf> = rd
+                            .flatten()
+                            .map(|entry| entry.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                            })
+                            .collect();
+                        found.sort();
+                        files.extend(found);
+                    }
+                    Err(e) => {
+                        warnings.push(format!("{}: cannot read directory: {e}", path.display()))
+                    }
+                }
+            } else if path.is_file() {
+                files.push(path.clone());
+            }
+        }
+        for file in files {
+            let result = std::fs::read_to_string(&file)
+                .context("cannot read file")
+                .and_then(|txt| book.merge_custom(&txt));
+            if let Err(e) = result {
+                warnings.push(format!("{}: {e:#}", file.display()));
+            }
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+        (book, warning)
+    }
+
+    fn merge_custom(&mut self, txt: &str) -> Result<()> {
+        let raw: toml::Table = toml::from_str(txt).context("invalid TOML")?;
+        let mut pending: BTreeMap<String, toml::Table> = BTreeMap::new();
+        for (name, value) in raw {
+            let key = normalize_key(&name);
+            if key.is_empty() {
+                bail!("theme name cannot be empty");
+            }
+            let toml::Value::Table(table) = value else {
+                bail!("theme `{name}` must be a [table] of colors");
+            };
+            if pending.contains_key(&key) {
+                bail!("duplicate theme `{name}`");
+            }
+            pending.insert(key, table);
+        }
+        let mut resolved: HashMap<String, Palette> = self
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.palette))
+            .collect();
+        let mut parsed: Vec<ThemeEntry> = Vec::new();
+        while !pending.is_empty() {
+            let mut progressed = false;
+            let keys: Vec<String> = pending.keys().cloned().collect();
+            for key in keys {
+                let Some(table) = pending.get(&key) else {
+                    continue;
+                };
+                let base_name =
+                    match table.get("extends") {
+                        Some(v) => normalize_key(v.as_str().with_context(|| {
+                            format!("theme `{key}`: `extends` must be a string")
+                        })?),
+                        None => "tokyo-night".to_string(),
+                    };
+                let Some(base) = resolved.get(&base_name).copied() else {
+                    if !pending.contains_key(&base_name) {
+                        bail!("theme `{key}`: unknown base theme `{base_name}`");
+                    }
+                    continue;
+                };
+                let mut palette = base;
+                let mut label: Option<String> = None;
+                for (field, value) in table {
+                    match field.as_str() {
+                        "extends" => {}
+                        "label" => {
+                            let s = value.as_str().with_context(|| {
+                                format!("theme `{key}`: `label` must be a string")
+                            })?;
+                            if !s.trim().is_empty() {
+                                label = Some(s.trim().to_string());
+                            }
+                        }
+                        field => {
+                            let Some(slot) = palette.slot_mut(field) else {
+                                bail!("theme `{key}`: unknown field `{field}`");
+                            };
+                            let s = value.as_str().with_context(|| {
+                                format!("theme `{key}`: `{field}` must be a '#RRGGBB' string")
+                            })?;
+                            *slot = parse_hex_color(s)
+                                .with_context(|| format!("theme `{key}` field `{field}`"))?;
+                        }
+                    }
+                }
+                let label = label.unwrap_or_else(|| title_case_key(&key));
+                parsed.push(ThemeEntry {
+                    key: key.clone(),
+                    label,
+                    palette,
+                });
+                resolved.insert(key.clone(), palette);
+                pending.remove(&key);
+                progressed = true;
+            }
+            if !progressed {
+                let unresolved: Vec<&str> = pending.keys().map(String::as_str).collect();
+                bail!(
+                    "unresolved or cyclic `extends` for: {}",
+                    unresolved.join(", ")
+                );
+            }
+        }
+        // Custom definitions may add a new theme or override a built-in
+        // (keeping the cycle order); add-ons come after the built-ins.
+        for entry in parsed {
+            if let Some(existing) = self.entries.iter_mut().find(|e| e.key == entry.key) {
+                *existing = entry;
+            } else {
+                self.entries.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn entries(&self) -> &[ThemeEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Option<&ThemeEntry> {
+        let key = normalize_key(name);
+        self.entries.iter().find(|e| e.key == key)
+    }
+
+    pub(crate) fn index_of(&self, name: &str) -> Option<usize> {
+        let key = normalize_key(name);
+        self.entries.iter().position(|e| e.key == key)
+    }
+
+    pub(crate) fn default_entry(&self) -> &ThemeEntry {
+        self.find("tokyo-night")
+            .or_else(|| self.entries.first())
+            .expect("at least one built-in theme")
+    }
+
+    pub(crate) fn label(&self, name: &str) -> String {
+        self.find(name)
+            .map(|e| e.label.clone())
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    /// Next/previous theme key in cycle order. An unknown/empty current
+    /// value starts from the default theme (first on `+`, last on `-`).
+    pub(crate) fn next_key(&self, current: &str, delta: i32) -> String {
+        if self.entries.is_empty() {
+            return "tokyo-night".to_string();
+        }
+        let n = self.entries.len() as i32;
+        let found = self
+            .find(current)
+            .and_then(|e| self.entries.iter().position(|x| x.key == e.key));
+        let idx = match found {
+            Some(i) => (i as i32 + delta).rem_euclid(n),
+            None if delta >= 0 => 0,
+            None => n - 1,
+        } as usize;
+        self.entries[idx].key.clone()
+    }
+}
+
+/// Marker for a palette slot, converted to the live [`Color`] wherever a
+/// `Style::fg`/`bg` (or `impl Into<Color>`) expects a colour. Keeping the
+/// existing `TEXT`/`ACCENT`/… names lets every screen stay palette-agnostic
+/// while the actual values come from the active theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ThemeColor(u8);
+
+pub(super) static BG: ThemeColor = ThemeColor(0);
+pub(super) static MANTLE: ThemeColor = ThemeColor(1);
+pub(super) static PANEL: ThemeColor = ThemeColor(2);
+pub(super) static SURFACE: ThemeColor = ThemeColor(3);
+pub(super) static BORDER: ThemeColor = ThemeColor(4);
+pub(super) static TEXT: ThemeColor = ThemeColor(5);
+pub(super) static SUBTEXT: ThemeColor = ThemeColor(6);
+pub(super) static DIM: ThemeColor = ThemeColor(7);
+pub(super) static ACCENT: ThemeColor = ThemeColor(8);
+pub(super) static ACCENT2: ThemeColor = ThemeColor(9);
+pub(super) static GOOD: ThemeColor = ThemeColor(10);
+pub(super) static WARN: ThemeColor = ThemeColor(11);
+pub(super) static PINK: ThemeColor = ThemeColor(12);
+pub(super) static SEL_BG: ThemeColor = ThemeColor(13);
+
+impl ThemeColor {
+    fn resolve(self, p: Palette) -> Color {
+        match self.0 {
+            0 => p.bg,
+            1 => p.mantle,
+            2 => p.panel,
+            3 => p.surface,
+            4 => p.border,
+            5 => p.text,
+            6 => p.subtext,
+            7 => p.dim,
+            8 => p.accent,
+            9 => p.accent2,
+            10 => p.good,
+            11 => p.warn,
+            12 => p.pink,
+            13 => p.sel_bg,
+            _ => p.text,
+        }
+    }
+}
+
+impl From<ThemeColor> for Color {
+    fn from(color: ThemeColor) -> Color {
+        color.resolve(active_palette())
+    }
+}
 
 // ---------- cards ----------
 
@@ -39,14 +568,18 @@ fn base_card(focused: bool) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if focused { ACCENT } else { BORDER }))
+        .border_style(Style::default().fg(if focused {
+            ACCENT.into()
+        } else {
+            BORDER.into()
+        }))
         .padding(Padding::horizontal(1))
-        .style(Style::default().bg(PANEL))
+        .style(Style::default().bg(PANEL.into()))
 }
 
 fn title_style(focused: bool) -> Style {
     Style::default()
-        .fg(if focused { TEXT } else { SUBTEXT })
+        .fg(if focused { TEXT.into() } else { SUBTEXT.into() })
         .add_modifier(Modifier::BOLD)
 }
 
@@ -82,7 +615,7 @@ pub(super) fn card_hint(
         if used + hint_w < inner_w {
             block = block.title_top(Line::from(Span::styled(
                 format!(" {hint} "),
-                Style::default().fg(DIM),
+                Style::default().fg(DIM.into()),
             )));
         }
     }
@@ -92,7 +625,7 @@ pub(super) fn card_hint(
 // ---------- small components ----------
 
 pub(super) fn dim_span(s: impl Into<String>) -> Span<'static> {
-    Span::styled(s.into(), Style::default().fg(DIM))
+    Span::styled(s.into(), Style::default().fg(DIM.into()))
 }
 
 /// Filled label: black text on a colour, used for state chips (PLAYING,
@@ -109,13 +642,13 @@ pub(super) fn pill(text: impl Into<String>, bg: Color) -> Span<'static> {
 
 pub(super) fn on_off_pill(on: bool) -> Span<'static> {
     if on {
-        pill("ON", GOOD)
+        pill("ON", GOOD.into())
     } else {
         Span::styled(
             " OFF ",
             Style::default()
-                .fg(SUBTEXT)
-                .bg(SURFACE)
+                .fg(SUBTEXT.into())
+                .bg(SURFACE.into())
                 .add_modifier(Modifier::BOLD),
         )
     }
@@ -126,8 +659,8 @@ pub(super) fn key_chip(key: &str) -> Span<'static> {
     Span::styled(
         format!(" {key} "),
         Style::default()
-            .fg(TEXT)
-            .bg(SURFACE)
+            .fg(TEXT.into())
+            .bg(SURFACE.into())
             .add_modifier(Modifier::BOLD),
     )
 }
@@ -140,9 +673,11 @@ pub(super) fn section_rule(label: &str, width: usize) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             label,
-            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(ACCENT2.into())
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(rule, Style::default().fg(BORDER)),
+        Span::styled(rule, Style::default().fg(BORDER.into())),
     ])
 }
 
@@ -150,7 +685,7 @@ pub(super) fn section_rule(label: &str, width: usize) -> Line<'static> {
 pub(super) fn selection_bar(selected: bool) -> Span<'static> {
     Span::styled(
         if selected { "▌" } else { " " },
-        Style::default().fg(ACCENT),
+        Style::default().fg(ACCENT.into()),
     )
 }
 
@@ -160,9 +695,12 @@ pub(super) fn progress_bar(ratio: f64, width: usize) -> Vec<Span<'static>> {
     let filled = ((ratio.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
     let knob_at = filled.min(width - 1);
     vec![
-        Span::styled("━".repeat(knob_at), Style::default().fg(ACCENT)),
-        Span::styled("●", Style::default().fg(ACCENT)),
-        Span::styled("─".repeat(width - knob_at - 1), Style::default().fg(BORDER)),
+        Span::styled("━".repeat(knob_at), Style::default().fg(ACCENT.into())),
+        Span::styled("●", Style::default().fg(ACCENT.into())),
+        Span::styled(
+            "─".repeat(width - knob_at - 1),
+            Style::default().fg(BORDER.into()),
+        ),
     ]
 }
 
@@ -206,16 +744,20 @@ pub(super) fn empty_state(f: &mut Frame, area: Rect, glyph: &str, title: &str, h
     }
     lines.push(Line::from(Span::styled(
         glyph.to_string(),
-        Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(ACCENT2.into())
+            .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
         truncate_text(title, w),
-        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(TEXT.into())
+            .add_modifier(Modifier::BOLD),
     )));
     if !hint.is_empty() {
         lines.push(Line::from(Span::styled(
             truncate_text(hint, w),
-            Style::default().fg(DIM),
+            Style::default().fg(DIM.into()),
         )));
     }
     let used = lines.len() as u16;
@@ -252,18 +794,20 @@ pub(super) fn playing_glyph(app: &crate::app::App, is_current: bool) -> &'static
 /// playing track is green, everything else default text.
 pub(super) fn row_style(selected: bool, current: bool) -> Style {
     if selected {
-        Style::default().bg(SEL_BG).fg(TEXT)
+        Style::default().bg(SEL_BG.into()).fg(TEXT.into())
     } else if current {
-        Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(GOOD.into())
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(TEXT)
+        Style::default().fg(TEXT.into())
     }
 }
 
 /// Secondary style on a row: brighter while selected so the artist line
 /// stays readable on [`SEL_BG`].
 pub(super) fn row_secondary_style(selected: bool) -> Style {
-    Style::default().fg(if selected { SUBTEXT } else { DIM })
+    Style::default().fg(if selected { SUBTEXT.into() } else { DIM.into() })
 }
 
 /// Append `dur_text` right-aligned at `total` cells: the left spans are
@@ -414,6 +958,130 @@ mod tests {
         assert_eq!(textwrap::core::display_width(&text(1.0, 8)), 8);
         assert_eq!(text(1.0, 8).chars().filter(|c| *c == '●').count(), 1);
         assert_eq!(text(0.0, 8), "●───────");
+    }
+
+    #[test]
+    fn builtin_themes_are_valid_and_cycle() {
+        let book = ThemeBook::builtins();
+        assert_eq!(book.len(), 9);
+        assert_eq!(book.default_entry().key, "tokyo-night");
+        assert_eq!(book.label("Catppuccin Mocha"), "Catppuccin Mocha");
+        assert_eq!(book.label("rose-pine-moon"), "Rosé Pine Moon");
+        assert_eq!(book.next_key("tokyo-night", 1), "catppuccin-mocha");
+        assert_eq!(book.next_key("tokyo-night", -1), "dracula");
+        assert_eq!(book.next_key("dracula", 1), "tokyo-night");
+        // Every built-in palette must be usable: distinct foreground and
+        // background and all slots resolved to real RGB colours.
+        for entry in book.entries() {
+            assert_ne!(entry.palette.bg, entry.palette.text, "{}", entry.key);
+            assert_ne!(entry.palette.panel, entry.palette.text, "{}", entry.key);
+            assert!(matches!(entry.palette.accent, Color::Rgb(..)));
+        }
+        // ThemeColor handles resolve against any palette.
+        assert_eq!(ACCENT.resolve(CATPPUCCIN_MOCHA), CATPPUCCIN_MOCHA.accent);
+        assert_eq!(BG.resolve(CATPPUCCIN_LATTE), CATPPUCCIN_LATTE.bg);
+        assert_eq!(PINK.resolve(ROSE_PINE), ROSE_PINE.pink);
+    }
+
+    #[test]
+    fn hex_colors_parse_rgb_rgba_short_and_errors() {
+        assert_eq!(
+            parse_hex_color("#123456").unwrap(),
+            Color::Rgb(0x12, 0x34, 0x56)
+        );
+        assert_eq!(
+            parse_hex_color(" #fff ").unwrap(),
+            Color::Rgb(255, 255, 255)
+        );
+        assert!(parse_hex_color("123456").is_err());
+        assert!(parse_hex_color("#12345").is_err());
+        assert!(parse_hex_color("#gggggg").is_err());
+    }
+
+    #[test]
+    fn custom_themes_load_from_multiple_files() {
+        let dir = std::env::temp_dir().join(format!("tuitone-themes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("01-plain.toml"),
+            "[my-theme]
+extends = \"rose-pine\"\nlabel = \"My Theme\"\naccent = \"#123456\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("02-extra.toml"),
+            "[solarized]\nbg = \"#002b36\"\ntext = \"#839496\"\n\n\
+             [solarized-light]\nextends = \"solarized\"\nbg = \"#fdf6e3\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a theme").unwrap();
+
+        let (book, warning) = ThemeBook::load(std::slice::from_ref(&dir));
+        assert_eq!(warning, None);
+        let my = book.find("My Theme").unwrap();
+        assert_eq!(my.key, "my-theme");
+        assert_eq!(my.label, "My Theme");
+        assert_eq!(my.palette.bg, ROSE_PINE.bg);
+        assert_eq!(my.palette.accent, Color::Rgb(0x12, 0x34, 0x56));
+        // Unset slots inherit from the base; default base is Tokyo Night.
+        let solar = book.find("solarized").unwrap();
+        assert_eq!(solar.palette.bg, Color::Rgb(0, 0x2b, 0x36));
+        assert_eq!(solar.palette.accent, TOKYO_NIGHT.accent);
+        let light = book.find("solarized-light").unwrap();
+        assert_eq!(light.palette.bg, Color::Rgb(0xfd, 0xf6, 0xe3));
+        assert_eq!(light.palette.text, Color::Rgb(0x83, 0x94, 0x96));
+        // Custom themes follow the built-ins in cycle order.
+        assert_eq!(book.index_of("tokyo-night"), Some(0));
+        assert_eq!(book.next_key("dracula", 1), "my-theme");
+        assert_eq!(book.next_key("solarized-light", 1), "tokyo-night");
+
+        // A broken file is reported and skipped without discarding the
+        // themes that loaded fine from other files.
+        std::fs::write(dir.join("03-bad.toml"), "[broken]\naccent = \"nope\"\n").unwrap();
+        let (book2, warning2) = ThemeBook::load(std::slice::from_ref(&dir));
+        assert!(warning2.unwrap().contains("03-bad.toml"));
+        assert!(book2.find("broken").is_none());
+        assert!(book2.find("solarized").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_plain_example_parses() {
+        let mut book = ThemeBook::builtins();
+        book.merge_custom(include_str!("../../examples/themes/plain.toml"))
+            .expect("examples/themes/plain.toml must stay valid");
+        let my = book.find("my-theme").expect("my-theme");
+        assert_eq!(my.label, "My Theme");
+        assert_eq!(my.palette.accent, Color::Rgb(0x6c, 0xb6, 0xff));
+        let minimal = book.find("minimal").expect("minimal");
+        assert_eq!(minimal.label, "Minimal");
+        assert_eq!(minimal.palette.accent, Color::Rgb(0xfe, 0x80, 0x19));
+        assert_eq!(minimal.palette.bg, GRUVBOX_DARK.bg);
+    }
+
+    #[test]
+    fn custom_theme_can_override_builtin_and_typos_are_reported() {
+        let dir =
+            std::env::temp_dir().join(format!("tuitone-themes-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("override.toml"),
+            "[tokyo-night]\naccent = \"#abcdef\"\n",
+        )
+        .unwrap();
+        let (book, warning) = ThemeBook::load(std::slice::from_ref(&dir));
+        assert_eq!(warning, None);
+        assert_eq!(book.len(), 9);
+        assert_eq!(
+            book.find("tokyo-night").unwrap().palette.accent,
+            Color::Rgb(0xab, 0xcd, 0xef)
+        );
+        std::fs::write(dir.join("typo.toml"), "[typo]\naccentt = \"#abcdef\"\n").unwrap();
+        let (_, warning) = ThemeBook::load(std::slice::from_ref(&dir));
+        assert!(warning.unwrap().contains("unknown field `accentt`"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

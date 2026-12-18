@@ -71,15 +71,17 @@ fn draw_queue_list(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::
                 selection_bar(selected),
                 Span::styled(
                     playing_glyph(app, is_cur),
-                    Style::default().fg(if is_cur { GOOD } else { DIM }),
+                    Style::default().fg(if is_cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     format!(" {:>2}  ", i + 1),
-                    Style::default().fg(if is_cur { GOOD } else { DIM }),
+                    Style::default().fg(if is_cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(t.artist_line(), row_secondary_style(selected)),
@@ -88,7 +90,7 @@ fn draw_queue_list(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     inner.width as usize,
                 )),
                 None => Line::from(spans),
@@ -147,18 +149,20 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
             truncate_text(&title, tw),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(TEXT.into())
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
             truncate_text(&artist, tw),
-            Style::default().fg(SUBTEXT),
+            Style::default().fg(SUBTEXT.into()),
         )),
     ];
     if inner.height >= 5 {
         if let Some(album) = album {
             lines.push(Line::from(Span::styled(
                 truncate_text(&album, tw),
-                Style::default().fg(ACCENT2),
+                Style::default().fg(ACCENT2.into()),
             )));
         }
     }
@@ -167,22 +171,27 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
     let bar_w = tw.saturating_sub(pos_s.len() + dur_s.len() + 3).max(4);
     let mut progress = vec![Span::styled(
         format!("{pos_s} "),
-        Style::default().fg(SUBTEXT),
+        Style::default().fg(SUBTEXT.into()),
     )];
     progress.extend(progress_bar(ratio, bar_w));
-    progress.push(Span::styled(format!(" {dur_s}"), Style::default().fg(DIM)));
+    progress.push(Span::styled(
+        format!(" {dur_s}"),
+        Style::default().fg(DIM.into()),
+    ));
     lines.push(Line::from(progress));
 
     let (state_text, state_color) = match app.player.state {
-        PlayState::Playing => ("PLAYING", GOOD),
-        PlayState::Paused => ("PAUSED", WARN),
-        PlayState::Stopped => ("STOPPED", DIM),
+        PlayState::Playing => ("PLAYING", GOOD.into()),
+        PlayState::Paused => ("PAUSED", WARN.into()),
+        PlayState::Stopped => ("STOPPED", DIM.into()),
     };
     let mut state_spans = vec![pill(state_text, state_color)];
     if let Some(info) = app.current_info.as_deref().filter(|s| !s.is_empty()) {
         state_spans.push(Span::styled(
             format!("  {info}"),
-            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(DIM.into())
+                .add_modifier(Modifier::ITALIC),
         ));
     }
     if inner.height >= 4 {
@@ -196,7 +205,7 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
                 dim_span("Up next  "),
                 Span::styled(
                     truncate_text(&next.title, tw.saturating_sub(10)),
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                 ),
             ]));
         }
@@ -226,7 +235,10 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
             .map(|s| s.proto_queue.is_some())
             .unwrap_or(false);
         if has_cover {
-            f.render_widget(Block::default().style(Style::default().bg(PANEL)), art);
+            f.render_widget(
+                Block::default().style(Style::default().bg(PANEL.into())),
+                art,
+            );
             if let Ok(mut s) = app.cover.lock() {
                 crate::cover::render_cover(f, art, s.proto_queue.as_mut());
             }
@@ -234,8 +246,8 @@ fn draw_now_playing_card(f: &mut Frame, app: &crate::app::App, area: ratatui::la
             let tile = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BORDER))
-                .style(Style::default().bg(PANEL));
+                .border_style(Style::default().fg(BORDER.into()))
+                .style(Style::default().bg(PANEL.into()));
             let tile_inner = tile.inner(art);
             f.render_widget(tile, art);
             empty_state(f, tile_inner, "♪", "No cover art", "Art appears here.");
@@ -284,14 +296,20 @@ fn draw_queue_stats(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
     };
     let stat = |label: &str, value: String| -> Line<'static> {
         Line::from(with_right(
-            vec![Span::styled(label.to_string(), Style::default().fg(DIM))],
-            vec![Span::styled(value, Style::default().fg(TEXT))],
+            vec![Span::styled(
+                label.to_string(),
+                Style::default().fg(DIM.into()),
+            )],
+            vec![Span::styled(value, Style::default().fg(TEXT.into()))],
             tw,
         ))
     };
     let toggle = |label: &str, on: bool| -> Line<'static> {
         Line::from(with_right(
-            vec![Span::styled(label.to_string(), Style::default().fg(DIM))],
+            vec![Span::styled(
+                label.to_string(),
+                Style::default().fg(DIM.into()),
+            )],
             vec![on_off_pill(on)],
             tw,
         ))
@@ -305,15 +323,17 @@ fn draw_queue_stats(f: &mut Frame, app: &crate::app::App, area: ratatui::layout:
         toggle("Autoplay next", app.cfg.player.autoplay_next),
         toggle("Autoplay similar", app.cfg.player.autoplay_similar),
         Line::from(with_right(
-            vec![Span::styled("Repeat", Style::default().fg(DIM))],
+            vec![Span::styled("Repeat", Style::default().fg(DIM.into()))],
             vec![{
                 let mode = app.cfg.player.repeat_mode();
                 Span::styled(
                     mode.label().to_string(),
                     if mode == RepeatMode::Off {
-                        Style::default().fg(SUBTEXT)
+                        Style::default().fg(SUBTEXT.into())
                     } else {
-                        Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(GOOD.into())
+                            .add_modifier(Modifier::BOLD)
                     },
                 )
             }],

@@ -1,10 +1,10 @@
 //! Settings + modules: toggles, steppers, and the installed-module panel.
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{List, ListItem, Paragraph, Wrap},
+    widgets::{Clear, List, ListItem, Paragraph, Wrap},
     Frame,
 };
 
@@ -35,6 +35,7 @@ const DESCRIPTIONS: [&str; crate::app::SETTINGS_ROWS] = [
     "Show the synced lyrics pane on Now Playing.",
     "MPRIS / SMTC / Now Playing desktop controls.",
     "Animated video canvas in the Now Playing cover pane.",
+    "Color theme: built-in or a custom table from themes.toml.",
 ];
 
 pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
@@ -107,6 +108,10 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             "Canvas animation",
             on_off(app.cfg.ui.show_canvas).to_string(),
         ),
+        (
+            "Theme",
+            truncate_text(&app.themes.label(&app.cfg.ui.theme), 16),
+        ),
     ];
 
     let focus = app.settings_focus == SettingsFocus::Options;
@@ -152,7 +157,9 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
                 selection_bar(sel),
                 Span::styled(
                     truncate_text(label, label_col),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
             ],
             vec![settings_value(value)],
@@ -175,17 +182,25 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
     f.render_widget(List::new(window), list_area);
 
     if show_desc {
-        let desc = DESCRIPTIONS
-            .get(app.settings_sel)
-            .copied()
-            .unwrap_or_default();
+        let desc = if app.settings_sel == 13 {
+            format!(
+                "{} themes · Enter picks · ←/→ cycles · custom files in themes/",
+                app.themes.len()
+            )
+        } else {
+            DESCRIPTIONS
+                .get(app.settings_sel)
+                .copied()
+                .unwrap_or_default()
+                .to_string()
+        };
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
                     "─".repeat(parts[1].width as usize),
-                    Style::default().fg(BORDER),
+                    Style::default().fg(BORDER.into()),
                 )),
-                Line::from(dim_span(truncate_text(desc, parts[1].width as usize))),
+                Line::from(dim_span(truncate_text(&desc, parts[1].width as usize))),
             ]),
             parts[1],
         );
@@ -204,15 +219,19 @@ fn settings_value(value: &str) -> Span<'static> {
     } else if value.starts_with("ON ·") {
         Span::styled(
             value.to_string(),
-            Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(GOOD.into())
+                .add_modifier(Modifier::BOLD),
         )
     } else if value.ends_with(" s") || value.parse::<u8>().is_ok() {
         Span::styled(
             value.to_string(),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(ACCENT.into())
+                .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(value.to_string(), Style::default().fg(SUBTEXT))
+        Span::styled(value.to_string(), Style::default().fg(SUBTEXT.into()))
     }
 }
 
@@ -236,15 +255,15 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
     let w = inner.width as usize;
     let mut lines: Vec<Line> = vec![
         Line::from(vec![
-            Span::styled("Status  ", Style::default().fg(DIM)),
+            Span::styled("Status  ", Style::default().fg(DIM.into())),
             if app.use_modules {
-                pill("ENABLED", GOOD)
+                pill("ENABLED", GOOD.into())
             } else {
-                pill("DISABLED", WARN)
+                pill("DISABLED", WARN.into())
             },
             Span::styled(
                 format!("  {} installed", app.modules.modules.len()),
-                Style::default().fg(DIM),
+                Style::default().fg(DIM.into()),
             ),
         ]),
         Line::from(dim_span(truncate_text(
@@ -258,7 +277,7 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             dim_span("No modules installed. Demo: "),
-            Span::styled("modules/example/", Style::default().fg(WARN)),
+            Span::styled("modules/example/", Style::default().fg(WARN.into())),
         ]));
     }
     let selected = app
@@ -268,20 +287,22 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
         let enabled = app.modules.is_enabled(m);
         let is_sel = focus && i == selected;
         let row = if is_sel {
-            Style::default().bg(SEL_BG).fg(TEXT)
+            Style::default().bg(SEL_BG.into()).fg(TEXT.into())
         } else {
-            Style::default().fg(TEXT)
+            Style::default().fg(TEXT.into())
         };
         lines.push(
             Line::from(vec![
                 selection_bar(is_sel),
                 Span::styled(
                     if enabled { "● " } else { "○ " },
-                    Style::default().fg(if enabled { GOOD } else { DIM }),
+                    Style::default().fg(if enabled { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     m.name(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(format!("  v{}", m.manifest.module.version)),
             ])
@@ -296,7 +317,7 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
                 ),
                 w,
             ),
-            Style::default().fg(DIM),
+            Style::default().fg(DIM.into()),
         )));
         let effective = m.effective_settings();
         let missing: Vec<String> = m
@@ -317,7 +338,7 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
         if !missing.is_empty() {
             lines.push(Line::from(Span::styled(
                 truncate_text(&format!("   ! missing settings: {}", missing.join(", ")), w),
-                Style::default().fg(WARN),
+                Style::default().fg(WARN.into()),
             )));
         }
     }
@@ -325,12 +346,14 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Load errors",
-            Style::default().fg(PINK).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(PINK.into())
+                .add_modifier(Modifier::BOLD),
         )));
         for (file, err) in &app.modules.load_errors {
             lines.push(Line::from(Span::styled(
                 truncate_text(&format!("  ✗ {file}: {err}"), w),
-                Style::default().fg(PINK),
+                Style::default().fg(PINK.into()),
             )));
         }
     }
@@ -338,7 +361,11 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
         lines.push(Line::from(""));
         lines.push(section_rule("Last resolution", w));
         for a in &app.module_attempts {
-            let (mark, col) = if a.ok { ("✓", GOOD) } else { ("✗", PINK) };
+            let (mark, col) = if a.ok {
+                ("✓", GOOD.into())
+            } else {
+                ("✗", PINK.into())
+            };
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("  {mark} {} ", a.module_id),
@@ -407,17 +434,21 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         Line::from(""),
         section_rule("Files", cols[1].width.saturating_sub(4) as usize),
         Line::from(dim_span("  config   ~/.config/tuitone/config.toml")),
+        Line::from(dim_span("  themes   ~/.config/tuitone/themes/")),
         Line::from(dim_span("  modules  ~/.local/share/tuitone/modules/")),
         Line::from(dim_span("  liked    ~/.local/share/tuitone/liked.json")),
         Line::from(dim_span("  session  ~/.local/share/tuitone/session.json")),
         Line::from(""),
         Line::from(vec![
             dim_span("Discord RPC  "),
-            Span::styled("discord.client_id in config", Style::default().fg(SUBTEXT)),
+            Span::styled(
+                "discord.client_id in config",
+                Style::default().fg(SUBTEXT.into()),
+            ),
         ]),
         Line::from(vec![
             dim_span("Audio        "),
-            Span::styled("embedded libmpv", Style::default().fg(GOOD)),
+            Span::styled("embedded libmpv", Style::default().fg(GOOD.into())),
             dim_span(" — never opens a window."),
         ]),
     ];
@@ -456,7 +487,76 @@ fn help_row(key: &str, desc: &str, key_w: usize, desc_w: usize) -> Line<'static>
         Span::raw(" ".repeat(gap)),
         Span::styled(
             truncate_text(desc, desc_w.max(8)),
-            Style::default().fg(SUBTEXT),
+            Style::default().fg(SUBTEXT.into()),
         ),
     ])
+}
+
+/// Centered theme picker: every built-in and custom theme with a small
+/// swatch of its palette; the list scrolls when there are many themes.
+pub(super) fn draw_theme_overlay(f: &mut Frame, app: &crate::app::App) {
+    let entries = app.themes.entries();
+    let n = entries.len();
+    let area = f.area();
+    if n == 0 || area.width < 24 || area.height < 5 {
+        return;
+    }
+    let width =
+        (((area.width as usize) * 68 / 100).clamp(36, 76) as u16).min(area.width.saturating_sub(2));
+    let height = ((n + 2) as u16)
+        .clamp(5, area.height.saturating_sub(2).max(5))
+        .min(area.height);
+    let popup = Rect {
+        x: (area.width.saturating_sub(width)) / 2,
+        y: (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    let inner_h = height.saturating_sub(2) as usize;
+    let sel = app.theme_sel.min(n - 1);
+    let start = scroll_start(n, sel, inner_h.max(1));
+    let row_w = width.saturating_sub(4) as usize;
+    let lines: Vec<Line> = entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(inner_h.max(1))
+        .map(|(i, entry)| {
+            let selected = i == sel;
+            let left = vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default().fg(ACCENT.into()),
+                ),
+                Span::styled(
+                    entry.label.clone(),
+                    Style::default().fg(TEXT.into()).add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+                Span::styled(format!("  {}", entry.key), Style::default().fg(DIM.into())),
+            ];
+            let p = entry.palette;
+            let right = vec![
+                Span::styled("██", Style::default().fg(p.bg)),
+                Span::styled("██", Style::default().fg(p.accent)),
+                Span::styled("██", Style::default().fg(p.accent2)),
+                Span::styled("██", Style::default().fg(p.good)),
+                Span::styled("██", Style::default().fg(p.pink)),
+            ];
+            Line::from(with_right(left, right, row_w)).style(row_style(selected, false))
+        })
+        .collect();
+    f.render_widget(Clear, popup);
+    f.render_widget(
+        Paragraph::new(lines).block(card_hint(
+            "Theme",
+            Some("↑↓ choose · Enter apply · Esc cancel"),
+            true,
+            width,
+        )),
+        popup,
+    );
 }

@@ -1,0 +1,30 @@
+# Hand-written tuitone theme.
+# Copy to ~/.config/tuitone/themes/plain.toml, then pick it in
+# Settings -> Theme (or set `theme = "my-theme"` under [ui] in config.toml).
+#
+# Every colour is "#RRGGBB" (or "#RGB"). All keys are optional and inherit
+# from `extends` (default "tokyo-night"), so a minimal override works too.
+
+[my-theme]
+label = "My Theme"
+bg = "#10151f"
+mantle = "#0b0f17"
+panel = "#161c29"
+surface = "#232c3f"
+border = "#34415c"
+text = "#d7e0f2"
+subtext = "#aebbd4"
+dim = "#74829e"
+accent = "#6cb6ff"
+accent2 = "#b48ead"
+good = "#8fd694"
+warn = "#f0c674"
+pink = "#f28b9b"
+sel_bg = "#263650"
+
+# A second table in the same file shows `extends`: only the accent changes.
+[minimal]
+label = "Minimal"
+extends = "gruvbox-dark"
+accent = "#fe8019"
+accent2 = "#8ec07c"

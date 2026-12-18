@@ -56,14 +56,19 @@ pub(super) fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::
             };
             let spans = vec![
                 selection_bar(sel),
-                Span::styled(slot, Style::default().fg(if cur { GOOD } else { PINK })),
+                Span::styled(
+                    slot,
+                    Style::default().fg(if cur { GOOD.into() } else { PINK.into() }),
+                ),
                 Span::styled(
                     format!(" {:>2}  ", i + 1),
-                    Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                    Style::default().fg(if sel { SUBTEXT.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(t.artist_line(), row_secondary_style(sel)),
@@ -72,7 +77,7 @@ pub(super) fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     fav_inner.width as usize,
                 )),
                 None => Line::from(spans),
@@ -127,14 +132,19 @@ pub(super) fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::
             };
             let spans = vec![
                 selection_bar(sel),
-                Span::styled(slot, Style::default().fg(if cur { GOOD } else { DIM })),
+                Span::styled(
+                    slot,
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
+                ),
                 Span::styled(
                     format!(" {:>2}  ", i + 1),
-                    Style::default().fg(if sel { SUBTEXT } else { DIM }),
+                    Style::default().fg(if sel { SUBTEXT.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(t.artist_line(), row_secondary_style(sel)),
@@ -143,7 +153,7 @@ pub(super) fn draw_library(f: &mut Frame, app: &crate::app::App, area: ratatui::
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     hist_inner.width as usize,
                 )),
                 None => Line::from(spans),

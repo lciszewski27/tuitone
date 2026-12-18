@@ -27,7 +27,7 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "─".repeat(area.width as usize),
-            Style::default().fg(BORDER),
+            Style::default().fg(BORDER.into()),
         ))),
         rows[0],
     );
@@ -42,9 +42,9 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         _ => 0.0,
     };
     let (state_label, state_c) = match &app.player.state {
-        PlayState::Playing => ("PLAYING", GOOD),
-        PlayState::Paused => ("PAUSED", WARN),
-        PlayState::Stopped => ("STOPPED", DIM),
+        PlayState::Playing => ("PLAYING", GOOD.into()),
+        PlayState::Paused => ("PAUSED", WARN.into()),
+        PlayState::Stopped => ("STOPPED", DIM.into()),
     };
 
     // Cover thumb only where pixels actually render; halfblocks at four
@@ -108,12 +108,17 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     let mut left = vec![
         Span::styled(
             title.clone(),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(TEXT.into())
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("  ·  {artist}"), Style::default().fg(SUBTEXT)),
+        Span::styled(
+            format!("  ·  {artist}"),
+            Style::default().fg(SUBTEXT.into()),
+        ),
     ];
     if is_liked {
-        left.push(Span::styled("  ♥", Style::default().fg(PINK)));
+        left.push(Span::styled("  ♥", Style::default().fg(PINK.into())));
     }
     let mut right = vec![
         pill(state_label, state_c),
@@ -125,14 +130,17 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         )),
     ];
     if app.history_registered && app.cfg.ytmusic.save_history {
-        right.insert(0, Span::styled("✓ synced  ", Style::default().fg(GOOD)));
+        right.insert(
+            0,
+            Span::styled("✓ synced  ", Style::default().fg(GOOD.into())),
+        );
     }
     let line1 = with_right(left, right, w);
 
     // Row 2: album, source, active modes only.
     let mut meta: Vec<Span> = Vec::new();
     if let Some(album) = album {
-        meta.push(Span::styled(album, Style::default().fg(ACCENT2)));
+        meta.push(Span::styled(album, Style::default().fg(ACCENT2.into())));
     }
     if !src.is_empty() {
         if !meta.is_empty() {
@@ -140,7 +148,9 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         }
         meta.push(Span::styled(
             src,
-            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(DIM.into())
+                .add_modifier(Modifier::ITALIC),
         ));
     }
     let repeat = app.cfg.player.repeat_mode();
@@ -150,7 +160,9 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         }
         meta.push(Span::styled(
             format!("Repeat {}", repeat.as_str()),
-            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(ACCENT2.into())
+                .add_modifier(Modifier::BOLD),
         ));
     }
     if app.cfg.player.shuffle {
@@ -159,7 +171,9 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         }
         meta.push(Span::styled(
             "Shuffle",
-            Style::default().fg(GOOD).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(GOOD.into())
+                .add_modifier(Modifier::BOLD),
         ));
     }
     let line2 = truncate_spans(meta, w);
@@ -176,13 +190,16 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
         .max(6);
     let mut progress = vec![Span::styled(
         format!("{pos_s} "),
-        Style::default().fg(SUBTEXT),
+        Style::default().fg(SUBTEXT.into()),
     )];
     progress.extend(progress_bar(ratio, bar_w));
-    progress.push(Span::styled(format!(" {dur_s}"), Style::default().fg(DIM)));
-    let mut right = vec![Span::styled("VOL ", Style::default().fg(DIM))];
+    progress.push(Span::styled(
+        format!(" {dur_s}"),
+        Style::default().fg(DIM.into()),
+    ));
+    let mut right = vec![Span::styled("VOL ", Style::default().fg(DIM.into()))];
     right.extend(vol);
-    right.push(Span::styled(vol_label, Style::default().fg(DIM)));
+    right.push(Span::styled(vol_label, Style::default().fg(DIM.into())));
     let line3 = with_right(progress, right, w);
 
     // Row 4: status, or contextual hints when there is no status.
@@ -197,11 +214,11 @@ pub(super) fn draw_player(f: &mut Frame, app: &crate::app::App, area: ratatui::l
     };
     let low = app.status.to_lowercase();
     let status_style = if low.contains("error") || low.contains("fail") {
-        Style::default().fg(PINK)
+        Style::default().fg(PINK.into())
     } else if low.contains("resum") || low.contains("playing") || low.contains("synced") {
-        Style::default().fg(GOOD)
+        Style::default().fg(GOOD.into())
     } else {
-        Style::default().fg(DIM)
+        Style::default().fg(DIM.into())
     };
     let line4 = Line::from(Span::styled(truncate_text(&status_text, w), status_style));
 

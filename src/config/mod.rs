@@ -321,9 +321,18 @@ pub struct UiConfig {
     /// Now Playing cover pane (ArchiveTune-style canvas).
     #[serde(default = "d_true")]
     pub show_canvas: bool,
+    /// Colour theme key: a built-in ("tokyo-night", "catppuccin-mocha",
+    /// "catppuccin-latte", "rose-pine", "rose-pine-moon", "rose-pine-dawn",
+    /// "gruvbox-dark", "nord", "dracula") or a table from `themes.toml`.
+    /// Unknown values fall back to Tokyo Night instead of failing load.
+    #[serde(default = "d_theme")]
+    pub theme: String,
 }
 fn d_true() -> bool {
     true
+}
+fn d_theme() -> String {
+    "tokyo-night".into()
 }
 impl Default for UiConfig {
     fn default() -> Self {
@@ -331,6 +340,7 @@ impl Default for UiConfig {
             show_lyrics_pane: true,
             show_queue: true,
             show_canvas: true,
+            theme: d_theme(),
         }
     }
 }
@@ -584,6 +594,14 @@ mod tests {
         assert_eq!(RepeatMode::One.cycle_back(), RepeatMode::All);
         assert_eq!(RepeatMode::All.cycle_back(), RepeatMode::Off);
         assert_eq!(RepeatMode::Off.cycle_back(), RepeatMode::One);
+    }
+
+    #[test]
+    fn ui_theme_defaults_and_parses() {
+        let cfg: Config = toml::from_str("[ui]\nshow_canvas = false\n").unwrap();
+        assert_eq!(cfg.ui.theme, "tokyo-night");
+        let cfg: Config = toml::from_str("[ui]\ntheme = \"rose-pine-moon\"\n").unwrap();
+        assert_eq!(cfg.ui.theme, "rose-pine-moon");
     }
 
     #[test]

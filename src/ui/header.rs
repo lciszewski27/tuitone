@@ -36,13 +36,15 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: Rect) {
             " ♪ tuitone ",
             Style::default()
                 .fg(Color::Black)
-                .bg(ACCENT)
+                .bg(ACCENT.into())
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("  ", Style::default()),
         Span::styled(
             app.provider.name().to_string(),
-            Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(ACCENT2.into())
+                .add_modifier(Modifier::BOLD),
         ),
         dim_span("  ·  "),
     ];
@@ -82,7 +84,7 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: Rect) {
     spans.push(Span::raw(" ".repeat(gap)));
     spans.extend(right);
     f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(MANTLE)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(MANTLE.into())),
         rows[0],
     );
 
@@ -93,15 +95,17 @@ pub(super) fn draw_header(f: &mut Frame, app: &crate::app::App, area: Rect) {
     let rule = vec![
         Span::styled(
             "─".repeat(width.saturating_sub(tail_w)),
-            Style::default().fg(BORDER),
+            Style::default().fg(BORDER.into()),
         ),
         Span::styled(
             tail,
-            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(DIM.into())
+                .add_modifier(Modifier::ITALIC),
         ),
     ];
     f.render_widget(
-        Paragraph::new(Line::from(rule)).style(Style::default().bg(MANTLE)),
+        Paragraph::new(Line::from(rule)).style(Style::default().bg(MANTLE.into())),
         rows[1],
     );
 }
@@ -114,16 +118,16 @@ fn tab_spans(i: usize, name: &str, active: bool) -> Vec<Span<'static>> {
             format!(" {} {name} ", i + 1),
             Style::default()
                 .fg(Color::Black)
-                .bg(ACCENT)
+                .bg(ACCENT.into())
                 .add_modifier(Modifier::BOLD),
         )]
     } else {
         vec![
             Span::styled(
                 format!(" {} ", i + 1),
-                Style::default().fg(DIM).add_modifier(Modifier::BOLD),
+                Style::default().fg(DIM.into()).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(name.to_string(), Style::default().fg(SUBTEXT)),
+            Span::styled(name.to_string(), Style::default().fg(SUBTEXT.into())),
             Span::raw(" "),
         ]
     }
@@ -132,14 +136,14 @@ fn tab_spans(i: usize, name: &str, active: bool) -> Vec<Span<'static>> {
 fn status_chips(app: &crate::app::App) -> Vec<Span<'static>> {
     let mut right: Vec<Span> = Vec::new();
     if app.input_mode {
-        right.push(pill("TYPE", WARN));
+        right.push(pill("TYPE", WARN.into()));
         right.push(Span::raw(" "));
     } else if app.history_syncing {
         right.push(Span::styled(
             " ↻ syncing ",
             Style::default()
-                .fg(ACCENT)
-                .bg(SURFACE)
+                .fg(ACCENT.into())
+                .bg(SURFACE.into())
                 .add_modifier(Modifier::BOLD),
         ));
         right.push(Span::raw(" "));

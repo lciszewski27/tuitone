@@ -101,15 +101,17 @@ fn draw_browse_list(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 selection_bar(sel),
                 Span::styled(
                     playing_glyph(app, cur),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     format!(" {:>2}  ", i + 1),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(t.artist_line(), row_secondary_style(sel)),
@@ -118,7 +120,7 @@ fn draw_browse_list(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     list_area.width as usize,
                 )),
                 None => Line::from(spans),
@@ -170,12 +172,14 @@ fn draw_browse_header(f: &mut Frame, app: &crate::app::App, area: Rect) {
         .sum();
     let mut lines = vec![Line::from(Span::styled(
         truncate_text(&app.browse_title, tw),
-        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(TEXT.into())
+            .add_modifier(Modifier::BOLD),
     ))];
     if !app.browse_subtitle.is_empty() {
         lines.push(Line::from(Span::styled(
             truncate_text(&app.browse_subtitle, tw),
-            Style::default().fg(SUBTEXT),
+            Style::default().fg(SUBTEXT.into()),
         )));
     }
     lines.push(Line::from(dim_span(truncate_text(
@@ -205,7 +209,10 @@ fn draw_square_cover(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Re
         .map(|s| (s.proto.is_some(), s.pending))
         .unwrap_or((false, false));
     if has {
-        f.render_widget(Block::default().style(Style::default().bg(PANEL)), rect);
+        f.render_widget(
+            Block::default().style(Style::default().bg(PANEL.into())),
+            rect,
+        );
         if let Ok(mut s) = slot.lock() {
             crate::cover::render_cover(f, rect, s.proto.as_mut());
         }
@@ -214,8 +221,8 @@ fn draw_square_cover(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Re
     let tile = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(PANEL));
+        .border_style(Style::default().fg(BORDER.into()))
+        .style(Style::default().bg(PANEL.into()));
     let inner = tile.inner(rect);
     f.render_widget(tile, rect);
     if pending {
@@ -229,7 +236,10 @@ fn draw_square_cover(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Re
 fn draw_cover_slot(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Rect) {
     let has = slot.lock().map(|s| s.proto.is_some()).unwrap_or(false);
     if has {
-        f.render_widget(Block::default().style(Style::default().bg(PANEL)), rect);
+        f.render_widget(
+            Block::default().style(Style::default().bg(PANEL.into())),
+            rect,
+        );
         if let Ok(mut s) = slot.lock() {
             crate::cover::render_cover(f, rect, s.proto.as_mut());
         }
@@ -237,7 +247,9 @@ fn draw_cover_slot(f: &mut Frame, slot: &Arc<Mutex<BrowseImageSlot>>, rect: Rect
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "♪",
-                Style::default().fg(ACCENT2).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(ACCENT2.into())
+                    .add_modifier(Modifier::BOLD),
             )))
             .alignment(ratatui::layout::Alignment::Center),
             rect,
@@ -281,7 +293,9 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
     draw_cover_slot(f, &app.browse_logo, logo_cols[0]);
     let mut logo_lines = vec![Line::from(Span::styled(
         truncate_text(&app.browse_title, logo_cols[1].width as usize),
-        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(TEXT.into())
+            .add_modifier(Modifier::BOLD),
     ))];
     if logo_h >= 5 {
         logo_lines.push(Line::from(dim_span(truncate_text(
@@ -316,27 +330,33 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 selection_bar(sel_here && focused),
                 Span::styled(
                     playing_glyph(app, cur),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     format!(" {:>2}  ", i + 1),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(
                     t.artist_line(),
-                    Style::default().fg(if sel_here && focused { SUBTEXT } else { DIM }),
+                    Style::default().fg(if sel_here && focused {
+                        SUBTEXT.into()
+                    } else {
+                        DIM.into()
+                    }),
                 ),
             ];
             let line = match row_duration(app, t, cur) {
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     list_w,
                 )),
                 None => Line::from(spans),
@@ -366,15 +386,21 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
             }
             let spans = vec![
                 selection_bar(sel_here && focused),
-                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM)),
+                Span::styled(format!("{:>2}  ", i + 1), Style::default().fg(DIM.into())),
                 Span::styled(
                     rel.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(
                     meta,
-                    Style::default().fg(if sel_here && focused { SUBTEXT } else { DIM }),
+                    Style::default().fg(if sel_here && focused {
+                        SUBTEXT.into()
+                    } else {
+                        DIM.into()
+                    }),
                 ),
             ];
             items.push(ListItem::new(Line::from(spans)).style(browse_row_style(
@@ -402,11 +428,13 @@ fn draw_artist_left(f: &mut Frame, app: &crate::app::App, area: Rect) {
 
 fn browse_row_style(sel_here: bool, pane_right: bool, cur: bool) -> Style {
     if sel_here && !pane_right {
-        Style::default().bg(SEL_BG).fg(TEXT)
+        Style::default().bg(SEL_BG.into()).fg(TEXT.into())
     } else if cur {
-        Style::default().fg(GOOD).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(GOOD.into())
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(TEXT)
+        Style::default().fg(TEXT.into())
     }
 }
 
@@ -434,17 +462,19 @@ fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
         let mut lines = vec![
             Line::from(Span::styled(
                 truncate_text(&t.title, tw),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(TEXT.into())
+                    .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
                 truncate_text(&t.artist_line(), tw),
-                Style::default().fg(SUBTEXT),
+                Style::default().fg(SUBTEXT.into()),
             )),
         ];
         if let Some(album) = t.album.as_deref().filter(|a| !a.is_empty()) {
             lines.push(Line::from(Span::styled(
                 truncate_text(album, tw),
-                Style::default().fg(ACCENT2),
+                Style::default().fg(ACCENT2.into()),
             )));
         }
         lines.push(Line::from(dim_span(truncate_text(
@@ -539,27 +569,33 @@ fn draw_artist_preview(f: &mut Frame, app: &crate::app::App, area: Rect) {
                 selection_bar(sel && focused),
                 Span::styled(
                     playing_glyph(app, cur),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     format!(" {:>2}  ", i + 1),
-                    Style::default().fg(if cur { GOOD } else { DIM }),
+                    Style::default().fg(if cur { GOOD.into() } else { DIM.into() }),
                 ),
                 Span::styled(
                     t.title.clone(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT.into())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 dim_span(" · "),
                 Span::styled(
                     t.artist_line(),
-                    Style::default().fg(if sel && focused { SUBTEXT } else { DIM }),
+                    Style::default().fg(if sel && focused {
+                        SUBTEXT.into()
+                    } else {
+                        DIM.into()
+                    }),
                 ),
             ];
             let line = match row_duration(app, t, cur) {
                 Some(d) => Line::from(right_aligned_duration(
                     spans,
                     &d,
-                    Style::default().fg(SUBTEXT),
+                    Style::default().fg(SUBTEXT.into()),
                     list_w,
                 )),
                 None => Line::from(spans),
