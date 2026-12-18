@@ -2090,6 +2090,27 @@ mod tests {
     }
 
     #[test]
+    fn browse_header_handles_modern_responsive_header() {
+        // Current YTM album/playlist pages have no top-level `header`;
+        // the artwork lives in `contents` under musicResponsiveHeaderRenderer.
+        let v = json!({
+            "contents": [{ "musicResponsiveHeaderRenderer": {
+                "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                    { "url": "https://img/c60.jpg", "width": 60, "height": 60 },
+                    { "url": "https://img/c544.jpg", "width": 544, "height": 544 }
+                ] } } },
+                "title": { "runs": [{ "text": "...And Justice for All" }] },
+                "subtitle": { "runs": [
+                    { "text": "Album" }, { "text": " • " }, { "text": "1988" }
+                ] }
+            } }]
+        });
+        let (thumb_url, title) = browse_header(&v);
+        assert_eq!(thumb_url.as_deref(), Some("https://img/c544.jpg"));
+        assert_eq!(title.as_deref(), Some("...And Justice for All"));
+    }
+
+    #[test]
     fn artist_releases_parse_carousel_shelves() {
         let item = |id: &str, title: &str, sub: &str| {
             json!({

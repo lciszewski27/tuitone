@@ -161,6 +161,7 @@ impl App {
         // Cancel any in-flight provider resolution for the previous track.
         self.play_seq = self.play_seq.wrapping_add(1);
         self.autoplay_guard = true;
+        self.eof_suppressed = false;
         let title = uri
             .rsplit('/')
             .next()
@@ -202,6 +203,7 @@ impl App {
         match self.player.load(&uri, &headers, hint).await {
             Ok(()) => {
                 self.autoplay_guard = false;
+                self.eof_suppressed = false;
                 self.current = Some(track);
                 self.current_info = Some("via media controls".into());
                 self.restart_spectrum(&uri, &headers, hint);
@@ -213,10 +215,11 @@ impl App {
                 self.status = format!("media OpenUri failed: {e:#}");
                 // Resolution is over: release the guard (it used to stay
                 // set forever after a failure, killing autoplay until a
-                // manual play happened to succeed) and suppress this EOF
-                // so the loop cannot skip the queue on the stale EOF.
+                // manual play happened to succeed) and consume the EOF
+                // only if we were actually at one — a failed manual open
+                // mid-track must not suppress that track's own EOF.
                 self.autoplay_guard = false;
-                self.eof_suppressed = true;
+                self.eof_suppressed = self.player.eof_reached;
             }
         }
         self.sync_media();
@@ -256,6 +259,8 @@ impl App {
                     self.history_registered = true;
                     self.history_listen_secs = 0.0;
                     self.last_listen_pos = 0.0;
+                    self.autoplay_guard = false;
+                    self.eof_suppressed = false;
                     self.status = "Stopped".into();
                     self.save_session();
                     self.send_presence();

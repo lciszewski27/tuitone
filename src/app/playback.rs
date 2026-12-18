@@ -127,8 +127,34 @@ impl App {
         };
     }
 
+    /// Ensure `t` is in the queue and mark it as the playing entry, then
+    /// start it. Every non-queue playback path (search results, autocomplete
+    /// picks) goes through here so repeat/next/prev always have a valid
+    /// `queue_pos` for the track that is actually playing — otherwise
+    /// repeat-one replayed a stale queue entry or stopped at EOF.
+    pub async fn play_queued(&mut self, t: Track) {
+        match self.queue.iter().position(|x| x.id == t.id) {
+            Some(i) => {
+                self.queue_pos = Some(i);
+                self.queue_sel = i;
+            }
+            None => {
+                self.queue.push(t.clone());
+                let i = self.queue.len() - 1;
+                self.queue_pos = Some(i);
+                self.queue_sel = i;
+            }
+        }
+        self.play_track(t).await;
+    }
+
     pub async fn play_track(&mut self, t: Track) {
         self.autoplay_guard = true;
+        // Starting a new play is a fresh playback lifecycle: clear any
+        // stale EOF suppression left by a failed resolve/load of a
+        // previous attempt (it used to stick forever when the player was
+        // not at EOF, silently disabling repeat/autoplay).
+        self.eof_suppressed = false;
         self.status = format!("Resolving: {} — {} …", t.title, t.artist_line());
         self.lyrics = None;
         self.lyrics_lines.clear();
@@ -181,6 +207,7 @@ impl App {
                     {
                         Ok(()) => {
                             self.autoplay_guard = false;
+                            self.eof_suppressed = false;
                             self.current = Some(msg.track.clone());
                             // Provider + format/bitrate when known, e.g.
                             // "ytmusic:VISIONOS · Opus · 160 kbps" — shown
@@ -227,14 +254,19 @@ impl App {
                         Err(e) => {
                             self.status = format!("Playback error: {e:#}");
                             self.autoplay_guard = false;
-                            self.eof_suppressed = true;
+                            // Consume the EOF only if we were actually at
+                            // one; a failed manual play mid-track must not
+                            // suppress the *current* track's eventual EOF
+                            // (that disabled repeat/autoplay until the next
+                            // successful play).
+                            self.eof_suppressed = self.player.eof_reached;
                         }
                     }
                 }
                 Err(e) => {
                     self.status = format!("No stream available: {e:#}");
                     self.autoplay_guard = false;
-                    self.eof_suppressed = true;
+                    self.eof_suppressed = self.player.eof_reached;
                 }
             }
         }
@@ -316,16 +348,7 @@ impl App {
             LibraryPane::History => self.history.get(self.history_sel).cloned(),
         };
         if let Some(t) = track {
-            if !self.queue.iter().any(|x| x.id == t.id) {
-                self.queue.push(t.clone());
-            }
-            self.queue_pos = self.queue.iter().position(|x| x.id == t.id);
-            // Keep the Queue cursor on the playing row (like Search play
-            // does), so pressing `3` afterwards highlights the right track.
-            if let Some(p) = self.queue_pos {
-                self.queue_sel = p;
-            }
-            self.play_track(t).await;
+            self.play_queued(t).await;
         }
     }
 
@@ -495,6 +518,18 @@ impl App {
         };
     }
 
+    /// Queue index of the track that is actually playing: prefers
+    /// `queue_pos` when it still names `current`, otherwise locates
+    /// `current` in the queue by id. `queue_pos` can lag behind `current`
+    /// (legacy sessions, tracks played outside the queue), and repeat-one
+    /// must follow the playing track, not a stale index.
+    pub(super) fn current_queue_pos(&self) -> Option<usize> {
+        let cur = self.current.as_ref()?;
+        self.queue_pos
+            .filter(|&i| self.queue.get(i).is_some_and(|t| t.id == cur.id))
+            .or_else(|| self.queue.iter().position(|t| t.id == cur.id))
+    }
+
     /// Decide the next advance. Assumes an empty queue was already
     /// rebuilt from the search results by the caller.
     ///
@@ -516,7 +551,12 @@ impl App {
         let pos = self.queue_pos.filter(|&i| i < self.queue.len());
         let repeat = self.cfg.player.repeat_mode();
         if at_eof && repeat == RepeatMode::One {
-            if let Some(i) = pos {
+            let replay_pos = if self.current.is_some() {
+                self.current_queue_pos().or(pos)
+            } else {
+                pos
+            };
+            if let Some(i) = replay_pos {
                 return Advance::ReplayAt(i);
             }
         }
@@ -553,8 +593,29 @@ impl App {
     }
 
     async fn advance(&mut self, at_eof: bool) {
-        if self.queue.is_empty() {
-            // Build a queue from the current results
+        // Repeat-one loops the track that is playing, even if the queue
+        // was cleared or never listed it: keep `queue_pos` pointing at
+        // it so `ReplayAt` has a queue entry for duration/fallback.
+        if at_eof && self.cfg.player.repeat_mode() == RepeatMode::One {
+            if let Some(cur) = self.current.clone() {
+                match self.current_queue_pos() {
+                    Some(i) => {
+                        self.queue_pos = Some(i);
+                        self.queue_sel = i;
+                    }
+                    None => {
+                        self.queue.push(cur);
+                        let i = self.queue.len() - 1;
+                        self.queue_pos = Some(i);
+                        self.queue_sel = i;
+                    }
+                }
+            }
+        }
+        if self.queue.is_empty() && !at_eof {
+            // Manual skip with no queue yet: build one from the current
+            // search results. At EOF this must not happen — a cleared
+            // queue would otherwise start playing the first search result.
             self.queue = self.results.tracks.clone();
             self.queue_pos = None;
         }
@@ -605,8 +666,13 @@ impl App {
             Advance::End => {
                 self.status = "End of queue".into();
                 // Consume the EOF (if any) so the autoplay check cannot
-                // spin on this end-of-queue state at every poll.
-                self.eof_suppressed = true;
+                // spin on this end-of-queue state at every poll. A manual
+                // skip past the last track is not an EOF though — setting
+                // the flag there used to disable repeat/autoplay for the
+                // still-playing track's eventual end.
+                if at_eof {
+                    self.eof_suppressed = true;
+                }
             }
         }
     }
@@ -625,27 +691,34 @@ impl App {
             false
         };
         if restarted {
+            // A successful restart is a fresh playback lifecycle; clear
+            // the consumed-EOF state so the *next* track end advances.
+            self.autoplay_guard = false;
+            self.eof_suppressed = false;
+            self.last_player_poll = std::time::Instant::now();
             self.player.position_secs = 0.0;
             // The run loop cleared duration before advancing; restore
             // the track's own so the progress bar does not go blank
             // until the next player poll re-observes it.
             if self.player.duration_secs.is_none() {
                 self.player.duration_secs = self
-                    .queue
-                    .get(i)
+                    .current
+                    .as_ref()
+                    .or_else(|| self.queue.get(i))
                     .and_then(|t| t.duration_secs)
                     .map(|s| s as f64);
             }
+            self.lyrics_scroll = 0;
             // Listen accounting starts fresh for this loop, like a new
             // play; an already-synced listen stays synced.
             self.history_listen_secs = 0.0;
             self.last_listen_pos = 0.0;
             self.status = "Repeat one — playing again".into();
             self.send_presence();
-        } else {
-            let t = self.queue[i].clone();
+        } else if let Some(t) = self.current.clone().or_else(|| self.queue.get(i).cloned()) {
+            // Full reload fallback: keep the truthful "Resolving…" status
+            // from play_track instead of overwriting it with success.
             self.play_track(t).await;
-            self.status = "Repeat one — playing again".into();
         }
     }
 

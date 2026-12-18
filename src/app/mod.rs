@@ -976,7 +976,6 @@ impl App {
                 && self.player.state == PlayState::Stopped
                 && self.player.eof_reached
                 && self.current.is_some()
-                && self.queue_pos.is_some()
             {
                 self.autoplay_guard = true;
                 self.eof_suppressed = true;
@@ -1435,6 +1434,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn album_browse_falls_back_to_first_track_cover() {
+        // Opening an album from a track/album page can arrive without an
+        // `image_url`; the header must still use the tracklist's stamped
+        // thumbnail instead of staying on "No art".
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        app.browse_seq = 3;
+        let mut track = test_track();
+        track.thumbnail_url = Some("https://example.com/cover=w60-h60".into());
+        let _ = app.browse_tx.send(BrowseMsg {
+            seq: 3,
+            kind: BrowseKind::Album,
+            mode: BrowseMode::View,
+            label: "Album".into(),
+            subtitle: "Artist".into(),
+            seed_id: String::new(),
+            releases: Vec::new(),
+            image_url: None,
+            result: Ok(vec![track]),
+        });
+        assert!(app.poll_browse().await);
+        let slot = app.browse_cover.lock().unwrap();
+        assert_eq!(
+            slot.key.as_deref(),
+            Some("https://example.com/cover=w500-h500")
+        );
+    }
+
     #[test]
     fn storyboard_spec_picks_largest_level() {
         let spec = "https://i.ytimg.com/sb/VID/storyboard3_L$L/$N.jpg?sqp=x|48#27#120#10#10#5000#0#default#0#0#0|80#45#120#10#10#5000#0#default#0#0#0";
@@ -1630,5 +1657,204 @@ mod tests {
         assert_eq!(app.history_listen_secs, 0.0);
         assert_eq!(app.queue_pos, Some(0));
         assert!(app.status.contains("Repeat one"), "{}", app.status);
+        // The consumed EOF/guard are released for the next loop's end.
+        assert!(!app.autoplay_guard);
+        assert!(!app.eof_suppressed);
+    }
+
+    #[tokio::test]
+    async fn play_queued_puts_autocomplete_picks_in_the_queue() {
+        // Regression: playing a track straight from the search
+        // autocomplete dropdown bypassed the queue, leaving `queue_pos`
+        // stale (or None). Repeat-one then replayed a previously queued
+        // track or stopped at EOF instead of looping the playing one.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let a = test_track();
+        let mut b = test_track();
+        b.id = "b".into();
+        b.title = "B".into();
+        b.stream_url = Some("file:///tmp/spec_test/tone.flac".into());
+        app.queue = vec![a];
+        app.queue_pos = Some(0);
+        app.queue_sel = 0;
+
+        app.play_queued(b.clone()).await;
+
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.queue.last().map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(app.queue_pos, Some(1));
+        assert_eq!(app.queue_sel, 1);
+    }
+
+    #[tokio::test]
+    async fn repeat_one_replays_current_track_despite_stale_queue_pos() {
+        // Regression: with `queue_pos` pointing at another entry, repeat-one
+        // replayed that stale track instead of the one that ended.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let stale = test_track();
+        let mut playing = test_track();
+        playing.id = "b".into();
+        playing.title = "B".into();
+        playing.duration_secs = Some(123);
+        app.queue = vec![stale];
+        app.queue_pos = Some(0);
+        app.current = Some(playing.clone());
+        app.cfg.player.set_repeat_mode(RepeatMode::One);
+        app.player.current_url = Some("http://example.test/song".into());
+        app.player.state = PlayState::Stopped;
+        app.player.eof_reached = true;
+        app.player.position_secs = 120.0;
+        app.player.duration_secs = None;
+
+        app.next_at_eof().await;
+
+        // The playing track was added and marked as the queue entry to
+        // replay; the stale queue[0] was not restarted.
+        assert_eq!(app.queue.first().map(|t| t.id.as_str()), Some("x"));
+        assert_eq!(app.queue.get(1).map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(app.queue_pos, Some(1));
+        assert_eq!(app.player.state, PlayState::Playing);
+        assert_eq!(app.player.position_secs, 0.0);
+        assert_eq!(app.player.duration_secs, Some(123.0));
+        assert!(app.status.contains("Repeat one"), "{}", app.status);
+    }
+
+    #[tokio::test]
+    async fn repeat_one_still_loops_current_after_queue_cleared() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let playing = test_track();
+        app.queue.clear();
+        app.queue_pos = None;
+        app.current = Some(playing.clone());
+        app.cfg.player.set_repeat_mode(RepeatMode::One);
+        app.player.current_url = Some("http://example.test/song".into());
+        app.player.state = PlayState::Stopped;
+        app.player.eof_reached = true;
+        app.player.duration_secs = None;
+
+        app.next_at_eof().await;
+
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue[0].id, playing.id);
+        assert_eq!(app.queue_pos, Some(0));
+        assert_eq!(app.player.state, PlayState::Playing);
+        assert!(app.status.contains("Repeat one"), "{}", app.status);
+    }
+
+    #[tokio::test]
+    async fn eof_with_cleared_queue_does_not_play_search_results() {
+        // Regression: an empty queue at EOF was refilled from the stale
+        // search results and played the first result instead of ending.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let t = test_track();
+        app.current = Some(t.clone());
+        app.queue.clear();
+        app.queue_pos = None;
+        app.results.tracks = vec![t];
+        app.cfg.player.autoplay_next = true;
+        app.cfg.player.autoplay_similar = false;
+
+        app.next_at_eof().await;
+
+        assert!(app.queue.is_empty(), "queue was rebuilt: {:?}", app.queue);
+        assert_eq!(app.play_seq, 0, "a search result was started");
+        assert!(app.status.contains("End of queue"), "{}", app.status);
+    }
+
+    #[tokio::test]
+    async fn failed_play_suppresses_eof_only_when_at_eof() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let t = test_track();
+
+        // Failed manual play mid-track: the still-playing track's future
+        // EOF must not stay suppressed.
+        app.play_seq = 1;
+        app.player.eof_reached = false;
+        app.play_tx
+            .send(PlayMsg {
+                seq: 1,
+                track: t.clone(),
+                attempts: Vec::new(),
+                resolved: Err(anyhow::anyhow!("no stream")),
+            })
+            .unwrap();
+        app.poll_play().await;
+        assert!(!app.autoplay_guard);
+        assert!(!app.eof_suppressed);
+
+        // Failed advance at EOF: consume that EOF so the loop does not
+        // re-fire against it.
+        app.play_seq = 2;
+        app.player.eof_reached = true;
+        app.play_tx
+            .send(PlayMsg {
+                seq: 2,
+                track: t,
+                attempts: Vec::new(),
+                resolved: Err(anyhow::anyhow!("no stream")),
+            })
+            .unwrap();
+        app.poll_play().await;
+        assert!(!app.autoplay_guard);
+        assert!(app.eof_suppressed);
+    }
+
+    #[tokio::test]
+    async fn manual_skip_at_queue_end_does_not_suppress_eof() {
+        // Regression: pressing `n` on the last track with repeat-one set
+        // `eof_suppressed` while the track kept playing, so when it really
+        // ended repeat-one did not fire.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let t = test_track();
+        app.queue = vec![t.clone()];
+        app.queue_pos = Some(0);
+        app.current = Some(t);
+        app.cfg.player.set_repeat_mode(RepeatMode::One);
+        app.player.state = PlayState::Playing;
+        app.player.eof_reached = false;
+
+        app.next().await;
+
+        assert!(app.status.contains("End of queue"), "{}", app.status);
+        assert!(!app.eof_suppressed);
+        assert_eq!(
+            app.advance_plan(true),
+            super::playback::Advance::ReplayAt(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_similar_reply_does_not_hijack_playback() {
+        // Autoplay-similar radio fetch is async; if the user started
+        // another track meanwhile, its late reply must be ignored
+        // instead of starting a radio pick mid-song.
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let mut b = test_track();
+        b.id = "b".into();
+        b.title = "B".into();
+        app.current = Some(b.clone());
+        app.queue = vec![b];
+        app.queue_pos = Some(0);
+        app.browse_seq = 1;
+        app.browse_tx
+            .send(BrowseMsg {
+                seq: 1,
+                kind: BrowseKind::Album,
+                mode: BrowseMode::Similar,
+                label: "old seed".into(),
+                subtitle: String::new(),
+                seed_id: "x".into(),
+                releases: Vec::new(),
+                image_url: None,
+                result: Ok(vec![test_track()]),
+            })
+            .unwrap();
+
+        app.poll_browse().await;
+
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.current.as_ref().map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(app.queue_pos, Some(0));
+        assert_eq!(app.play_seq, 0);
     }
 }

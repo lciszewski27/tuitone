@@ -22,7 +22,7 @@ const SECTIONS: &[(usize, &str)] = &[
 ];
 
 const DESCRIPTIONS: [&str; crate::app::SETTINGS_ROWS] = [
-    "When the queue ends, keep playing related tracks.",
+    "Start the next track when one ends.",
     "At the queue end, add similar tracks instead of stopping.",
     "Off, repeat the whole queue, or repeat one track.",
     "Randomize what plays next.",

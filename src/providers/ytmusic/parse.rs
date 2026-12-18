@@ -436,9 +436,12 @@ pub(super) fn largest_thumb(ts: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Album/playlist header artwork + title from a browse response
-/// (`musicDetailHeaderRenderer`). Album tracklist rows carry no
-/// thumbnails of their own — this is the cover for every row.
+/// Album/playlist header artwork + title from a browse response. Older
+/// responses use `musicDetailHeaderRenderer`; current YTM responses wrap
+/// the header in `musicResponsiveHeaderRenderer` instead (inside
+/// `contents`, not under a top-level `header`). Album/playlist tracklist
+/// rows carry no thumbnails of their own — this is the cover for every
+/// row and the fallback for the album page's artwork header.
 pub(super) fn browse_header(v: &Value) -> (Option<String>, Option<String>) {
     fn walk(v: &Value, out: &mut Option<(Option<String>, Option<String>)>) {
         if out.is_some() {
@@ -446,7 +449,10 @@ pub(super) fn browse_header(v: &Value) -> (Option<String>, Option<String>) {
         }
         match v {
             Value::Object(m) => {
-                if let Some(h) = m.get("musicDetailHeaderRenderer") {
+                if let Some(h) = m
+                    .get("musicDetailHeaderRenderer")
+                    .or_else(|| m.get("musicResponsiveHeaderRenderer"))
+                {
                     let thumb = largest_thumb(
                         &h["thumbnail"]["croppedSquareThumbnailRenderer"]["thumbnail"]
                             ["thumbnails"],
@@ -455,7 +461,8 @@ pub(super) fn browse_header(v: &Value) -> (Option<String>, Option<String>) {
                         largest_thumb(
                             &h["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"],
                         )
-                    });
+                    })
+                    .or_else(|| largest_thumb(&h["thumbnail"]["thumbnails"]));
                     let title = h["title"]["runs"]
                         .as_array()
                         .and_then(|runs| runs.first())

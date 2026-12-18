@@ -51,6 +51,8 @@ impl App {
             self.history_registered = true;
             self.spectrum = None;
             self.queue_pos = None;
+            self.autoplay_guard = false;
+            self.eof_suppressed = false;
         } else if let Some(p) = self.queue_pos {
             if p > i {
                 self.queue_pos = Some(p - 1);
@@ -763,6 +765,13 @@ impl App {
                 },
                 BrowseMode::Similar => {
                     let seed_id = msg.seed_id.clone();
+                    // Radio picks belong to the track that just ended. If
+                    // playback moved on while the fetch was in flight
+                    // (manual Play/Stop), discard the reply — applying it
+                    // used to hijack the new track mid-song.
+                    if self.current.as_ref().map(|t| t.id.as_str()) != Some(seed_id.as_str()) {
+                        continue;
+                    }
                     let mut picks: Vec<Track> = msg
                         .result
                         .unwrap_or_default()

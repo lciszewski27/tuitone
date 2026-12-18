@@ -104,7 +104,7 @@ impl App {
                         } else if let Some(t) = self.suggestions.items.get(i - query_count).cloned()
                         {
                             self.suggestions = Suggestions::default();
-                            self.play_track(t).await;
+                            self.play_queued(t).await;
                         } else {
                             self.do_search();
                         }
@@ -402,14 +402,21 @@ impl App {
                     }
                 } else {
                     let _ = self.player.toggle().await;
-                    // Dead-state recovery: toggle could not restart
-                    // playback (EOF-unloaded stream whose reload failed,
-                    // backend restarted) and we are still Stopped with a
-                    // current track loaded. Reload it through the
-                    // provider instead of sitting stopped forever — Space
-                    // must always do something while a track is current.
-                    if self.player.state == PlayState::Stopped && self.player.current_url.is_some()
+                    if self.player.state == PlayState::Playing {
+                        // A successful (re)start begins a fresh playback
+                        // lifecycle: do not carry a consumed EOF/guard over.
+                        self.autoplay_guard = false;
+                        self.eof_suppressed = false;
+                        self.last_player_poll = std::time::Instant::now();
+                    } else if self.player.state == PlayState::Stopped
+                        && self.player.current_url.is_some()
                     {
+                        // Dead-state recovery: toggle could not restart
+                        // playback (EOF-unloaded stream whose reload failed,
+                        // backend restarted) and we are still Stopped with a
+                        // current track loaded. Reload it through the
+                        // provider instead of sitting stopped forever — Space
+                        // must always do something while a track is current.
                         if let Some(t) = self.current.clone() {
                             self.play_track(t).await;
                         }
@@ -431,6 +438,8 @@ impl App {
                 self.history_registered = true;
                 self.history_listen_secs = 0.0;
                 self.last_listen_pos = 0.0;
+                self.autoplay_guard = false;
+                self.eof_suppressed = false;
                 self.play_seq = self.play_seq.wrapping_add(1);
                 self.save_session();
                 self.send_presence();

@@ -285,14 +285,7 @@ impl App {
         let Some(t) = self.home.get(self.home_sel).cloned() else {
             return;
         };
-        if !self.queue.iter().any(|x| x.id == t.id) {
-            self.queue.push(t.clone());
-            self.queue_pos = Some(self.queue.len() - 1);
-        } else {
-            self.queue_pos = self.queue.iter().position(|x| x.id == t.id);
-        }
-        self.queue_sel = self.queue_pos.unwrap_or(0);
-        self.play_track(t).await;
+        self.play_queued(t).await;
     }
 
     pub async fn play_selected(&mut self) {
@@ -302,14 +295,7 @@ impl App {
             Screen::Search => match self.search_tab {
                 SearchTab::Tracks => {
                     if let Some(t) = self.selected_track() {
-                        if !self.queue.iter().any(|x| x.id == t.id) {
-                            self.queue.push(t.clone());
-                            self.queue_pos = Some(self.queue.len() - 1);
-                        } else {
-                            self.queue_pos = self.queue.iter().position(|x| x.id == t.id);
-                        }
-                        self.queue_sel = self.queue_pos.unwrap_or(0);
-                        self.play_track(t).await;
+                        self.play_queued(t).await;
                     }
                 }
                 SearchTab::Albums => self.play_selected_album(),
@@ -322,7 +308,7 @@ impl App {
             _ => {
                 // Queue/Modules/Help: fall back to the highlighted track.
                 if let Some(t) = self.selected_track() {
-                    self.play_track(t).await;
+                    self.play_queued(t).await;
                 }
             }
         }
