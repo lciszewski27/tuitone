@@ -222,6 +222,13 @@ fn open_response(
     headers: &HashMap<String, String>,
 ) -> Option<reqwest::blocking::Response> {
     let mut req = client.get(url);
+    // YouTube's CDN throttles a plain GET to roughly realtime (so decoding
+    // fell far behind and a seek took ~10 s to catch up). A Range request
+    // streams at full speed, like mpv/yt-dlp do. Keep any caller-provided
+    // Range header.
+    if !headers.keys().any(|k| k.eq_ignore_ascii_case("range")) {
+        req = req.header(reqwest::header::RANGE, "bytes=0-");
+    }
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -726,6 +733,39 @@ mod tests {
     fn silence_maps_to_zero() {
         let bands = spectrum_bands(&vec![0.0; FFT_SIZE], 48_000);
         assert!(bands.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn http_open_sends_range_header() {
+        use std::io::{Read, Write};
+
+        fn request_headers(headers: &HashMap<String, String>) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                req
+            });
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap();
+            let _ = open_response(&client, &format!("http://{addr}/audio"), headers);
+            handle.join().unwrap()
+        }
+
+        let req = request_headers(&HashMap::new()).to_ascii_lowercase();
+        assert!(req.contains("range: bytes=0-"), "{req}");
+
+        let caller = HashMap::from([("Range".to_string(), "bytes=100-".to_string())]);
+        let req = request_headers(&caller).to_ascii_lowercase();
+        assert!(req.contains("range: bytes=100-"), "{req}");
+        assert!(!req.contains("bytes=0-"), "caller Range preserved: {req}");
     }
 
     #[test]
