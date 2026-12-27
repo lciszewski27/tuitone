@@ -159,6 +159,7 @@ impl App {
         self.lyrics = None;
         self.lyrics_lines.clear();
         self.lyrics_scroll = 0;
+        self.broadcast_lyrics_cleared();
         self.resume_from = None;
         self.current_tracking = None;
         self.history_registered = false;
@@ -715,6 +716,9 @@ impl App {
             self.last_listen_pos = 0.0;
             self.status = "Repeat one — playing again".into();
             self.send_presence();
+            // Re-send the lyrics at the top of the repeated song so the
+            // Quickshell timesync view starts from the beginning again.
+            self.broadcast_lyrics_current();
         } else if let Some(t) = self.current.clone().or_else(|| self.queue.get(i).cloned()) {
             // Full reload fallback: keep the truthful "Resolving…" status
             // from play_track instead of overwriting it with success.

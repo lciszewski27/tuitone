@@ -392,6 +392,16 @@ pub struct LyricsConfig {
     /// Shared time budget (seconds) for all built-in providers combined.
     #[serde(default = "d_lyrics_timeout")]
     pub timeout_secs: u64,
+    /// Linux only: stream the current track's lyrics as newline-delimited
+    /// JSON on a local Unix socket for Quickshell (see
+    /// `platform::lyrics_ipc`). On by default; toggle in Settings or here.
+    #[serde(default = "d_true")]
+    pub quickshell_ipc: bool,
+    /// Optional override for the lyrics IPC Unix socket path (Linux only).
+    /// Empty = `$XDG_RUNTIME_DIR/tuitone/lyrics.sock` (falling back to
+    /// `$TMPDIR/tuitone-<uid>/lyrics.sock`).
+    #[serde(default)]
+    pub quickshell_socket: String,
 }
 fn d_lyrics_providers() -> Vec<String> {
     vec![
@@ -410,6 +420,8 @@ impl Default for LyricsConfig {
         Self {
             providers: d_lyrics_providers(),
             timeout_secs: d_lyrics_timeout(),
+            quickshell_ipc: true,
+            quickshell_socket: String::new(),
         }
     }
 }
@@ -611,6 +623,19 @@ mod tests {
         assert!(!cfg.ui.transparent_background);
         let cfg: Config = toml::from_str("[ui]\ntransparent_background = true\n").unwrap();
         assert!(cfg.ui.transparent_background);
+    }
+
+    #[test]
+    fn quickshell_lyrics_ipc_defaults_on_and_is_configurable() {
+        let cfg: Config = toml::from_str("[lyrics]\n").unwrap();
+        assert!(cfg.lyrics.quickshell_ipc);
+        assert!(cfg.lyrics.quickshell_socket.is_empty());
+        let cfg: Config = toml::from_str(
+            "[lyrics]\nquickshell_ipc = false\nquickshell_socket = \"/tmp/custom-lyrics.sock\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.lyrics.quickshell_ipc);
+        assert_eq!(cfg.lyrics.quickshell_socket, "/tmp/custom-lyrics.sock");
     }
 
     #[test]

@@ -195,6 +195,7 @@ impl App {
         self.queue_sel = self.queue_pos.unwrap_or(0);
         self.lyrics = None;
         self.lyrics_lines.clear();
+        self.broadcast_lyrics_cleared();
         self.resume_from = None;
         self.current_tracking = None;
         self.history_registered = true;
@@ -210,6 +211,7 @@ impl App {
                 self.status = "Playing (via media controls)".into();
                 self.save_session();
                 self.send_presence();
+                self.broadcast_lyrics_current();
             }
             Err(e) => {
                 self.status = format!("media OpenUri failed: {e:#}");

@@ -19,9 +19,11 @@ const SECTIONS: &[(usize, &str)] = &[
     (5, "Account"),
     (7, "Controls"),
     (9, "Interface"),
+    #[cfg(target_os = "linux")]
+    (15, "Integrations"),
 ];
 
-const DESCRIPTIONS: [&str; crate::app::SETTINGS_ROWS] = [
+const DESCRIPTIONS: &[&str] = &[
     "Start the next track when one ends.",
     "At the queue end, add similar tracks instead of stopping.",
     "Off, repeat the whole queue, or repeat one track.",
@@ -37,6 +39,8 @@ const DESCRIPTIONS: [&str; crate::app::SETTINGS_ROWS] = [
     "Animated video canvas in the Now Playing cover pane.",
     "Color theme: built-in or a custom table from themes.toml.",
     "Leave the terminal background/blur visible (no panel fills).",
+    #[cfg(target_os = "linux")]
+    "Send title, artist and lyrics JSON to Quickshell over a local socket.",
 ];
 
 pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
@@ -60,7 +64,7 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
     let logged_in =
         !app.cfg.ytmusic.cookie.trim().is_empty() || !app.cfg.ytmusic.auth_token.trim().is_empty();
     let on_off = |on: bool| if on { "ON" } else { "OFF" };
-    let rows: [(&str, String); crate::app::SETTINGS_ROWS] = [
+    let mut rows: Vec<(&str, String)> = vec![
         (
             "Autoplay next track",
             on_off(app.cfg.player.autoplay_next).to_string(),
@@ -118,6 +122,13 @@ pub(super) fn draw_settings(f: &mut Frame, app: &crate::app::App, area: ratatui:
             on_off(app.cfg.ui.transparent_background).to_string(),
         ),
     ];
+    // Linux-only integration: absent from the list on other platforms so
+    // the row indices match `SETTINGS_ROWS`.
+    #[cfg(target_os = "linux")]
+    rows.push((
+        "Quickshell lyrics IPC",
+        on_off(app.cfg.lyrics.quickshell_ipc).to_string(),
+    ));
 
     let focus = app.settings_focus == SettingsFocus::Options;
     let block = card_hint(

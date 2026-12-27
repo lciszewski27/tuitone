@@ -16,6 +16,9 @@ impl App {
         self.lyrics_choice_previews.clear();
         self.lyrics_choice_sel = 0;
         self.lyrics_overlay = false;
+        // Tell Quickshell a new track started immediately; the ready (or
+        // unavailable) message follows when the lookup settles.
+        self.broadcast_lyrics_pending(t);
         let modules = self.modules.clone();
         let provider = self.provider.clone();
         let use_modules = self.use_modules;
@@ -180,6 +183,91 @@ impl App {
             self.lyrics_lines.clear();
         }
         self.lyrics = found;
+        self.broadcast_lyrics_current();
+    }
+
+    /// Linux-only Quickshell lyrics IPC: announce a track start.
+    #[cfg(target_os = "linux")]
+    pub(super) fn broadcast_lyrics_pending(&self, track: &Track) {
+        if let Some(ipc) = &self.lyrics_ipc {
+            ipc.publish(&crate::platform::lyrics_ipc::Message::pending(track));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn broadcast_lyrics_pending(&self, _track: &Track) {}
+
+    /// Publish the current track + whatever lyrics state we have. Used on
+    /// lyrics arrival, source switch, replay restart and when the setting
+    /// is enabled mid-track.
+    #[cfg(target_os = "linux")]
+    pub(super) fn broadcast_lyrics_current(&self) {
+        let Some(ipc) = &self.lyrics_ipc else {
+            return;
+        };
+        let msg = match self.current.as_ref() {
+            None => crate::platform::lyrics_ipc::Message::cleared(),
+            Some(t) if self.lyrics_pending => crate::platform::lyrics_ipc::Message::pending(t),
+            Some(t) => crate::platform::lyrics_ipc::Message::for_track(
+                t,
+                self.lyrics.as_ref(),
+                &self.lyrics_lines,
+            ),
+        };
+        ipc.publish(&msg);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn broadcast_lyrics_current(&self) {}
+
+    /// Clear Quickshell's lyrics view when playback stops.
+    #[cfg(target_os = "linux")]
+    pub(super) fn broadcast_lyrics_cleared(&self) {
+        if let Some(ipc) = &self.lyrics_ipc {
+            ipc.publish(&crate::platform::lyrics_ipc::Message::cleared());
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn broadcast_lyrics_cleared(&self) {}
+
+    /// Enter on Settings → Quickshell lyrics IPC. Linux-only: on other
+    /// platforms the row is not compiled into the Settings list.
+    pub(super) fn toggle_quickshell_ipc(&mut self) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.status = "Quickshell lyrics IPC: Linux only".into();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.cfg.lyrics.quickshell_ipc {
+                self.cfg.lyrics.quickshell_ipc = false;
+                self.lyrics_ipc = None;
+                self.status = "Quickshell lyrics IPC: OFF".into();
+            } else if self.no_player {
+                self.cfg.lyrics.quickshell_ipc = true;
+                self.status =
+                    "Quickshell lyrics IPC: ON (inactive in --no-player demo mode)".into();
+            } else {
+                let socket = configured_lyrics_socket(&self.cfg.lyrics);
+                match crate::platform::lyrics_ipc::LyricsIpc::start(socket.as_deref()) {
+                    Ok(ipc) => {
+                        tracing::debug!("lyrics-ipc: listening on {}", ipc.path().display());
+                        self.cfg.lyrics.quickshell_ipc = true;
+                        self.status =
+                            format!("Quickshell lyrics IPC: ON ({})", ipc.path().display());
+                        self.lyrics_ipc = Some(ipc);
+                        self.broadcast_lyrics_current();
+                    }
+                    Err(e) => {
+                        self.cfg.lyrics.quickshell_ipc = false;
+                        self.lyrics_ipc = None;
+                        self.status = format!("Quickshell lyrics IPC: failed ({e:#})");
+                    }
+                }
+            }
+            self.config_dirty = true;
+        }
     }
 
     /// Whether the canvas animation is live (frames decoded, toggle on).
@@ -210,6 +298,7 @@ impl App {
         self.lyrics_scroll = 0;
         self.lyrics_pending = false;
         self.lyrics_overlay = false;
+        self.broadcast_lyrics_cleared();
         self.clear_canvas();
         if let Ok(mut slot) = self.cover.lock() {
             slot.key = None;

@@ -959,6 +959,7 @@ impl App {
                 );
                 self.config_dirty = true;
             }
+            15 => self.toggle_quickshell_ipc(),
             _ => {}
         }
     }

@@ -6,6 +6,10 @@
 
 pub mod media_controls;
 
+/// Linux-only Quickshell lyrics IPC (Unix socket, newline-delimited JSON).
+#[cfg(target_os = "linux")]
+pub mod lyrics_ipc;
+
 use std::process::{Command, Stdio};
 
 /// Open an http(s) URL in the default browser. Only web links are

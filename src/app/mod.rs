@@ -11,7 +11,21 @@ use anyhow::Result;
 use std::sync::Arc;
 
 /// Rows on the Settings screen (booleans + steppers).
+#[cfg(target_os = "linux")]
+pub const SETTINGS_ROWS: usize = 16;
+/// Rows on the Settings screen (booleans + steppers).
+#[cfg(not(target_os = "linux"))]
 pub const SETTINGS_ROWS: usize = 15;
+
+#[cfg(target_os = "linux")]
+fn configured_lyrics_socket(cfg: &crate::config::LyricsConfig) -> Option<std::path::PathBuf> {
+    let raw = cfg.quickshell_socket.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(raw))
+    }
+}
 
 mod browse;
 mod keys;
@@ -251,6 +265,9 @@ pub struct App {
     /// When the player state/position was last polled. Between polls the
     /// position is extrapolated so the visualizer/progress move every frame.
     last_player_poll: std::time::Instant,
+    /// Linux-only Quickshell lyrics IPC server (`[lyrics] quickshell_ipc`).
+    #[cfg(target_os = "linux")]
+    lyrics_ipc: Option<crate::platform::lyrics_ipc::LyricsIpc>,
     /// OS media-controls integration (playwire). `None` = disabled,
     /// demo mode, or already stopped from Settings. Commands from desktop
     /// clients arrive on `media_cmd_rx` and run here on the event loop.
@@ -621,6 +638,24 @@ impl App {
         } else {
             None
         };
+        // Linux-only Quickshell lyrics IPC. Demo mode stays socket-free so
+        // unit tests and `--no-player` UI work never touch the filesystem.
+        #[cfg(target_os = "linux")]
+        let lyrics_ipc = if cfg.lyrics.quickshell_ipc && !no_player {
+            let socket = configured_lyrics_socket(&cfg.lyrics);
+            match crate::platform::lyrics_ipc::LyricsIpc::start(socket.as_deref()) {
+                Ok(ipc) => {
+                    tracing::debug!("lyrics-ipc: listening on {}", ipc.path().display());
+                    Some(ipc)
+                }
+                Err(e) => {
+                    tracing::warn!("lyrics-ipc unavailable: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // OS media controls via playwire. Demo mode stays service-free so
         // unit tests and `--no-player` UI work never touch the OS.
         let media = if cfg.media.enabled && !no_player {
@@ -748,6 +783,8 @@ impl App {
             module_attempts: Vec::new(),
             mute_prev_volume: None,
             last_player_poll: std::time::Instant::now(),
+            #[cfg(target_os = "linux")]
+            lyrics_ipc,
             media,
             media_cmd_tx,
             media_cmd_rx,
@@ -783,6 +820,7 @@ impl App {
         // Publish the restored session (if any) right away: desktop media
         // controls should show the last track even before space is pressed.
         app.sync_media();
+        app.broadcast_lyrics_current();
         Ok(app)
     }
 
@@ -1857,6 +1895,30 @@ mod tests {
         assert_eq!(
             app.advance_plan(true),
             super::playback::Advance::ReplayAt(0)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn quickshell_lyrics_ipc_defaults_on_and_toggles() {
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        assert!(app.cfg.lyrics.quickshell_ipc);
+        app.screen = Screen::Settings;
+        app.settings_sel = 15;
+        app.activate_setting();
+        assert!(!app.cfg.lyrics.quickshell_ipc);
+        assert!(app.config_dirty);
+        assert!(
+            app.status.contains("Quickshell lyrics IPC: OFF"),
+            "{}",
+            app.status
+        );
+        app.activate_setting();
+        assert!(app.cfg.lyrics.quickshell_ipc);
+        assert!(
+            app.status.contains("Quickshell lyrics IPC: ON"),
+            "{}",
+            app.status
         );
     }
 

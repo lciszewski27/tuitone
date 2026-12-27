@@ -330,7 +330,11 @@ spectrum adds a background decode thread only while a stream plays.
 - Session: `~/.local/share/tuitone/session.json` (current track, queue + position, volume, modules on/off — restored on launch, opens on Now Playing)
 - Search history: `~/.local/share/tuitone/search_history.json` (recent searches on the empty search screen)
 - Listening history: `~/.local/share/tuitone/history.json` (local "Recently played"; synced to YouTube Music when signed in — check with `tuitone history [--remote]` or Library → `r`)
-- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/repeat/shuffle/seek_step_secs/volume_step`, `[ui] show_lyrics_pane/theme/transparent_background`, `[spectrum] enabled`, `[media] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
+- Settings live in `config.toml` (`[player] autoplay_next/autoplay_similar/repeat/shuffle/seek_step_secs/volume_step`, `[ui] show_lyrics_pane/theme/transparent_background`, `[spectrum] enabled`, `[media] enabled`, `[discord]`, `[ytmusic] save_history/history_threshold_secs`, `[lyrics] providers/timeout_secs/quickshell_ipc/quickshell_socket`) and are editable from the Settings screen. See [config.example.toml](config.example.toml) for a fully commented starting point.
+
+### Quickshell lyrics IPC (Linux)
+
+With `[lyrics] quickshell_ipc = true` (the default; toggleable in Settings → **Quickshell lyrics IPC**), tuitone listens on `$XDG_RUNTIME_DIR/tuitone/lyrics.sock` (override with `[lyrics] quickshell_socket`). Quickshell connects with `Quickshell.Io.Socket` + `SplitParser` and receives one JSON object per line: on connect it immediately gets the latest state, then every update. A message always carries `type` (`"tuitone.lyrics"`), `version`, `state` (`pending` / `ready` / `unavailable` / `cleared`), `track_id`, `title`, `artist`, `artists`, `album`, `duration_secs`, `format` (`ttml` / `lrc` / `syllable` / `plain` / `none`), `lyrics` (raw text in `format`), `lines` (pre-parsed `start`/`end`/`text`/`backing`/`words`/`credit` entries for timesync), `lyrics_author` and `source_url`. Use `title`/`artist` to match the active MPRIS track. A `pending` message is sent as soon as a track starts; `ready`/`unavailable` follows when the lookup finishes.
 
 ### Themes
 

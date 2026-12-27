@@ -74,6 +74,13 @@ proxy = ""
 [lyrics]
 providers = ["unison", "lrcred", "lrclib", "simpmusic", "kugou"]
 timeout_secs = 12
+# Linux only: stream the current track's lyrics to Quickshell over a local
+# Unix socket as newline-delimited JSON. On by default; toggle in Settings ->
+# "Quickshell lyrics IPC".
+quickshell_ipc = true
+# Optional socket path override. Empty = $XDG_RUNTIME_DIR/tuitone/lyrics.sock
+# (fallback: $TMPDIR/tuitone-<uid>/lyrics.sock).
+quickshell_socket = ""
 # 1. Go to https://discord.com/developers → Applications → New Application.
 # 2. Copy the Application ID below and set enabled = true.
 # 3. Restart tuitone with the Discord desktop client running.
