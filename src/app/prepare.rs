@@ -67,11 +67,18 @@ impl App {
                 .iter()
                 .map(crate::lyrics::preview_lines)
                 .collect();
-            self.lyrics_choice_sel = 0;
-            // The configured provider order decides what shows first;
+            // The configured provider order decides what shows first,
+            // unless the user previously picked a source for this track;
             // the chooser popup opens only on demand (`L`) when the
             // default source looks wrong — never unprompted.
-            self.apply_lyrics(msg.candidates.first().cloned());
+            let preferred = self
+                .current
+                .as_ref()
+                .and_then(|t| self.lyrics_prefs.get(&t.id))
+                .and_then(|p| crate::lyrics::match_lyrics_pick(&msg.candidates, p));
+            let sel = preferred.unwrap_or(0);
+            self.lyrics_choice_sel = sel;
+            self.apply_lyrics(msg.candidates.get(sel).cloned());
         }
         changed
     }
@@ -81,10 +88,20 @@ impl App {
     pub(super) fn lyrics_choose(&mut self, idx: usize) {
         if let Some(l) = self.lyrics_choices.get(idx).cloned() {
             let label = crate::lyrics::source_label(&l);
+            let pick = crate::lyrics::lyrics_pick(&l);
+            let track_id = self
+                .current
+                .as_ref()
+                .map(|t| t.id.clone())
+                .filter(|id| !id.is_empty());
             self.lyrics_choice_sel = idx;
             self.apply_lyrics(Some(l));
             self.lyrics_overlay = false;
             self.status = format!("Lyrics source: {label}");
+            if let Some(id) = track_id {
+                self.lyrics_prefs.insert(id, pick);
+                self.save_lyrics_choices();
+            }
         }
     }
 

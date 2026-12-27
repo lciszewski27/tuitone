@@ -36,7 +36,9 @@ mod prepare;
 mod search;
 mod storyboard;
 
-use crate::history::{fmt_dur, load_history, load_liked, load_search_history, load_session};
+use crate::history::{
+    fmt_dur, load_history, load_liked, load_lyrics_choices, load_search_history, load_session,
+};
 
 /// Normal click tracking + SGR coordinates only. Crossterm's
 /// EnableMouseCapture also turns on 1003 motion reporting, which floods
@@ -146,6 +148,8 @@ pub struct App {
     pub lyrics_choice_previews: Vec<Vec<String>>,
     pub lyrics_choice_sel: usize,
     pub lyrics_overlay: bool,
+    /// Remembered lyrics-source choice per track id (`lyrics_choice.json`).
+    pub lyrics_prefs: crate::history::LyricsPrefs,
     /// Theme picker popup opened from Settings → Theme (Enter).
     pub theme_overlay: bool,
     pub theme_sel: usize,
@@ -716,6 +720,7 @@ impl App {
             lyrics_choice_previews: Vec::new(),
             lyrics_choice_sel: 0,
             lyrics_overlay: false,
+            lyrics_prefs: load_lyrics_choices(),
             theme_overlay: false,
             theme_sel: 0,
             lyrics_pending: false,
@@ -1242,6 +1247,83 @@ mod tests {
         assert!(app.lyrics.as_ref().unwrap().text.contains("plain version"));
         assert!(app.lyrics_lines.iter().all(|l| !l.text.contains("Unison")));
         assert!(app.status.contains("lrclib"), "status: {}", app.status);
+    }
+
+    #[tokio::test]
+    async fn lyrics_choice_remembers_source_per_track() {
+        let p = crate::history::lyrics_choice_path();
+        let backup = std::fs::read_to_string(&p).ok();
+        let _ = std::fs::remove_file(&p);
+
+        let first = Lyrics {
+            format: "lrc".into(),
+            text: "[00:01.00]first version".into(),
+            author: Some("lrclib".into()),
+            source_url: Some("https://lrclib.net".into()),
+            author_url: None,
+        };
+        let second = Lyrics {
+            format: "lrc".into(),
+            text: "[00:01.00]second version".into(),
+            author: Some("lrc.red".into()),
+            source_url: Some("https://lrc.red/s/ISRC".into()),
+            author_url: None,
+        };
+
+        let mut app = App::new(Config::default(), true).await.unwrap();
+        let mut track = test_track();
+        track.id = "lyrics-pref-test".into();
+        app.current = Some(track);
+        app.lyrics_choices = vec![first.clone(), second.clone()];
+        app.lyrics_overlay = true;
+        app.lyrics_choose(1);
+        assert!(app.lyrics.as_ref().unwrap().text.contains("second version"));
+        let pick = app
+            .lyrics_prefs
+            .get("lyrics-pref-test")
+            .cloned()
+            .expect("choice recorded in memory");
+        let saved = crate::history::load_lyrics_choices();
+        assert_eq!(saved.get("lyrics-pref-test"), Some(&pick));
+
+        // Fresh app (as after restart) picks the remembered source even
+        // though provider order puts `first` at index 0.
+        let mut app2 = App::new(Config::default(), true).await.unwrap();
+        app2.current = app.current.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(LyricsMsg {
+            track_id: "lyrics-pref-test".into(),
+            candidates: vec![first.clone(), second.clone()],
+        })
+        .unwrap();
+        app2.lyrics_rx = rx;
+        assert!(app2.poll_lyrics());
+        assert!(app2
+            .lyrics
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("second version"));
+        assert_eq!(app2.lyrics_choice_sel, 1);
+
+        // Upstream text edits keep the same source/author match working.
+        let edited = Lyrics {
+            text: "[00:01.00]second version (edited)".into(),
+            ..second.clone()
+        };
+        assert_eq!(
+            crate::lyrics::match_lyrics_pick(&[first, edited, second], &pick),
+            Some(2)
+        );
+
+        match backup {
+            Some(b) => {
+                let _ = std::fs::write(&p, b);
+            }
+            None => {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
 
     #[tokio::test]

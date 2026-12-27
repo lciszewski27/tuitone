@@ -84,6 +84,17 @@ impl App {
             &serde_json::to_string_pretty(&self.liked).unwrap_or_default(),
         );
     }
+
+    pub(super) fn save_lyrics_choices(&self) {
+        let p = crate::history::lyrics_choice_path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        Self::write_atomic(
+            &p,
+            &serde_json::to_string_pretty(&self.lyrics_prefs).unwrap_or_default(),
+        );
+    }
 }
 
 pub(super) fn kind_index(kind: SearchKind) -> usize {

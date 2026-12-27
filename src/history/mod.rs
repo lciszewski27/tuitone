@@ -87,6 +87,38 @@ pub fn load_liked() -> Vec<Track> {
         .unwrap_or_default()
 }
 
+/// The lyrics candidate a user picked for a track, saved so the chooser
+/// choice survives restarts and provider-order changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LyricsPick {
+    /// Provider source URL (`Lyrics::source_url`), empty when absent.
+    #[serde(default)]
+    pub source_url: String,
+    /// Submitter/author (`Lyrics::author`), empty when absent. Distinguishes
+    /// multiple submissions from the same provider (e.g. Unison).
+    #[serde(default)]
+    pub author: String,
+    /// Stable hash of the lyrics body, so an exact candidate wins over a
+    /// same-provider candidate whose text changed upstream.
+    #[serde(default)]
+    pub text_hash: String,
+}
+
+/// Per-track lyrics preference, keyed by `Track::id`. Values are small
+/// fingerprints rather than the lyrics text, so the file stays tiny.
+pub type LyricsPrefs = std::collections::BTreeMap<String, LyricsPick>;
+
+pub fn lyrics_choice_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("lyrics_choice.json")
+}
+
+pub fn load_lyrics_choices() -> LyricsPrefs {
+    std::fs::read_to_string(lyrics_choice_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 pub fn fmt_dur(s: f64) -> String {
     let s = s.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)

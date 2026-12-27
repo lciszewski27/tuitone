@@ -233,6 +233,42 @@ pub fn source_label(l: &Lyrics) -> String {
     }
 }
 
+/// Stable (FNV-1a 64) content fingerprint for a lyrics candidate.
+fn text_fingerprint(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Fingerprint of a lyrics candidate for the per-track preference file.
+pub fn lyrics_pick(l: &Lyrics) -> crate::history::LyricsPick {
+    crate::history::LyricsPick {
+        source_url: l.source_url.clone().unwrap_or_default(),
+        author: l.author.clone().unwrap_or_default(),
+        text_hash: text_fingerprint(&l.text),
+    }
+}
+
+/// Index of the candidate matching a saved pick. Exact text matches win;
+/// otherwise the same source/author is used so upstream text edits do not
+/// silently drop the user's choice.
+pub fn match_lyrics_pick(
+    candidates: &[Lyrics],
+    pick: &crate::history::LyricsPick,
+) -> Option<usize> {
+    let same_source = |c: &Lyrics| {
+        c.source_url.as_deref().unwrap_or("") == pick.source_url
+            && c.author.as_deref().unwrap_or("") == pick.author
+    };
+    candidates
+        .iter()
+        .position(|c| same_source(c) && text_fingerprint(&c.text) == pick.text_hash)
+        .or_else(|| candidates.iter().position(same_source))
+}
+
 pub fn default_order() -> Vec<Provider> {
     vec![
         Provider::Unison,

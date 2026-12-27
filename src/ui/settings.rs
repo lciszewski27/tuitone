@@ -453,6 +453,9 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         Line::from(dim_span("  themes   ~/.config/tuitone/themes/")),
         Line::from(dim_span("  modules  ~/.local/share/tuitone/modules/")),
         Line::from(dim_span("  liked    ~/.local/share/tuitone/liked.json")),
+        Line::from(dim_span(
+            "  lyrics   ~/.local/share/tuitone/lyrics_choice.json",
+        )),
         Line::from(dim_span("  session  ~/.local/share/tuitone/session.json")),
         Line::from(""),
         Line::from(vec![
