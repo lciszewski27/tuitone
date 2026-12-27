@@ -414,11 +414,18 @@ pub(super) fn flex_text(item: &Value, col: usize) -> Vec<(String, Option<String>
 }
 
 pub(super) fn thumb(item: &Value) -> Option<String> {
-    let primary = &item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"];
-    if let Some(u) = largest_thumb(primary) {
-        return Some(u);
+    // Artist release shelves (musicTwoRowItemRenderer) put the thumbnail
+    // under `thumbnailRenderer`, while search/list rows use `thumbnail`.
+    for key in ["thumbnail", "thumbnailRenderer"] {
+        let primary = &item[key]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"];
+        if let Some(u) = largest_thumb(primary) {
+            return Some(u);
+        }
+        if let Some(u) = largest_thumb(&item[key]["thumbnails"]) {
+            return Some(u);
+        }
     }
-    largest_thumb(&item["thumbnail"]["thumbnails"])
+    None
 }
 
 /// Largest thumbnail by pixel area (arrays are not always ascending:

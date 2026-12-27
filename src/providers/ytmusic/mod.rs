@@ -2113,16 +2113,27 @@ mod tests {
     #[test]
     fn artist_releases_parse_carousel_shelves() {
         let item = |id: &str, title: &str, sub: &str| {
-            json!({
+            // Real artist release shelves use `thumbnailRenderer`; keep the
+            // `thumbnail` form on one item to cover both shapes.
+            let mut v = json!({
                 "musicTwoRowItemRenderer": {
-                    "thumbnail": { "musicThumbnailRenderer": { "thumbnail": {
-                        "thumbnails": [{ "url": "https://img.example/x.jpg" }]
-                    } } },
                     "title": { "runs": [{ "text": title }] },
                     "subtitle": { "runs": [{ "text": sub }] },
                     "navigationEndpoint": { "browseEndpoint": { "browseId": id } }
                 }
-            })
+            });
+            let thumb = json!({
+                "musicThumbnailRenderer": { "thumbnail": {
+                    "thumbnails": [{ "url": "https://img.example/x.jpg" }]
+                } }
+            });
+            let key = if title.starts_with("Master") {
+                "thumbnailRenderer"
+            } else {
+                "thumbnail"
+            };
+            v["musicTwoRowItemRenderer"][key] = thumb;
+            v
         };
         let shelf = |title: &str, items: Vec<Value>| {
             json!({
@@ -2151,6 +2162,7 @@ mod tests {
         assert_eq!(rels[0].kind, "Album");
         assert_eq!(rels[0].year, Some(1986));
         assert!(rels[0].thumbnail_url.is_some());
+        assert!(rels.iter().all(|r| r.thumbnail_url.is_some()), "{rels:?}");
         assert_eq!(rels[1].kind, "EP");
         assert_eq!(rels[2].kind, "Single");
     }
