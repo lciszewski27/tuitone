@@ -394,6 +394,33 @@ fn draw_modules_panel(f: &mut Frame, app: &crate::app::App, area: ratatui::layou
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+/// Path as shown on the Help screen: collapse the user's home to `~` (and
+/// Windows' `%APPDATA%`/`%LOCALAPPDATA%` to those names) so the real
+/// platform location is shown without a long absolute prefix.
+fn pretty_path(p: &std::path::Path) -> String {
+    for (var, label) in [
+        ("APPDATA", "%APPDATA%"),
+        ("LOCALAPPDATA", "%LOCALAPPDATA%"),
+        ("HOME", "~"),
+        ("USERPROFILE", "~"),
+    ] {
+        let Some(base) = std::env::var_os(var) else {
+            continue;
+        };
+        if base.is_empty() {
+            continue;
+        }
+        if let Ok(rest) = p.strip_prefix(std::path::Path::new(&base)) {
+            let rest = rest.display().to_string();
+            if rest.is_empty() {
+                return label.to_string();
+            }
+            return format!("{label}{}{rest}", std::path::MAIN_SEPARATOR);
+        }
+    }
+    p.display().to_string()
+}
+
 pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::layout::Rect) {
     // Two columns need ~90 cells for key + description. Below that a single
     // column gives every description its full width.
@@ -449,14 +476,30 @@ pub(super) fn draw_help(f: &mut Frame, app: &crate::app::App, area: ratatui::lay
         help("q · Ctrl+C", "quit"),
         Line::from(""),
         section_rule("Files", cols[1].width.saturating_sub(4) as usize),
-        Line::from(dim_span("  config   ~/.config/tuitone/config.toml")),
-        Line::from(dim_span("  themes   ~/.config/tuitone/themes/")),
-        Line::from(dim_span("  modules  ~/.local/share/tuitone/modules/")),
-        Line::from(dim_span("  liked    ~/.local/share/tuitone/liked.json")),
-        Line::from(dim_span(
-            "  lyrics   ~/.local/share/tuitone/lyrics_choice.json",
-        )),
-        Line::from(dim_span("  session  ~/.local/share/tuitone/session.json")),
+        Line::from(dim_span(format!(
+            "  config   {}",
+            pretty_path(&crate::config::config_dir().join("config.toml"))
+        ))),
+        Line::from(dim_span(format!(
+            "  themes   {}",
+            pretty_path(&crate::config::config_dir().join("themes"))
+        ))),
+        Line::from(dim_span(format!(
+            "  modules  {}",
+            pretty_path(&crate::config::modules_dir())
+        ))),
+        Line::from(dim_span(format!(
+            "  liked    {}",
+            pretty_path(&crate::config::data_dir().join("liked.json"))
+        ))),
+        Line::from(dim_span(format!(
+            "  lyrics   {}",
+            pretty_path(&crate::history::lyrics_choice_path())
+        ))),
+        Line::from(dim_span(format!(
+            "  session  {}",
+            pretty_path(&crate::history::session_path())
+        ))),
         Line::from(""),
         Line::from(vec![
             dim_span("Discord RPC  "),

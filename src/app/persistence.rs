@@ -54,8 +54,12 @@ impl App {
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp_os);
-        if std::fs::write(&tmp, contents).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if std::fs::write(&tmp, contents).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            // Windows refuses to replace a file another process has
+            // open without delete sharing; fall back to a direct write so
+            // the checkpoint is not silently lost.
+            let _ = std::fs::write(path, contents);
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -94,6 +98,25 @@ impl App {
             &p,
             &serde_json::to_string_pretty(&self.lyrics_prefs).unwrap_or_default(),
         );
+    }
+
+    /// Flush a changed config to disk now. Called as soon as a setting
+    /// changes (and again on exit): on Windows the process is commonly
+    /// terminated without reaching the exit path (closing the console
+    /// window, Ctrl+Break), which used to drop setting changes. Runs only
+    /// while `config_dirty` is set; `Config::save` merges with the file on
+    /// disk so hand edits and typos still survive.
+    pub(super) fn persist_config(&mut self) {
+        if !self.config_dirty {
+            return;
+        }
+        match self.cfg.save() {
+            Ok(()) => self.config_dirty = false,
+            Err(e) => {
+                tracing::warn!("config save failed: {e:#}");
+                self.status = format!("Could not save settings: {e:#}");
+            }
+        }
     }
 }
 

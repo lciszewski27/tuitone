@@ -77,7 +77,21 @@ pub(crate) fn write_private(path: &std::path::Path, contents: &str) -> std::io::
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, contents)
+        // Windows: write a sibling temp file and replace, so a crash or a
+        // kill mid-write can't leave a truncated config behind. If the
+        // replace is refused (another process holding the file open
+        // without delete sharing), fall back to an in-place write.
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_os);
+        std::fs::write(&tmp, contents)?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(path, contents)
+            }
+        }
     }
 }
 
@@ -531,7 +545,11 @@ impl Config {
             .ok()
             .and_then(|s| toml::from_str(&s).ok())
             .unwrap_or_default();
-        let mine: toml::Table = toml::from_str(&toml::to_string(self)?).unwrap_or_default();
+        let mine = toml::Value::try_from(self)
+            .context("serialize config")?
+            .as_table()
+            .cloned()
+            .context("config did not serialize as a TOML table")?;
         // We always write the canonical `[media]` table; a legacy
         // `[mpris]` table in the file must go, or the merged result
         // has both and the next load dies on a duplicate field.
@@ -696,6 +714,26 @@ mod tests {
         // And the saved file loads again, keeping the legacy value.
         let reloaded = Config::load(p.to_str()).unwrap();
         assert!(!reloaded.media.enabled);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn save_roundtrips_transparent_background_and_ui_settings() {
+        // Regression: a setting toggled in the UI must survive a save and
+        // come back on the next launch (including on Windows, where saves
+        // used to be lost with the process).
+        let p = temp_config("transparency", "[ui]\ntheme = \"dracula\"\n");
+        let mut cfg = Config::load(p.to_str()).unwrap();
+        cfg.ui.transparent_background = true;
+        cfg.save().unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains("transparent_background = true"),
+            "transparency missing from saved config:\n{text}"
+        );
+        let reloaded = Config::load(p.to_str()).unwrap();
+        assert!(reloaded.ui.transparent_background);
+        assert_eq!(reloaded.ui.theme, "dracula");
         let _ = std::fs::remove_file(&p);
     }
 }

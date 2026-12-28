@@ -1025,6 +1025,7 @@ impl App {
                 let (key, label) = (fallback.key.clone(), fallback.label.clone());
                 self.status = format!("Theme '{selected}' removed — using {label}");
                 self.cfg.ui.theme = key;
+                self.config_dirty = true;
             }
             self.themes = msg.book;
             changed = true;

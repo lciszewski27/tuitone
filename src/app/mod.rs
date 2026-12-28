@@ -177,8 +177,9 @@ pub struct App {
     /// Restored playback position of `current` (cleared on first resume/play).
     resume_from: Option<f64>,
     /// Set when the user changed something persisted in config.toml
-    /// (volume, modules toggle) — only then do we rewrite the file on exit,
-    /// so hand edits (even with typos) are never wiped.
+    /// (volume, modules toggle) — flushed to disk right away and again on
+    /// exit, never when the config is untouched, so hand edits (even with
+    /// typos) are not wiped.
     config_dirty: bool,
     /// Recent searches (newest first) shown when the search box is empty.
     pub search_history: Vec<String>,
@@ -995,6 +996,10 @@ impl App {
                     handled += 1;
                 }
             }
+            // Persist settings as soon as they change instead of waiting
+            // for shutdown: on Windows the process is often killed without
+            // running the exit path (closing the console window).
+            self.persist_config();
             // Playback snapshots arrive event-driven from the libmpv
             // thread; poll() just drains them. The UI interpolates
             // position in between.
@@ -1036,6 +1041,9 @@ impl App {
             // Publish playback state to the OS media service (playwire
             // diffs internally; position updates stay silent).
             self.sync_media();
+            // Media console commands and theme hot-reload can dirty the
+            // config too; flush those without waiting for the next key.
+            self.persist_config();
             // Checkpoint the session (position etc.) about every 30 s —
             // wall-clock based, no longer tied to the repaint rate.
             if last_checkpoint.elapsed() >= std::time::Duration::from_secs(30) {
@@ -1065,6 +1073,10 @@ impl App {
             }
         }
 
+        // Flush a pending setting change before tearing the terminal down:
+        // a cleanup error below must not skip persistence.
+        self.persist_config();
+
         // Never leave the cursor hidden behind a restored terminal (some cover
         // protocols hide it; the panic hook already shows it on crashes).
         #[cfg(not(windows))]
@@ -1081,12 +1093,10 @@ impl App {
         );
         disable_raw_mode()?;
         execute!(term.backend_mut(), LeaveAlternateScreen)?;
-        // Persist session (track, queue, position, volume) + config (only when
-        // the user actually changed something, so hand edits are never wiped).
+        // Persist session (track, queue, position, volume) + any config
+        // change that failed to flush earlier.
         self.save_session();
-        if self.config_dirty {
-            let _ = self.cfg.save();
-        }
+        self.persist_config();
         // Detach the OS media controls, clear Discord presence, then shut
         // the embedded libmpv backend down.
         self.media = None;
@@ -2025,6 +2035,29 @@ mod tests {
             "{}",
             app.status
         );
+    }
+
+    #[tokio::test]
+    async fn config_changes_flush_to_disk_immediately() {
+        // Settings must be on disk as soon as they change, not only on a
+        // clean exit (Windows kills the process when its console closes).
+        let path = std::env::temp_dir().join(format!(
+            "tuitone-app-config-flush-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "[ui]\ntheme = \"dracula\"\n").unwrap();
+        let cfg = Config::load(path.to_str()).unwrap();
+        let mut app = App::new(cfg, true).await.unwrap();
+        app.screen = Screen::Settings;
+        app.settings_sel = 14;
+        app.activate_setting();
+        assert!(app.config_dirty);
+        app.persist_config();
+        assert!(!app.config_dirty);
+        let reloaded = Config::load(path.to_str()).unwrap();
+        assert!(reloaded.ui.transparent_background);
+        assert_eq!(reloaded.ui.theme, "dracula");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

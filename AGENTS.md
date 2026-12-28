@@ -196,8 +196,11 @@ never weaken the ZIP/size/checksum validation, and keep credentials in
 
 ## State, persistence and I/O
 
-- Config lives in `config.toml` and is only rewritten on exit when
-  `config_dirty` is set, so hand edits and typos are preserved. Preserve that.
+- Config lives in `config.toml` and is only rewritten when `config_dirty` is
+  set, so hand edits and typos are preserved. Changes are flushed as soon as
+  they happen (`App::persist_config`) and again on exit, because on Windows
+  the process is often terminated without running the exit path (closing the
+  console window, Ctrl+Break). Preserve that.
 - Credentials are written `0600` on Unix (`protect_config`) and are never
   printed or logged; secret helpers must keep showing `(set, hidden)`.
 - Session, history, liked and search-history files live under

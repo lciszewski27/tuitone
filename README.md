@@ -323,7 +323,7 @@ spectrum adds a background decode thread only while a stream plays.
 
 ## 📁 Files & configuration
 
-- Config: `~/.config/tuitone/config.toml` (`%APPDATA%\tuitone\tuitone\config.toml` on Windows; created on first run, only rewritten on exit when setting changes were made — hand edits and typos are preserved)
+- Config: `~/.config/tuitone/config.toml` (`%APPDATA%\tuitone\tuitone\config\config.toml` on Windows; created on first run, saved as soon as a setting changes and again on exit; untouched configs are never rewritten — hand edits and typos are preserved)
 - Themes: `~/.config/tuitone/themes/*.toml` (custom palettes, any number of files; alongside the config directory on Windows; pick them in Settings → Theme, or set `[ui] theme` in `config.toml`)
 - Modules: `~/.local/share/tuitone/modules/*.arch` (+ `<id>.settings.json` for credentials)
 - Favorites: `~/.local/share/tuitone/liked.json`
