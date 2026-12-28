@@ -6,6 +6,48 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-28
+
+### Added
+- Quickshell lyrics IPC on Linux: with `[lyrics] quickshell_ipc = true`
+  (default; toggle in Settings → **Quickshell lyrics IPC**), tuitone serves
+  the current track's lyrics as newline-delimited JSON on a local Unix
+  socket (`$XDG_RUNTIME_DIR/tuitone/lyrics.sock`, overridable via
+  `[lyrics] quickshell_socket`). Each message carries `state`
+  (`pending`/`ready`/`unavailable`/`cleared`), track metadata for MPRIS
+  matching, the raw lyrics and pre-parsed timed lines; a `pending` state is
+  announced at track start, updates follow on lyrics arrival, source
+  switch, replay and stop, and a newly connected client immediately
+  receives the latest state.
+- The lyrics source chosen with `L` is remembered per track in
+  `lyrics_choice.json` and restored automatically the next time the same
+  track's lyrics load; if the upstream text changes, the choice is matched
+  by source/author instead of exact text.
+
+### Changed
+- Updated `tokio` to 1.55.0, `zip` to 9.10.0, `tracing` to 0.1.45 and
+  `tracing-subscriber` to 0.3.24.
+- The Help screen's file list shows the real per-platform paths (collapsed
+  to `~` or `%APPDATA%` on Windows) instead of always Linux XDG paths.
+
+### Fixed
+- Settings could be lost on Windows: `config.toml` was only written on a
+  clean exit, and Windows console apps are commonly terminated without
+  running that path (closing the console window, Ctrl+Break). Changes are
+  now flushed to disk as soon as they happen (and again on exit), save
+  failures are reported in the status line and log instead of discarded,
+  and config writes on Windows go through a temp file + replace fallback so
+  a mid-write kill cannot truncate the file (`write_atomic` for JSON state
+  got the same fallback). A theme fallback after a hot-reloaded theme was
+  removed is marked dirty, and config serialization errors propagate.
+- Artist pages showed no artwork for albums/EPs: YouTube Music artist
+  release shelves wrap thumbnails under `thumbnailRenderer`; both shapes
+  are now parsed so the preview covers appear.
+- The spectrum analyzer lagged behind playback (and took seconds to catch
+  up after seeking) because YouTube's CDN throttles plain GETs to roughly
+  realtime; spectrum downloads now send `Range: bytes=0-` (unless the
+  caller already set a `Range` header).
+
 ## [0.1.6] - 2026-12-18
 
 ### Added
